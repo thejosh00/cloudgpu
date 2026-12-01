@@ -361,6 +361,17 @@ def _warn_marks_left(host: str, persistent_dir: str, config_name: str | None) ->
         "those profiles again and clears the mark.")
 
 
+# ssh's exit status when it couldn't connect (refused, no route, ...); rsync passes its remote
+# shell's 255 on as its own.
+SSH_CONNECT_FAILED = 255
+
+
+def _unreachable(host: str) -> NoReturn:
+    """Say in one sentence that the host didn't answer, and exit 1 (what was said before stays)."""
+    display.error(f"Couldn't reach {escape(host)} over ssh: the instance may be gone or still booting.")
+    sys.exit(1)
+
+
 @cli.command()
 @click.argument("host", required=False)
 @click.option("--config", "-C", "config_name", default=None, help="Config name (resolves the instance to act on)")
@@ -375,8 +386,15 @@ def status(host: str | None, config_name: str | None) -> None:
         overdue = bool(_report_overdue(config_name, state))
         _recorded_profiles(state, warn=True)
 
-    with console.status("Syncing remote tool..."):
-        sync.sync_remote(host, persistent_dir)
+    try:
+        with console.status("Syncing remote tool..."):
+            sync.sync_remote(host, persistent_dir)
+    except subprocess.CalledProcessError as e:
+        if e.returncode != SSH_CONNECT_FAILED:
+            raise
+        _unreachable(host)
+    except subprocess.TimeoutExpired:
+        _unreachable(host)
 
     with console.status("Checking status..."):
         output = _remote_run(host, persistent_dir, "status")
