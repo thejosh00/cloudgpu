@@ -69,6 +69,9 @@ FINAL_POLL_SECONDS = 5
 # One pinned rclone. The hashes are those in
 # https://downloads.rclone.org/v1.76.0/SHA256SUMS (fetched 2026-11-15).
 RCLONE_VERSION = "1.76.0"
+# downloads.rclone.org refuses Python's default User-Agent (403); send cloudgpu's own,
+# the same one the Lambda API calls use.
+USER_AGENT = "cloudgpu/0.1.0"
 RCLONE_SHA256 = {
     "amd64": "b00f00b3266c3764413afe599d3ec316f6f43b3e0ea8a0bc1d186d2133e46df7",
     "arm64": "ee169016675e23a69d77240565133ff7dbc9b33d16fa8f7053d4af39f1eaeb78",
@@ -168,7 +171,8 @@ def rclone_url(arch: str) -> str:
 
 
 def _fetch(url: str, dest: str) -> None:
-    with urllib.request.urlopen(url, timeout=120) as response, open(dest, "wb") as f:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=120) as response, open(dest, "wb") as f:
         shutil.copyfileobj(response, f)
 
 
