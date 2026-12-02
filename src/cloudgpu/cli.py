@@ -957,9 +957,19 @@ def _restore_from_bucket(config_name: str, runtime: dict, persistent_dir: str, p
     if not result.ok:
         why = "\n".join(said) or f"the remote restore exited {result.returncode} and said nothing"
         _stop_sync_failed(config_name, runtime, f"Could not restore from {plan['remote']}",
-                          RuntimeError(f"{why}\nNo service was started and the sync timer was not started."))
+                          RuntimeError(f"{why}\n{_restore_failed_after(config_name)}"))
     for line in said:
         display.info(escape(line))
+
+
+def _restore_failed_after(config_name: str) -> str:
+    """What is true after the instance said its restore failed. The instance itself said what
+    it did with the timer (stopped and left off, or left off); this says what that means. On
+    an instance that was already running, its apps were running before this `up` and still are:
+    `up` stops before it recovers or starts any app."""
+    return (f"Sync is not running for this instance. 'cloudgpu up -C {config_name}' with a working "
+            "bucket key restores and starts it. App services were left as they were: nothing "
+            "was started or stopped.")
 
 
 def _start_sync_timer(config_name: str, runtime: dict, persistent_dir: str) -> None:

@@ -251,12 +251,8 @@ def test_a_timer_that_was_not_running_is_not_started(box):
     assert not box.timer_active
 
 
-def test_a_running_timer_is_started_again_after_a_failed_restore(box):
-    box.timer_active = True
-    box.run_code = 1
-    with pytest.raises(ds.SetupError):
-        ds.restore(str(box.fs))
-    assert box.during_run == ["stopped"] and box.timer_active
+# A running timer is no longer started again after a failed restore (item 3.11): see
+# tests/test_restore_fail_timer_off_3_11.py.
 
 
 # --- the runner inside the restricted run, and the entry point ---------------------------

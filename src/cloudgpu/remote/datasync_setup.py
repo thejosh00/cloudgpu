@@ -461,22 +461,47 @@ def share_restored(writable: list[str]) -> None:
         _sudo("find", path, "-type", "d", "-exec", "chmod", "g+s", "{}", "+")
 
 
+def timer_left_off(was_active: bool) -> str:
+    """What a failed restore says about the timer (the caller shows it to the person)."""
+    if was_active:
+        return ("The sync timer was running; it was stopped and is left off, so nothing uploads "
+                "until a restore from this remote succeeds.")
+    return "The sync timer is off and stays off until a restore from this remote succeeds."
+
+
+def _leave_timer_off() -> None:
+    """After a failed restore: no timer and no run, whatever was on before. Quiet when the
+    units are not there; a timer only starts again after a restore succeeds or is recorded."""
+    _sudo_quiet("systemctl", "stop", f"{UNIT_NAME}.timer")
+    _sudo_quiet("systemctl", "stop", f"{UNIT_NAME}.service")
+
+
 def restore(persistent_dir: str) -> None:
     """Restore this filesystem from the bucket if it hasn't been (between setup and start).
 
     The record in ``<persistent dir>/cloudgpu/state.json`` is read and written here, by
     the provisioning user that owns that file, never by the restricted run.
+
+    A restore that succeeds puts the timer back as it was. One that fails leaves the timer
+    and its service stopped, even if they were running: `setup` may already have pointed
+    them at a remote this filesystem was never restored from, and an upload there could
+    send this filesystem's files where they don't belong.
     """
     try:
         spec = datasync.load_spec(SPEC_PATH)
     except (OSError, ValueError) as e:
+        was_active = _timer_active()
+        _leave_timer_off()
         raise SetupError(f"Sync is not set up on this instance, so nothing can be restored "
-                         f"({e}).") from None
+                         f"({e}). {timer_left_off(was_active)}") from None
     remote = spec["remote"].rstrip("/")
     try:
         record = datasync.read_restore_record(persistent_dir)
     except (OSError, ValueError) as e:
-        raise SetupError(f"Could not read {datasync.state_file(persistent_dir)}: {e}") from None
+        was_active = _timer_active()
+        _leave_timer_off()
+        raise SetupError(f"Could not read {datasync.state_file(persistent_dir)}: {e}. "
+                         f"{timer_left_off(was_active)}") from None
     if record is not None and record["remote"] == remote:
         log(f"This filesystem was already restored from {remote} at "
             f"{record.get('at', 'an unrecorded time')}; nothing downloaded.")
@@ -506,9 +531,15 @@ def restore(persistent_dir: str) -> None:
             raise SetupError(f"The restore copied everything but could not record it in "
                              f"{datasync.state_file(persistent_dir)}: {e}") from None
         log(f"Restored from {remote}; recorded {at}.")
-    finally:
-        if timer_was_active:
-            _sudo("systemctl", "start", f"{UNIT_NAME}.timer")
+    except BaseException as e:
+        # Never start the timer again here: it may now point at a remote never restored from.
+        _leave_timer_off()
+        if isinstance(e, SetupError):
+            raise SetupError(f"{e} {timer_left_off(timer_was_active)}") from None
+        log(timer_left_off(timer_was_active))
+        raise
+    if timer_was_active:
+        _sudo("systemctl", "start", f"{UNIT_NAME}.timer")
 
 
 # --- final sync --------------------------------------------------------------------
