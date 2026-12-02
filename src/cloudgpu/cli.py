@@ -1552,6 +1552,15 @@ def autoterminate(hours: float | None, off: bool, config_name: str) -> None:
 DOWN_CONFIRM_SECONDS = 60
 DOWN_CONFIRM_POLL_SECONDS = 5
 
+# How long `down --delete-filesystem` waits for the instance to be gone before deleting its
+# filesystem (Lambda won't delete one an instance still mounts). In the Phase 3 session v3 Lambda
+# took a little over 5 minutes, twice, so the old 300s ran out moments too early; 15 minutes is
+# about three times what was seen, and a wait that still runs out says how to finish.
+FILESYSTEM_WAIT_SECONDS = 15 * 60
+FILESYSTEM_WAIT_POLL_SECONDS = 10
+# While that wait runs, a line this often says it is still waiting, so it doesn't look hung.
+FILESYSTEM_WAIT_PROGRESS_SECONDS = 60
+
 
 def _find_filesystem(config_name: str, name: str) -> dict | None:
     """Return the account filesystem with this name, or None if the list doesn't have it.
@@ -1569,14 +1578,22 @@ def _find_filesystem(config_name: str, name: str) -> dict | None:
         sys.exit(1)
 
 
-def _wait_terminated(instance_id: str, timeout: float = 300, poll: float = 10, *, going: bool = False) -> bool:
+def _wait_terminated(instance_id: str, timeout: float = 300, poll: float = 10, *, going: bool = False,
+                     progress_every: float | None = None) -> bool:
     """Poll until the instance is terminated/gone (so its filesystem frees up).
 
     This is the step before deleting a filesystem, so a read that can't tell keeps polling.
     With `going`, 'terminating' is enough: that is what `down` needs before it forgets the instance.
+    With `progress_every`, a line that often says it is still waiting and for how long.
     """
-    deadline = time.time() + timeout
+    started = time.time()
+    deadline = started + timeout
+    next_progress = started + progress_every if progress_every else None
     while time.time() < deadline:
+        if next_progress is not None and time.time() >= next_progress:
+            display.info(f"Still waiting for instance {instance_id} to terminate "
+                         f"({int(time.time() - started)}s so far)...")
+            next_progress += progress_every
         read = liveness.read_instance(instance_id)
         if read.kind is liveness.Kind.GONE:
             return True
@@ -1754,11 +1771,17 @@ def down(config_name: str, delete_filesystem: bool, yes: bool, skip_sync: bool) 
         return
     # The filesystem can't be deleted while an instance still mounts it.
     if instance_id and not already_gone:
-        display.info("Waiting for the instance to terminate before deleting the filesystem...")
-        if not _wait_terminated(instance_id):
+        display.info("Waiting for the instance to terminate before deleting the filesystem "
+                     f"(up to {FILESYSTEM_WAIT_SECONDS // 60} minutes)...")
+        pace = lambda_api.pace()
+        if not _wait_terminated(instance_id, timeout=FILESYSTEM_WAIT_SECONDS / pace,
+                                poll=FILESYSTEM_WAIT_POLL_SECONDS / pace,
+                                progress_every=FILESYSTEM_WAIT_PROGRESS_SECONDS / pace):
             display.error(
-                "Instance did not terminate in time. Re-run 'cloudgpu down --delete-filesystem' "
-                "once it's gone, or delete it with 'cloudgpu lambda delete-filesystem'."
+                f"Instance {instance_id} was asked to terminate, but Lambda still did not show it gone after "
+                f"{FILESYSTEM_WAIT_SECONDS // 60} minutes. Filesystem '{escape(filesystem)}' was kept: it was "
+                "NOT deleted and is still billing. Once the instance is gone, run "
+                f"'cloudgpu down -C {config_name} --delete-filesystem' to delete it."
             )
             sys.exit(1)
     for attempt in range(6):
