@@ -1190,7 +1190,12 @@ def up(config_name: str, profile_csv: str | None) -> None:
         )
         sys.exit(1)
     with lock:
-        _up_locked(config_name, cfg, profile_list)
+        try:
+            _up_locked(config_name, cfg, profile_list)
+        except BaseException:
+            _step_done(stopped=True)
+            raise
+        _step_done()
 
 
 def _waits_for_boot(inst: dict) -> bool:
@@ -1240,9 +1245,31 @@ UP_STEPS = (
 )
 
 
+# The step of the running `up` and when it started (time.monotonic), so each says how long it took.
+_current_step: dict = {"name": None, "started": 0.0}
+
+
+def _duration(seconds: float) -> str:
+    seconds = int(round(seconds))
+    return f"{seconds // 60}m{seconds % 60:02d}s" if seconds >= 60 else f"{seconds}s"
+
+
+def _step_done(*, stopped: bool = False) -> None:
+    """Say how long the step that is running took (once), so an `up` shows where its time goes."""
+    name = _current_step["name"]
+    if name is None:
+        return
+    _current_step["name"] = None
+    took = _duration(time.monotonic() - _current_step["started"])
+    number = f"{UP_STEPS.index(name) + 1}/{len(UP_STEPS)}"
+    display.info(f"Step {number} {'stopped after' if stopped else 'done in'} {took}.")
+
+
 def _step(name: str) -> None:
-    """Say which of UP_STEPS starts now."""
+    """Say which of UP_STEPS starts now, after how long the one before it took."""
+    _step_done()
     display.info(f"[bold]Step {UP_STEPS.index(name) + 1}/{len(UP_STEPS)}: {name}[/bold]")
+    _current_step.update(name=name, started=time.monotonic())
 
 
 def _up_locked(config_name: str, cfg: dict, profile_list: list[dict]) -> None:

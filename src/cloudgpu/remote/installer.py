@@ -8,6 +8,7 @@ import os
 import shutil
 
 from . import instance
+from .service import SHARED_MARKER
 from .state import State
 from .utils import log
 
@@ -121,7 +122,8 @@ def needs_clone(app_dir: str, restored: frozenset[str]) -> bool:
         return not os.path.lexists(app_dir)
     if os.path.lexists(app_dir.rstrip("/") + CLONE_SUFFIX):
         return True
-    names = os.listdir(app_dir)
+    # The shared marker is no part of an install.
+    names = [name for name in os.listdir(app_dir) if name != SHARED_MARKER]
     return bool(names) and all(name in restored for name in names)
 
 

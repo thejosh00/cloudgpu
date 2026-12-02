@@ -16,8 +16,8 @@ read-only, /home is hidden, and only the app's own dirs on the persistent filesy
 its private HOME/tmp are writable. Provisioning, setup and auto-terminate stay ubuntu/root.
 
 Persistent filesystems written by earlier (ubuntu-run) versions are shared through the
-``cloudgpu-app`` group: ``migrate_ownership`` (idempotent, run on every service install)
-gives the group read/write on the app's dirs, with setgid dirs so new files inherit it;
+``cloudgpu-app`` group: ``migrate_ownership`` (run before every service install, and a no-op on a tree it already
+finished) gives the group read/write on the app's dirs, with setgid dirs so new files inherit it;
 ``ubuntu`` joins the group so provisioning can keep writing there too.
 """
 
@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import pwd
+import stat
 import time
 from typing import Any, Callable
 
@@ -85,20 +86,41 @@ def ensure_app_user() -> None:
     run(["sudo", "usermod", "-aG", APP_USER, pwd.getpwuid(os.getuid()).pw_name])
 
 
+# Left at the top of a tree once all of migrate_ownership's commands succeeded on it. A tree
+# without it (one from an earlier, ubuntu-run version, a new clone or venv, one whose migration
+# stopped part way) is walked; one with it isn't, because the walk touches every file and on the
+# NFS filesystem costs minutes per tree on every `up` (plan item 3.9). Being inside the tree, it
+# goes when the tree does (a wiped venv, a re-cloned app).
+SHARED_MARKER = ".cloudgpu-app-shared"
+
+
+def is_shared(path: str) -> bool:
+    """Whether migrate_ownership already finished on ``path`` (its marker is a regular file)."""
+    try:
+        return stat.S_ISREG(os.lstat(os.path.join(path, SHARED_MARKER)).st_mode)
+    except OSError:
+        return False
+
+
 def migrate_ownership(paths: list[str]) -> None:
-    """Share ``paths`` with the ``cloudgpu-app`` group (idempotent; safe to re-run).
+    """Share ``paths`` with the ``cloudgpu-app`` group, once per tree (safe to re-run).
 
     Group gets read/write (models readable; outputs, custom_nodes, venvs writable);
     dirs get setgid so files created later by either user keep the group. ``-h`` so a
     symlink planted by app code can't redirect the chgrp onto a system file (chmod -R
-    already skips symlinks).
+    already skips symlinks). A tree already marked shared (is_shared) is left alone: setgid
+    dirs and the app's UMask=0002 keep what is written there later shared. The marker is
+    written only after all three commands succeeded, by ``install``, which replaces a symlink
+    rather than following it.
     """
     for path in paths:
-        if not os.path.isdir(path):
+        if not os.path.isdir(path) or is_shared(path):
             continue
         run(["sudo", "chgrp", "-hR", APP_USER, path])
         run(["sudo", "chmod", "-R", "g+rwX", path])
         run(["sudo", "find", path, "-type", "d", "-exec", "chmod", "g+s", "{}", "+"])
+        run(["sudo", "install", "-m", "644", "-g", APP_USER, "/dev/null",
+             os.path.join(path, SHARED_MARKER)])
 
 
 def prepare_app_dir(app_dir: str) -> None:

@@ -22,6 +22,7 @@ from unittest.mock import patch
 import pytest
 
 from cloudgpu.remote.apps.aitoolkit import AIToolkitInstaller
+from cloudgpu.remote import service
 from cloudgpu.remote.apps.comfyui import ComfyUIInstaller
 from cloudgpu.remote.run_as_app import APP_USER, CouldNotRun
 from cloudgpu.remote.state import State
@@ -94,9 +95,14 @@ class Host:
         return [f"{who}: {' '.join(cmd[2:])}" for who, cmd in self.commands if cmd[0] == pip]
 
     def caller_touching_venv_files(self) -> list[list[str]]:
-        """Caller commands with any argument naming a file inside the venv, program or not."""
+        """Caller commands with any argument naming a file inside the venv, program or not.
+
+        Except root writing the shared marker (3.9): ``install`` of /dev/null runs nothing from
+        the venv and replaces a planted link instead of following it."""
+        marker = ["sudo", "install", "-m", "644", "-g", APP_USER, "/dev/null",
+                  os.path.join(self.venv, service.SHARED_MARKER)]
         return [cmd for who, cmd in self.commands
-                if who == CALLER and any(self._in_venv(a) for a in cmd)]
+                if who == CALLER and cmd != marker and any(self._in_venv(a) for a in cmd)]
 
     def stubs(self, stack: ExitStack) -> None:
         fakes = {"run": self.run, "app_step": self.app_step, "run_stoppable": self.run_stoppable,
