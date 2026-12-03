@@ -124,9 +124,19 @@ cl.huggingface("madebyollin/sdxl-vae-fp16-fix",
 # Civitai (needs CIVITAI_TOKEN in secrets.env): version id from the model's download URL
 # cl.civitai(128713, cl.checkpoints() / "dreamshaper_xl.safetensors")
 
-# Custom nodes (optional):
-# cl.custom_node("https://github.com/ltdrdata/ComfyUI-Impact-Pack")
+# Custom nodes (optional), pinned to a commit:
+# cl.custom_node("https://github.com/ltdrdata/ComfyUI-Impact-Pack", rev="<commit sha>")
 ```
+
+Custom nodes are pinned by the profile: `custom_node(url, rev="<sha>")` (a commit, or a tag)
+clones the node and checks out that revision on the first `up`, and on later runs moves the
+checkout to it, fetching only when it isn't already there, and never pulls past it. To upgrade a
+node, change its `rev`. A node with no `rev` is unpinned: the first install clones the default
+branch head, and after that it stays where it is (it is never pulled) and provisioning prints
+`custom node <name> is unpinned` with the commit to put in `rev=`. A profile vendored before
+`rev=` existed keeps its own older `comfylib.py`, which still pulls its nodes; copy the current
+template (`src/cloudgpu/templates/comfyui/comfylib.py`) over it to get pinning, keeping any
+changes you made to it.
 
 `comfylib` downloads idempotently/resumably, resolves ComfyUI's model dirs
 (`checkpoints()`, `vae()`, `loras()`, ...), and passes auth tokens to `curl` via stdin so
@@ -239,9 +249,11 @@ Instance commands (`up`, `provision`, `down`, `install`, `recover`, `status`, `s
 | `cloudgpu setup <host> [--filesystem <name>]` | Test SSH, detect persistent dir, sync tool, save config (manual flow); `--filesystem` picks the mount when the instance has several |
 | `cloudgpu install [host] [-C config] [--app comfyui]` | Install an app (interactive selection if no `--app`) |
 | `cloudgpu recover [host] [-C config]` | Restore everything on a new instance |
-| `cloudgpu status [host] [-C config]` | Show installed apps and their health |
+| `cloudgpu status [host] [-C config]` | Show installed apps and their health, and each app's pinned vs installed commit |
 | `cloudgpu ssh [-H host] [-C config] [-- command]` | SSH wrapper with launch scripts on PATH |
 | `cloudgpu forward [-C config] [-p port] [--run [cmd]]` | Tunnel the config's app port(s) to localhost (e.g. 8188 for ComfyUI); `-p` forwards a specific port; `--run` runs a command over the tunnel |
+| `cloudgpu pin show` | Print the commit ComfyUI, ComfyUI-Manager and ai-toolkit install at (`src/cloudgpu/remote/pins.json`) |
+| `cloudgpu pin upgrade <app>` | Move an app's pin to upstream's current head (git only, no Lambda API) and write it to `pins.json` for you to review and commit; the next `up` installs it |
 | `cloudgpu lambda ...` | Manage Lambda Cloud resources via the API (see below) |
 
 ## Lambda Cloud API

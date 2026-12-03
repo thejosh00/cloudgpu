@@ -269,13 +269,16 @@ class Node:
         monkeypatch.setenv("CIVITAI_TOKEN", CIVITAI)
 
     def clone_with_planted_hook(self) -> None:
-        """An existing clone, a planted hook that fires on the next pull, and a commit to pull."""
+        """An existing clone, a planted hook that fires on the next checkout, and a newer commit
+        upstream that the profile pins (``self.rev``): custom nodes move by rev=, not by pull."""
         self.dest.parent.mkdir(parents=True)
         git("clone", "-q", self.url, str(self.dest))
-        self.sandbox.plant(self.dest / ".git" / "hooks" / "post-merge", "hook")
+        self.sandbox.plant(self.dest / ".git" / "hooks" / "post-checkout", "hook")
         (self.origin / "new.txt").write_text("new\n")
         git("add", ".", cwd=self.origin)
         git("commit", "-qm", "second", cwd=self.origin)
+        self.rev = subprocess.run([REAL_GIT, "-C", str(self.origin), "rev-parse", "HEAD"],
+                                  check=True, capture_output=True, text=True).stdout.strip()
 
 
 @pytest.fixture
@@ -294,25 +297,25 @@ class TestCustomNode:
 
     def test_planted_hook_and_pip_on_update_only_as_app(self, node, sandbox):
         node.clone_with_planted_hook()
-        comfylib.custom_node(node.url)
-        assert (node.dest / "new.txt").exists(), "the pull didn't happen"
+        comfylib.custom_node(node.url, rev=node.rev)
+        assert (node.dest / "new.txt").exists(), "the move to the pinned rev didn't happen"
         sandbox.assert_only_as_app("git")
         sandbox.assert_only_as_app("hook")
         sandbox.assert_only_as_app("pip")
 
-    def test_existing_clone_is_trusted_before_the_pull(self, node, sandbox):
+    def test_existing_clone_is_trusted_before_the_fetch(self, node, sandbox):
         # A clone made as ubuntu is "dubious ownership" to cloudgpu-app, and git would refuse it.
         node.clone_with_planted_hook()
-        comfylib.custom_node(node.url)
+        comfylib.custom_node(node.url, rev=node.rev)
         trust = f"git config --global --add safe.directory {node.dest}"
-        pull = f"git -C {node.dest} pull --ff-only"
-        assert sandbox.log.index(trust) < sandbox.log.index(pull)
+        fetch = f"git -C {node.dest} fetch"
+        assert sandbox.log.index(trust) < sandbox.log.index(fetch)
         config = (sandbox.root / "app-home" / ".gitconfig").read_text()
         assert str(node.dest) in config
 
     def test_no_token_reaches_pip_or_a_hook(self, node, sandbox):
         node.clone_with_planted_hook()
-        comfylib.custom_node(node.url)
+        comfylib.custom_node(node.url, rev=node.rev)
         for label in ("pip", "hook"):
             seen = (sandbox.root / f"{label}.env").read_text()
             assert HF not in seen and CIVITAI not in seen, label
@@ -331,7 +334,7 @@ class TestCustomNode:
         node.clone_with_planted_hook()
         sandbox.flag(flag)
         with pytest.raises(SystemExit) as e:
-            comfylib.custom_node(node.url)
+            comfylib.custom_node(node.url, rev=node.rev)
         assert e.value.code != 0
         assert APP_USER in capfd.readouterr().err
         sandbox.assert_never_ran("hook")
@@ -341,17 +344,17 @@ class TestCustomNode:
         node.clone_with_planted_hook()
         monkeypatch.delenv("CLOUDGPU_RUN_AS_APP")
         with pytest.raises(SystemExit) as e:
-            comfylib.custom_node(node.url)
+            comfylib.custom_node(node.url, rev=node.rev)
         assert e.value.code != 0
         assert "CLOUDGPU_RUN_AS_APP" in capfd.readouterr().err
         sandbox.assert_never_ran("hook")
         sandbox.assert_never_ran("pip")
 
-    def test_failed_pull_exits_non_zero(self, node, sandbox):
+    def test_failed_fetch_exits_non_zero(self, node, sandbox):
         node.clone_with_planted_hook()
         subprocess.run(["rm", "-rf", str(node.origin)], check=True)
         with pytest.raises(SystemExit) as e:
-            comfylib.custom_node(node.url)
+            comfylib.custom_node(node.url, rev=node.rev)
         assert e.value.code != 0
         sandbox.assert_never_ran("pip")
 

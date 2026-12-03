@@ -23,6 +23,7 @@ cl.huggingface(
 # cl.civitai(128713, cl.checkpoints() / "dreamshaper_xl.safetensors")
 
 # --- Custom nodes (optional) ---
-# cl.custom_node("https://github.com/ltdrdata/ComfyUI-Impact-Pack")
+# Pin each to a commit; with no rev= it is cloned once and then never updated.
+# cl.custom_node("https://github.com/ltdrdata/ComfyUI-Impact-Pack", rev="<commit sha>")
 
 print("Provisioning complete.")

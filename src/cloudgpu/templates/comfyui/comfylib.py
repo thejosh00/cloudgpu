@@ -17,6 +17,8 @@ Design notes:
 - Idempotent: a file that already exists is skipped; partial downloads resume (.part).
 - Secret-safe: auth tokens are passed to curl via a stdin config, never on argv (so they
   don't show up in the instance's process list).
+- Custom nodes install at the ``rev=`` the profile gives (``custom_node(url, rev="<sha>")``);
+  one with no rev is cloned once and then left where it is, never pulled.
 - Custom nodes run as ``cloudgpu-app``: that user can write them and the venv, so their git hooks
   and the venv's pip must never run as ``ubuntu``. They get none of the tokens.
 - Reads the ``CLOUDGPU_*`` env vars that ``cloudgpu up`` sets, and writes everything under
@@ -132,36 +134,92 @@ def civitai(version_id: int | str, dest, *, token: str | None = None) -> Path:
 # --- comfyui extras -------------------------------------------------------
 
 
-def _run_as_app(step: str, cmd: list[str]) -> None:
+def _run_as_app(step: str, cmd: list[str], *, hint: str = "") -> None:
     """Run ``cmd`` as cloudgpu-app, with no tokens. Failure exits; it never runs as this user."""
     helper = os.environ.get("CLOUDGPU_RUN_AS_APP")
     if not helper:
         _fail(f"can't {step}: CLOUDGPU_RUN_AS_APP not set — run this via `cloudgpu up`.")
     rc = subprocess.run([sys.executable, helper, "--", *cmd], check=False).returncode
     if rc != 0:
-        _fail(f"couldn't {step} as cloudgpu-app (exit {rc}).")
+        _fail(f"couldn't {step} as cloudgpu-app (exit {rc}).{hint}")
 
 
-def custom_node(git_url: str, *, name: str | None = None) -> Path:
-    """Clone (or update) a ComfyUI custom node and install its requirements into the venv.
+def _head(repo: Path) -> str | None:
+    """The commit a checkout is at, read from its files (no git runs as this user), or None."""
+    git_dir = repo / ".git"
+    try:
+        ref = (git_dir / "HEAD").read_text().strip()
+        if not ref.startswith("ref: "):
+            return ref
+        name = ref[len("ref: "):]
+        loose = git_dir / name
+        if loose.exists():
+            return loose.read_text().strip()
+        for line in (git_dir / "packed-refs").read_text().splitlines():
+            if line.endswith(" " + name):
+                return line.split()[0]
+    except OSError:
+        pass
+    return None
 
-    Every step runs as cloudgpu-app, and a step that fails exits non-zero.
+
+def _at_rev(repo: Path, rev: str) -> bool:
+    """Whether ``repo`` is already at ``rev`` (a commit id, 7+ hex digits)."""
+    sha = _head(repo)
+    rev = rev.lower()
+    return (sha is not None and len(rev) >= 7 and all(c in "0123456789abcdef" for c in rev)
+            and sha.startswith(rev))
+
+
+def custom_node(git_url: str, *, name: str | None = None, rev: str | None = None) -> Path:
+    """Install a ComfyUI custom node at a revision, and its requirements into the venv.
+
+    ``rev`` pins the node: a commit id (or a tag). A first install clones and checks it out; a
+    later run moves an existing checkout to it (fetching only if it isn't there already) and
+    never pulls past it. To upgrade, change the rev in the profile.
+
+    With no ``rev`` the node is unpinned: a first install clones the default branch head, and
+    after that the checkout is left where it is (no pull), with a warning naming the commit to
+    pin. Every step runs as cloudgpu-app, and a step that fails exits non-zero.
     """
     name = name or git_url.rstrip("/").split("/")[-1].removesuffix(".git")
     nodes = comfy_dir() / "custom_nodes"
     nodes.mkdir(parents=True, exist_ok=True)
     dest = nodes / name
-    if dest.exists():
-        _log(f"  ↻ updating custom node {name} ...")
-        # An earlier version cloned as ubuntu, and git refuses a repo owned by someone else.
-        # Older gits ignore `-c safe.directory`, so this has to be the user's global config.
-        _run_as_app(f"trust custom node {name}",
-                    ["git", "config", "--global", "--add", "safe.directory", str(dest)])
-        _run_as_app(f"update custom node {name}", ["git", "-C", str(dest), "pull", "--ff-only"])
+    if rev:
+        missing = f" Is {rev} a commit or tag in {git_url}?"
+        if dest.exists() and _at_rev(dest, rev):
+            _log(f"  ✓ custom node {name} at {rev}")
+        else:
+            if dest.exists():
+                _log(f"  ↻ moving custom node {name} to {rev} ...")
+                # An earlier version cloned as ubuntu, and git refuses a repo owned by someone
+                # else. Older gits ignore `-c safe.directory`, so this has to be the user's
+                # global config.
+                _run_as_app(f"trust custom node {name}",
+                            ["git", "config", "--global", "--add", "safe.directory", str(dest)])
+                fetch = ["git", "-C", str(dest), "fetch", "-q", "--tags", "origin"]
+                if (dest / ".git" / "shallow").exists():  # an older --depth 1 clone
+                    fetch.append("--unshallow")
+                _run_as_app(f"fetch custom node {name}", fetch)
+            else:
+                _log(f"  ↓ cloning custom node {name} at {rev} ...")
+                # A full clone: a shallow one can't reach an arbitrary commit.
+                _run_as_app(f"clone custom node {name}",
+                            ["git", "clone", "-q", "--no-checkout", git_url, str(dest)])
+            _run_as_app(f"check out custom node {name} at {rev}",
+                        ["git", "-C", str(dest), "checkout", "-q", "--detach", rev], hint=missing)
+    elif dest.exists():
+        sha = _head(dest) or "<its commit>"
+        _log(f"  ! custom node {name} is unpinned: left at {sha}, not updated. "
+             f'Pin it with custom_node(..., rev="{sha}").')
     else:
         _log(f"  ↓ cloning custom node {name} ...")
         _run_as_app(f"clone custom node {name}",
                     ["git", "clone", "--depth", "1", git_url, str(dest)])
+        sha = _head(dest) or "<its commit>"
+        _log(f"  ! custom node {name} is unpinned: cloned at {sha}. "
+             f'Pin it with custom_node(..., rev="{sha}").')
 
     req = dest / "requirements.txt"
     venvs = os.environ.get("CLOUDGPU_VENVS_DIR")
