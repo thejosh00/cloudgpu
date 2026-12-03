@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from cloudgpu.remote import service
+from cloudgpu.remote.arch import current_arch
 
 
 def _healthy_run(calls):
@@ -107,7 +108,7 @@ class TestSandboxedAppUnit:
         p, unit = self._comfyui_unit(tmp_path)
         assert set(self._directive(unit, "ReadWritePaths").split()) == {
             f"{p}/apps/comfyui",
-            f"{p}/venvs/comfyui",
+            f"{p}/venvs/{current_arch()}/comfyui",
             service.APP_HOME,
         }
 
@@ -125,7 +126,7 @@ class TestSandboxedAppUnit:
         assert self._directive(unit, "NoNewPrivileges") == "yes"
         assert self._directive(unit, "ProtectSystem") == "strict"
         assert set(self._directive(unit, "ReadWritePaths").split()) == {
-            f"{p}/apps/ai-toolkit", f"{p}/venvs/ai-toolkit", f"{p}/hf_cache", service.APP_HOME,
+            f"{p}/apps/ai-toolkit", f"{p}/venvs/{current_arch()}/ai-toolkit", f"{p}/hf_cache", service.APP_HOME,
         }
 
     def test_rw_paths_default_to_workdir(self):
