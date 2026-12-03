@@ -118,7 +118,7 @@ def test_down_delete_filesystem_with_a_gone_tracked_id_deletes_without_waiting(t
     assert result.returncode == 0, result.output
     assert fake.count("POST", "/terminate") == 0
     assert fake.count("GET", "/instances/lost-id") == 1  # the one read; no wait for termination
-    assert "Waiting for the instance to terminate" not in result.output
+    assert "once Lambda accepts it" not in result.output
     assert fake.deleted_filesystems == ["fs-box-fs"]
     assert result.state == {}
 

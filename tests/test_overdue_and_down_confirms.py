@@ -169,7 +169,7 @@ def test_down_delete_filesystem_stops_before_the_filesystem_when_unconfirmed(tmp
     assert result.returncode == 1, result.output
     assert result.state_bytes == json.dumps(state).encode()
     assert fake.deleted_filesystems == []
-    assert "Waiting for the instance to terminate" not in result.output
+    assert "once Lambda accepts it" not in result.output
 
 
 def test_down_clears_the_state_once_the_instance_is_terminating(tmp_path, monkeypatch):

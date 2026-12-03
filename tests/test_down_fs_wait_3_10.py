@@ -48,7 +48,15 @@ def _setup(tmp_path, monkeypatch, *, gone_after: float | None):
     monkeypatch.setattr(lambda_api, "get_instance", get_instance)
     monkeypatch.setattr(lambda_api, "terminate_instances", lambda ids: asked.append(clock.now))
     monkeypatch.setattr(lambda_api, "list_filesystems", lambda: [{"name": "prof", "id": "fs-1"}])
-    monkeypatch.setattr(lambda_api, "delete_filesystem", lambda fid: deleted.append(fid))
+    def delete_filesystem(fid):
+        # 3.12: the delete is now asked while the instance is terminating, so the fake refuses it
+        # the way Lambda does while the instance still mounts the filesystem.
+        if get_instance(None)["status"] != "terminated":
+            raise lambda_api.LambdaAPIError("Lambda API request failed (HTTP 400): filesystems/filesystem-in-use",
+                                            status=400, code="filesystems/filesystem-in-use", retryable=False)
+        deleted.append(fid)
+
+    monkeypatch.setattr(lambda_api, "delete_filesystem", delete_filesystem)
     return clock, deleted
 
 
@@ -91,6 +99,7 @@ def test_a_long_wait_prints_progress_with_the_elapsed_time(tmp_path, monkeypatch
     _, deleted = _setup(tmp_path, monkeypatch, gone_after=6 * 60)
     result = _down()
     assert result.exit_code == 0, result.output
-    lines = [l for l in result.output.splitlines() if "Still waiting for instance i-1" in l]
+    # 3.12: the line now names the filesystem and says what Lambda reported, not "for instance".
+    lines = ["Still waiting" + p for p in " ".join(result.output.split()).split("Still waiting")[1:]]
     assert len(lines) >= 4, result.output
     assert "60s so far" in lines[0] and "120s so far" in lines[1]
