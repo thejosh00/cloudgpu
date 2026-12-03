@@ -21,31 +21,47 @@ SECRET = "K004-not-a-real-key"
 REMOTE = "b2:bkt/small"
 
 # The fake: "b2:bkt/small/<path>" is <tmp>/bucket/<path>. A missing source directory
-# exits 3 (rclone's "Directory not found"). <bin>/exit.json maps a path to a forced exit
-# code; <bin>/sleep holds seconds to sleep first.
+# exits 3 (rclone's "Directory not found"), or 0 having done nothing when <bin>/b2-like
+# exists (a bucket remote: no real directories). <bin>/exit.json maps a path to a forced
+# exit code for its copy, and "lsf:<path>" to one for its listing; <bin>/sleep holds
+# seconds to sleep first. `lsf` of the bucket's top level is the reachable check;
+# `lsf` of a path (3.13) prints the files under it.
 FAKE_RCLONE = """#!{python}
 import json, os, shutil, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
 argv = sys.argv[1:]
 with open(os.path.join(here, "calls.jsonl"), "a") as f:
     f.write(json.dumps({{"argv": argv, "env": dict(os.environ)}}) + "\\n")
-if argv[0] == "lsf":  # the reachable check: <bin>/reach-exit holds a forced exit code
+forced = {{}}
+if os.path.exists(os.path.join(here, "exit.json")):
+    forced = json.load(open(os.path.join(here, "exit.json")))
+missing = 0 if os.path.exists(os.path.join(here, "b2-like")) else 3
+if argv[0] == "lsf" and not argv[-1].startswith("{remote}/"):
+    # the reachable check: <bin>/reach-exit holds a forced exit code
     reach = os.path.join(here, "reach-exit")
     sys.exit(int(open(reach).read()) if os.path.exists(reach) else 0)
+if argv[0] == "lsf":
+    rel = argv[-1][len("{remote}/"):]
+    if "lsf:" + rel in forced:
+        sys.exit(forced["lsf:" + rel])
+    src = os.path.join(os.path.dirname(here), "bucket", rel)
+    if not os.path.isdir(src):
+        sys.exit(missing)
+    for root, dirs, files in os.walk(src):
+        for name in files:
+            print(os.path.relpath(os.path.join(root, name), src))
+    sys.exit(0)
 if os.path.exists(os.path.join(here, "sleep")):
     time.sleep(float(open(os.path.join(here, "sleep")).read()))
 source, dest = argv[-2], argv[-1]
 if ":" not in source.split("/")[0]:
     sys.exit(0)  # an upload: recorded only
 rel = source[len("{remote}/"):]
-forced = {{}}
-if os.path.exists(os.path.join(here, "exit.json")):
-    forced = json.load(open(os.path.join(here, "exit.json")))
 if rel in forced:
     sys.exit(forced[rel])
 src = os.path.join(os.path.dirname(here), "bucket", rel)
 if not os.path.isdir(src):
-    sys.exit(3)
+    sys.exit(missing)
 for root, dirs, files in os.walk(src):
     out = os.path.join(dest, os.path.relpath(root, src))
     os.makedirs(out, exist_ok=True)
@@ -110,11 +126,21 @@ class Box:
         return [json.loads(line) for line in log.read_text().splitlines()]
 
     def calls(self) -> list[dict]:
-        """The copy calls (the reachable check, `lsf`, is in reach_calls)."""
+        """The copy calls (the reachable check is in reach_calls, the listings of each
+        path in list_calls)."""
         return [c for c in self.all_calls() if c["argv"][0] != "lsf"]
 
     def reach_calls(self) -> list[dict]:
-        return [c for c in self.all_calls() if c["argv"][0] == "lsf"]
+        return [c for c in self.all_calls()
+                if c["argv"][0] == "lsf" and not c["argv"][-1].startswith(f"{REMOTE}/")]
+
+    def list_calls(self) -> list[dict]:
+        return [c for c in self.all_calls()
+                if c["argv"][0] == "lsf" and c["argv"][-1].startswith(f"{REMOTE}/")]
+
+    def b2_like(self) -> None:
+        """A prefix that holds nothing copies nothing and exits 0, as on B2 or S3."""
+        (self.bin / "b2-like").write_text("")
 
     def fail_reach(self, code: int) -> None:
         (self.bin / "reach-exit").write_text(str(code))
@@ -448,7 +474,9 @@ def test_one_reachable_check_on_the_bucket_root_before_any_copy(datasync, box, c
     assert code == 0
     argvs = [c["argv"] for c in box.all_calls()]
     assert argvs[0] == ["lsf", "--config", str(box.config), "--max-depth", "1", "b2:bkt"]
-    assert [a[0] for a in argvs] == ["lsf", "copy", "copy"]
+    # 3.13: a copy that exits 0 is followed by a listing of that path (datasets here); the
+    # path whose copy exits 3 needs none.
+    assert [a[0] for a in argvs] == ["lsf", "copy", "lsf", "copy"]
 
 
 @pytest.mark.parametrize("code", [1, 3, 5, 7])
@@ -504,3 +532,88 @@ def test_bucket_root_of_a_remote():
     assert datasync.bucket_root("b2:bkt/small/deeper") == "b2:bkt"
     assert datasync.bucket_root("b2:bkt") == "b2:bkt"
     assert datasync.bucket_root("alias:") == "alias:"
+
+
+# --- 3.13: counting what was in the bucket, whatever the copy's exit code ----------------
+
+
+def test_b2_prefix_holding_nothing_counts_as_nothing_in_the_bucket_not_restored(
+        datasync, box, capfd):
+    """Catches: `up` onto a fresh B2 prefix saying "5 restored, 0 with nothing in the bucket"
+    when nothing was there (B2 and S3 copy nothing and exit 0, never 3)."""
+    box.b2_like()
+    paths = ["apps/comfyui/output", "apps/comfyui/models", "datasets", "notebooks", "loras"]
+    box.write_spec(paths)
+    code, out = restore(datasync, box, capfd)
+    assert code == 0
+    assert "0 restored, 5 with nothing in the bucket" in out
+    assert len(box.calls()) == 5
+    assert box.record()["remote"] == REMOTE  # the record is unchanged: written as before
+
+
+def test_b2_prefix_counts_each_path_where_it_belongs(datasync, box, capfd):
+    """Catches: one path's files counting another as restored, or a listing that counts a
+    directory with no files under it (an empty folder, a directory marker)."""
+    box.b2_like()
+    box.in_bucket("datasets")
+    box.in_bucket("apps/comfyui/output/2026/12", "deep.png")
+    (box.bucket / "notebooks/empty-folder").mkdir(parents=True)
+    box.write_spec(["datasets", "loras", "apps/comfyui/output", "notebooks"])
+    code, out = restore(datasync, box, capfd)
+    assert code == 0
+    assert "2 restored, 2 with nothing in the bucket" in out
+    listed = [c["argv"] for c in box.list_calls()]
+    assert listed == [
+        ["lsf", "--config", str(box.config), "--files-only", "--recursive", f"{REMOTE}/{p}"]
+        for p in ["datasets", "loras", "apps/comfyui/output", "notebooks"]
+    ]
+    assert (box.root / "apps/comfyui/output/2026/12/deep.png").exists()
+
+
+def test_a_path_already_restored_locally_still_counts_as_restored(datasync, box, capfd):
+    """Catches: counting by what the copy transferred: with --ignore-existing a path whose
+    files are all already here transfers nothing, but the bucket does hold them."""
+    box.b2_like()
+    box.in_bucket("out", "a.png", "bucket copy")
+    (box.root / "out").mkdir()
+    (box.root / "out/a.png").write_text("local")
+    box.write_spec(["out"])
+    code, out = restore(datasync, box, capfd)
+    assert code == 0 and "1 restored, 0 with nothing in the bucket" in out
+    assert (box.root / "out/a.png").read_text() == "local"
+
+
+def test_exit_3_is_still_nothing_in_the_bucket_without_a_listing(datasync, box, capfd):
+    """Catches: exit 3 (a remote with real directories) no longer counted as empty."""
+    box.write_spec(["missing"])
+    code, out = restore(datasync, box, capfd)
+    assert code == 0 and "0 restored, 1 with nothing in the bucket" in out
+    assert box.list_calls() == []
+
+
+@pytest.mark.parametrize("code", [1, 5, 7])
+def test_a_failed_listing_fails_the_path_and_writes_no_record(datasync, box, capfd, code):
+    """Catches: a listing that fails (wrong key, network) being read as "nothing in the
+    bucket", which would record a restore that may not have happened."""
+    box.b2_like()
+    box.in_bucket("good")
+    box.write_spec(["good", "bad"])
+    box.force_exit(**{"lsf:bad": code})
+    rc, out = restore(datasync, box, capfd)
+    assert rc == 1
+    assert f"failed bad: listing it in the bucket, rclone exited {code}" in out
+    assert "restore failed for: bad (1 restored)" in out
+    assert box.record() is None
+
+
+@pytest.mark.parametrize("code", [1, 4, 5, 7])
+def test_b2_like_copy_failing_still_fails_the_path(datasync, box, capfd, code):
+    """Catches: a copy's non-zero exit other than 3 counted as empty or restored now that
+    exit 0 is looked at more closely."""
+    box.b2_like()
+    box.write_spec(["bad"])
+    box.force_exit(bad=code)
+    rc, out = restore(datasync, box, capfd)
+    assert rc == 1 and f"failed bad: rclone exited {code}" in out
+    assert box.list_calls() == [] and box.record() is None
+

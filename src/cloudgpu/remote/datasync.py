@@ -82,6 +82,11 @@ RESTORE_TIMEOUT = 6 * 60 * 60
 REACH_FLAGS = ("--max-depth", "1")
 REACH_TIMEOUT = 300
 
+# After a copy exits 0, one listing of the path's files in the bucket says whether there was
+# anything to restore: any file listed counts it as restored, none as nothing in the bucket.
+# Files only, recursively, so an empty directory (or a B2/S3 directory marker) is not counted.
+HELD_FLAGS = ("--files-only", "--recursive")
+
 # What rclone's local backend names a download in progress: <name>.<8 hex>.partial
 _PARTIAL_LEFTOVER = re.compile(r"\.[0-9a-f]{8}\.partial$")
 
@@ -283,6 +288,13 @@ def restore_command(rclone: str, rclone_config: str, source: str, dest: str) -> 
     return [rclone, "copy", "--config", rclone_config, *RESTORE_FLAGS, source, dest]
 
 
+def held_command(rclone: str, rclone_config: str, source: str) -> list[str]:
+    """The one rclone call that says whether the bucket holds anything for one path (pure):
+    list every file under it. A copy's exit code can't say: on a bucket remote (B2, S3) a
+    prefix that holds nothing is not "Directory not found" (3) but a copy of nothing (0)."""
+    return [rclone, "lsf", "--config", rclone_config, *HELD_FLAGS, source]
+
+
 def bucket_root(remote: str) -> str:
     """``name:bucket`` of ``name:bucket/some/prefix`` (``name:`` when there is no bucket)."""
     name, _, rest = remote.partition(":")
@@ -370,6 +382,35 @@ def remove_partial_leftovers(directory: str) -> list[str]:
             except OSError:
                 continue
     return removed
+
+
+def _bucket_holds(settings: dict, remote: str, rel: str, env: dict,
+                  deadline: float) -> bool | None:
+    """Whether the bucket holds any file under ``remote/rel``; None (said in the log) when
+    that can't be told, which fails the path."""
+    cmd = held_command(settings["rclone"], settings["rclone_config"], f"{remote}/{rel}")
+    left = deadline - time.monotonic()
+    if left <= 0:
+        log(f"failed {rel}: the restore ran out of time before it could tell what was "
+            "in the bucket")
+        return None
+    try:
+        result = subprocess.run(
+            cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=False,
+            timeout=left, text=True,
+        )
+    except subprocess.TimeoutExpired:
+        log(f"failed {rel}: the restore ran out of time listing the bucket; rclone was stopped")
+        return None
+    except OSError as e:
+        log(f"failed {rel}: could not run {settings['rclone']}: {e.strerror or e}")
+        return None
+    if result.returncode == RCLONE_DIR_NOT_FOUND:
+        return False
+    if result.returncode != 0:
+        log(f"failed {rel}: listing it in the bucket, rclone exited {result.returncode}")
+        return None
+    return bool((result.stdout or "").strip())
 
 
 def restore(
@@ -485,7 +526,11 @@ def restore(
             failed.append(rel)
             continue
         else:
-            restored.append(rel)
+            held = _bucket_holds(settings, remote, rel, env, deadline)
+            if held is None:
+                failed.append(rel)
+                continue
+            (restored if held else empty).append(rel)
         # rclone has finished with this path, so anything still named like a download in
         # progress is from an earlier, killed run.
         if os.path.isdir(dest) and not os.path.islink(dest):
