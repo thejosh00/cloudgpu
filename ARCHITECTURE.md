@@ -58,7 +58,7 @@ flowchart LR
 | Capacity samples | ~/.local/state/cloudgpu/capacity.jsonl, append-only | yes (local) | no |
 | App records, re-provision marks, restore record | cloudgpu/state.json on the persistent filesystem | yes | no |
 | Guard log: one line per billing-guard termination (when, instance, final sync outcome) | cloudgpu/guard.log on the persistent filesystem, appended by the root guard (no symlink followed, regular files only) | yes | no |
-| Remote tool, launch scripts, apps, venvs, models | cloudgpu/remote, cloudgpu/bin, apps/, venvs/ on the filesystem | yes | only the declared sync paths, and only with `[sync]` in the config: the timer uploads them to your bucket (`src/cloudgpu/remote/datasync.py`; by default ComfyUI's output, input and user, and AI Toolkit's datasets and output). The rest, models and venvs included, is not |
+| Remote tool, launch scripts, apps, venvs, models | cloudgpu/remote, cloudgpu/bin, apps/, venvs/<arch>/<app> (arch `arm64` or `x64`, `src/cloudgpu/remote/arch.py`) on the filesystem | yes | only the declared sync paths, and only with `[sync]` in the config: the timer uploads them to your bucket (`src/cloudgpu/remote/datasync.py`; by default ComfyUI's output, input and user, and AI Toolkit's datasets and output). The rest, models and venvs included, is not |
 | Instance marker, autoterminate config with key, final-sync attempt for the current deadline | /var/lib/cloudgpu/instance, /etc/cloudgpu/ (autoterminate.json, autoterminate-final.json; instance disk) | no | no |
 | Bucket key (rclone config), sync spec, runner copy | /etc/cloudgpu/rclone.conf (root, 600), /etc/cloudgpu/datasync.json, /etc/cloudgpu/datasync.py (instance disk) | no | no; the key's original is ~/.config/cloudgpu/rclone.conf on your machine, and `up` sends the remote's section again each time |
 | Pinned rclone | /usr/local/lib/cloudgpu/rclone-v<version>/rclone (root-owned, instance disk) | no | no; downloaded again and checked against the pinned SHA-256 |
@@ -126,6 +126,7 @@ whatever happens; other remotes in the file stay behind.
 | I27 | `down` clears the local state only once the API shows the instance terminating, terminated or gone; a termination not confirmed within 60 seconds exits 1 with the state file unchanged and no filesystem step | `tests/test_overdue_and_down_confirms.py`: "test_down_keeps_the_state_when_the_termination_does_not_take", "test_down_gives_up_after_60_seconds_and_keeps_the_state", "test_down_delete_filesystem_stops_before_the_filesystem_when_unconfirmed" |
 | I28 | Past its deadline the billing guard requests termination within 10 minutes of deciding to sync, whatever the final sync does (in progress, hung, failed), and syncs at most once per deadline | `tests/test_autoterminate_final_3_5.py`: "test_a_run_in_progress_past_the_limit_is_cut_off", "test_a_fresh_run_still_going_at_the_limit_is_cut_off", "test_a_retried_request_does_not_sync_again_until_rearmed" |
 | I29 | After a failed restore the sync timer and its service are stopped, whether or not the timer was running before, and `up` says so; only a restore that succeeds and is recorded puts a running timer back | `tests/test_restore_fail_timer_off_3_11.py`: "test_a_running_timer_is_left_stopped_after_a_failed_restore", "test_a_timer_that_was_off_stays_off_after_a_failed_restore", "test_up_on_a_running_instance_says_the_timer_is_off_when_the_restore_fails" |
+| I30 | Each architecture has its own app venvs (`venvs/<arch>/<app>`); a flat `venvs/<app>` is moved by a rename under the architecture its own binaries (ELF machine of its extension modules) name, or left and reported when they can't tell; moving between architectures rebuilds no venv that exists for the instance's | `tests/test_per_arch_venvs_4_1.py`: "test_b_flat_arm64_venv_moves_in_place_on_arm64_with_no_rebuild", "test_d_back_on_arm64_with_both_venvs_rebuilds_nothing", "test_g_an_undeterminable_flat_venv_is_reported_and_left" |
 
 ## Decisions
 
@@ -142,6 +143,7 @@ The plan record is `plans/v2.md` (phases, build items, decisions needed); it isn
 - 2026-11-26 · The billing guard syncs once per deadline, cut off after 10 minutes (3.5) · stopping the bill wins over the last sync · `plans/v2.md` Phase 3; 3c7d65e
 - 2026-11-27 · A profile given by path is recorded by its resolved path; one that won't load is a warning, never a silent skip (3.6) · a later `up` keeps it · `plans/v2.md` Phase 3; fac745a
 - 2026-12-01 · The rclone download sends cloudgpu's User-Agent (3.7) · downloads.rclone.org answers Python's default with 403 · 80ce085 (not in `plans/v2.md`)
+- 2026-12-03 · Per-architecture venvs `venvs/<arch>/<app>`, flat venvs migrated in place by the ELF machine of their own binaries, never guessed (4.1) · GH200 and A100 share a filesystem without rebuilding each other's venvs · `plans/v2.md` Phase 4
 
 ## Family
 
@@ -164,6 +166,10 @@ uv run --frozen --extra dev python -m tests.fake_lambda   # one scripted `up`, t
 
 ## Unverified
 
+- Per-architecture venvs (4.1) on real instances: that `up` on a GH200 with the old flat venvs
+  moves them with no venv or torch step and the apps start; that `up` on an A100 then builds x64
+  venvs and leaves the arm64 ones; that back on a GH200 nothing is rebuilt; that a real torch venv's
+  extension modules tell its architecture. Tested only with fixture ELF headers in a temp dir.
 - Everything on a real instance: systemd sandbox behaviour, `sudo`, the marker, ComfyUI and AI
   Toolkit installs, the autoterminate timer firing (tests use fakes and recorded commands).
 - Sync and restore on a real instance: that systemd there has `LoadCredential=` (247 or newer),

@@ -96,7 +96,8 @@ configs/my-box.state.json # tool-written state (gitignored, never rsynced)
 
 The entry point runs with the folder as CWD and these env vars (plus `cloudgpu/bin` on
 `PATH`): `CLOUDGPU_PROVISION_DIR` (where the files landed), `CLOUDGPU_PERSISTENT_DIR`,
-`CLOUDGPU_APPS_DIR`, `CLOUDGPU_VENVS_DIR`, `CLOUDGPU_BIN_DIR`, `CLOUDGPU_RUN_AS_APP`. Raise the
+`CLOUDGPU_APPS_DIR`, `CLOUDGPU_VENVS_DIR`, `CLOUDGPU_BIN_DIR`, `CLOUDGPU_RUN_AS_APP`. Venvs are
+per architecture: `$CLOUDGPU_VENVS_DIR/<arch>/<app>`, where `<arch>` is `arm64` (GH200) or `x64`. Raise the
 time budget with `provision_timeout = 7200` (seconds) in the profile's `cloudgpu.toml`.
 
 The entry point runs as `ubuntu` with every secret from `secrets.env`, and `cloudgpu-app` can write
@@ -106,7 +107,7 @@ stops the step:
 
 ```python
 subprocess.run([sys.executable, os.environ["CLOUDGPU_RUN_AS_APP"], "--pass", "HF_TOKEN", "--",
-                f"{venvs}/comfyui/bin/python3", "-c", code], check=True)
+                f"{venvs}/{arch}/comfyui/bin/python3", "-c", code], check=True)
 ```
 
 Example `provision.py` using `comfylib` — fetch SDXL and (optionally) a Civitai model:
@@ -293,7 +294,11 @@ records nothing, so a missing sample is never mistaken for "no capacity".
 ├── apps/
 │   └── comfyui/         # App source (git clone)
 └── venvs/
-    └── comfyui/         # Python venv
+    ├── arm64/           # One venv per app per architecture (GH200)
+    │   ├── comfyui/
+    │   └── ai-toolkit/
+    └── x64/             # (A100/H100); a flat venvs/<app> from before is moved here
+        └── comfyui/     #   in place, under the architecture its binaries were built for
 ```
 
 ## Adding New Apps

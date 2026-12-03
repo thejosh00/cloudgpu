@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import os
-import platform
 import stat
 import sys
 import time
 
+from ..arch import arch_venv_dir, current_arch
 from ..installer import AppInstaller, clone_repo, needs_clone, restored_names
 from ..run_as_app import CouldNotRun, app_step
 from ..service import (app_status, ensure_torch, install_requirements_as_app, install_service,
@@ -77,7 +77,8 @@ class AIToolkitInstaller(AppInstaller):
 
     @property
     def venv_dir(self) -> str:
-        return os.path.join(self.state.venvs_dir, "ai-toolkit")
+        """This architecture's venv, venvs/<arch>/ai-toolkit (each architecture keeps its own)."""
+        return arch_venv_dir(self.state.venvs_dir, "ai-toolkit")
 
     @property
     def ui_dir(self) -> str:
@@ -103,11 +104,12 @@ class AIToolkitInstaller(AppInstaller):
 
     @staticmethod
     def _arch() -> str:
-        return "arm64" if platform.machine() in ("aarch64", "arm64") else "x64"
+        return current_arch()  # the one shared helper (remote/arch.py), as venv_dir uses
 
     def install(self) -> None:
         """Install AI Toolkit from scratch."""
         log("Installing AI Toolkit...")
+        self._migrate_flat_venv()
 
         # 1. Clone repo. The first clone stays ubuntu's: apps_dir isn't cloudgpu-app's to write,
         # and there's nothing planted in a path that doesn't exist yet.
@@ -181,6 +183,7 @@ class AIToolkitInstaller(AppInstaller):
     def recover(self) -> None:
         """Recover AI Toolkit on a new instance."""
         log("Recovering AI Toolkit...")
+        self._migrate_flat_venv()
 
         if needs_clone(self.app_dir, restored_names(AITOOLKIT_SYNC_PATHS, "ai-toolkit")):
             log("App directory missing, doing full install", "warn")
@@ -302,7 +305,7 @@ class AIToolkitInstaller(AppInstaller):
         resolver and wheel-tag work that this dependency set is best installed
         with a current pip.
         """
-        os.makedirs(self.state.venvs_dir, exist_ok=True)
+        os.makedirs(os.path.dirname(self.venv_dir), exist_ok=True)
         run(["python3", "-m", "venv", self.venv_dir])
         # The upgrade runs the venv's pip, so it runs as cloudgpu-app (utils.pip_install), and
         # the venv ubuntu just made has to be shared with it first.

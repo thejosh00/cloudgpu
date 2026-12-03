@@ -26,6 +26,7 @@ Design notes:
 from __future__ import annotations
 
 import os
+import platform
 import subprocess
 import sys
 from pathlib import Path
@@ -165,7 +166,10 @@ def custom_node(git_url: str, *, name: str | None = None) -> Path:
     req = dest / "requirements.txt"
     venvs = os.environ.get("CLOUDGPU_VENVS_DIR")
     if req.exists() and venvs:
-        pip = Path(venvs) / "comfyui" / "bin" / "pip"
+        # This architecture's ComfyUI venv (venvs/<arch>/comfyui, as remote/arch.py names it;
+        # this file runs standalone on the instance, so it can't import that module).
+        arch = "arm64" if platform.machine() in ("aarch64", "arm64") else "x64"
+        pip = Path(venvs) / arch / "comfyui" / "bin" / "pip"
         if pip.exists():
             _run_as_app(f"install requirements for custom node {name}",
                         [str(pip), "install", "-r", str(req)])

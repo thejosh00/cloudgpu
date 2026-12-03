@@ -33,7 +33,7 @@ class TestAIToolkitInstaller:
 
     def test_paths(self, installer, tmp_persistent_dir):
         assert installer.app_dir == os.path.join(tmp_persistent_dir, "apps", "ai-toolkit")
-        assert installer.venv_dir == os.path.join(tmp_persistent_dir, "venvs", "ai-toolkit")
+        assert installer.venv_dir == os.path.join(tmp_persistent_dir, "venvs", installer._arch(), "ai-toolkit")
         assert installer.ui_dir == os.path.join(installer.app_dir, "ui")
         assert installer.launch_script == os.path.join(
             tmp_persistent_dir, "cloudgpu", "bin", "ai-toolkit"

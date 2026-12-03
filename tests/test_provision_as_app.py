@@ -23,6 +23,7 @@ from cloudgpu import cli
 from cloudgpu.local import profiles, ssh, sync
 from cloudgpu.remote import utils
 from cloudgpu.remote.apps.aitoolkit import AIToolkitInstaller
+from cloudgpu.remote.arch import current_arch
 from cloudgpu.remote.service import unit_text
 from cloudgpu.remote.state import State
 from cloudgpu.templates.comfyui import comfylib
@@ -256,7 +257,7 @@ class Node:
         git("commit", "-qm", "first", cwd=self.origin)
         self.url = f"file://{self.origin}"
         self.dest = apps / "comfyui" / "custom_nodes" / "node"
-        self.pip = venvs / "comfyui" / "bin" / "pip"
+        self.pip = venvs / current_arch() / "comfyui" / "bin" / "pip"  # per-architecture (4.1)
         sandbox.plant(self.pip, "pip")
 
         monkeypatch.delenv("COMFYUI_DIR", raising=False)

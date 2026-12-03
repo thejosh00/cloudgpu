@@ -8,6 +8,7 @@ import os
 import shutil
 
 from . import instance
+from .arch import migrate_flat_venv
 from .service import SHARED_MARKER
 from .state import State
 from .utils import log
@@ -58,6 +59,12 @@ class AppInstaller(abc.ABC):
     def name(self) -> str:
         """App name (e.g., 'comfyui')."""
         ...
+
+    def _migrate_flat_venv(self) -> None:
+        """Move a flat venvs/<name> from before per-architecture venvs to venvs/<arch>/<name>,
+        under the architecture that built it (arch.migrate_flat_venv). First in install and
+        recover, so a venv this instance can use is found rather than rebuilt."""
+        migrate_flat_venv(self.state.venvs_dir, self.name, log)
 
     @abc.abstractmethod
     def install(self) -> None:

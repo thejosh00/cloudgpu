@@ -6,6 +6,7 @@ import os
 import stat
 import time
 
+from ..arch import arch_venv_dir
 from ..installer import AppInstaller, clone_repo, needs_clone, restored_names
 from ..run_as_app import app_step
 from ..service import (app_status, ensure_torch, install_requirements_as_app, install_service,
@@ -36,7 +37,8 @@ class ComfyUIInstaller(AppInstaller):
 
     @property
     def venv_dir(self) -> str:
-        return os.path.join(self.state.venvs_dir, "comfyui")
+        """This architecture's venv, venvs/<arch>/comfyui (each architecture keeps its own)."""
+        return arch_venv_dir(self.state.venvs_dir, "comfyui")
 
     @property
     def launch_script(self) -> str:
@@ -45,6 +47,7 @@ class ComfyUIInstaller(AppInstaller):
     def install(self) -> None:
         """Install ComfyUI from scratch."""
         log("Installing ComfyUI...")
+        self._migrate_flat_venv()
 
         # 1. Clone ComfyUI. The first clone stays ubuntu's: apps_dir isn't cloudgpu-app's to write,
         # and there's nothing planted in a path that doesn't exist yet.
@@ -64,7 +67,7 @@ class ComfyUIInstaller(AppInstaller):
         # 2. Create venv with
         if not os.path.exists(self.venv_dir):
             log("Creating venv (for PyTorch)...")
-            os.makedirs(self.state.venvs_dir, exist_ok=True)
+            os.makedirs(os.path.dirname(self.venv_dir), exist_ok=True)
             run(["python3", "-m", "venv", self.venv_dir])
         else:
             log("Venv already exists")
@@ -122,6 +125,7 @@ class ComfyUIInstaller(AppInstaller):
     def recover(self) -> None:
         """Recover ComfyUI on a new instance."""
         log("Recovering ComfyUI...")
+        self._migrate_flat_venv()
 
         if needs_clone(self.app_dir, restored_names(COMFYUI_SYNC_PATHS, "comfyui")):
             log("App directory missing, doing full install", "warn")
@@ -210,7 +214,7 @@ class ComfyUIInstaller(AppInstaller):
         prepare_app_dir(self.app_dir)
         if wipe:
             wipe_venv(self.venv_dir)
-        os.makedirs(self.state.venvs_dir, exist_ok=True)
+        os.makedirs(os.path.dirname(self.venv_dir), exist_ok=True)
         run(["python3", "-m", "venv", self.venv_dir])
         self._ensure_torch()
         self._install_requirements(self.app_dir, timeout=timeout)

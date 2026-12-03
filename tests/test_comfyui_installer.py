@@ -8,6 +8,7 @@ from unittest.mock import patch, MagicMock
 import pytest
 
 from cloudgpu.remote.apps.comfyui import ComfyUIInstaller
+from cloudgpu.remote.arch import current_arch
 from cloudgpu.remote.state import State
 
 
@@ -33,7 +34,7 @@ class TestComfyUIInstaller:
 
     def test_paths(self, installer, tmp_persistent_dir):
         assert installer.app_dir == os.path.join(tmp_persistent_dir, "apps", "comfyui")
-        assert installer.venv_dir == os.path.join(tmp_persistent_dir, "venvs", "comfyui")
+        assert installer.venv_dir == os.path.join(tmp_persistent_dir, "venvs", current_arch(), "comfyui")
         assert installer.launch_script == os.path.join(
             tmp_persistent_dir, "cloudgpu", "bin", "comfyui"
         )
