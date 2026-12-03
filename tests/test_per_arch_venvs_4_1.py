@@ -101,6 +101,7 @@ class Host:
         stack.enter_context(patch.object(cls, "_ensure_torch",
                                          lambda inst: self.torch.append(inst.venv_dir)))
         stack.enter_context(patch.object(cls, "_install_requirements"))
+        stack.enter_context(patch(f"{module}.record_lock"))  # 4.3: pip freeze as cloudgpu-app
         if app == "comfyui":
             stack.enter_context(patch(f"{module}.app_step"))
         else:

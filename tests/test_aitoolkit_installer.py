@@ -268,7 +268,8 @@ class TestInstallAfterARestore:
               patch.object(AIToolkitInstaller, "_build_ui"),
               patch.object(AIToolkitInstaller, "_ensure_node"),
               patch.object(AIToolkitInstaller, "_ensure_torch"),
-              patch.object(AIToolkitInstaller, "_create_venv")):
+              patch.object(AIToolkitInstaller, "_create_venv"),
+              patch(f"{module}.record_lock")):  # 4.3: recording runs pip freeze as cloudgpu-app
             self.trust, self.pull = trust, pull
             yield
 

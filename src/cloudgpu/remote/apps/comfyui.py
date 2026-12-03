@@ -6,7 +6,8 @@ import os
 import stat
 import time
 
-from ..arch import arch_venv_dir
+from ..arch import arch_venv_dir, current_arch
+from ..locks import choose_lock, install_lock, record_lock
 from ..pins import get_pin
 from ..installer import AppInstaller, clone_repo, needs_clone, restored_names
 from ..run_as_app import app_step
@@ -14,7 +15,7 @@ from ..service import (app_status, ensure_torch, install_requirements_as_app, in
                        prepare_app_dir, prepare_venv_checks, service_active, wipe_venv)
 from ..utils import (run, pip_install, pip_install_torch, venv_python, check_torch_cuda,
                      checkout_pin_as_app, git_version_as_app, requirements_present, torch_cuda_status,
-                     trust_repo_as_app, log)
+                     torch_index_url, trust_repo_as_app, log)
 
 COMFYUI_PORT = 8188
 
@@ -65,20 +66,28 @@ class ComfyUIInstaller(AppInstaller):
         checkout_pin_as_app(self.app_dir, pin)  # never a pull; raises unless HEAD is the pin
         commit = pin.commit
 
-        # 2. Create venv with
-        if not os.path.exists(self.venv_dir):
+        # 2. Create venv. Only a new venv is installed from a package lock (4.3), and only a new
+        # one unlocked records one: an existing venv is left as it is.
+        lock = None
+        created = not os.path.exists(self.venv_dir)
+        if created:
             log("Creating venv (for PyTorch)...")
             os.makedirs(os.path.dirname(self.venv_dir), exist_ok=True)
             run(["python3", "-m", "venv", self.venv_dir])
+            lock = self._choose_lock()
         else:
             log("Venv already exists")
 
-        # 3. Verify PyTorch CUDA and install torchvision/torchaudio in venv
-        self._ensure_torch()
+        if lock:
+            # 3-4. The lock is the venv: torch trio and both apps' requirements at its versions.
+            self._install_lock(lock)
+        else:
+            # 3. Verify PyTorch CUDA and install torchvision/torchaudio in venv
+            self._ensure_torch()
 
-        # 4. Install requirements
-        log("Installing ComfyUI requirements...")
-        self._install_requirements(self.app_dir, timeout=600)
+            # 4. Install requirements
+            log("Installing ComfyUI requirements...")
+            self._install_requirements(self.app_dir, timeout=600)
 
         # 5. Clone ComfyUI-Manager
         custom_nodes = os.path.join(self.app_dir, "custom_nodes")
@@ -93,8 +102,11 @@ class ComfyUIInstaller(AppInstaller):
         checkout_pin_as_app(manager_dir, manager_pin)  # never a pull
         manager_commit = manager_pin.commit
 
-        # Install manager requirements if they exist
-        self._install_requirements(manager_dir, timeout=120)
+        # Install manager requirements if they exist (the lock already has them)
+        if not lock:
+            self._install_requirements(manager_dir, timeout=120)
+            if created:
+                self._record_lock()
 
         # 6. Create launch script + systemd service
         self._create_launch_script()
@@ -238,9 +250,33 @@ class ComfyUIInstaller(AppInstaller):
             wipe_venv(self.venv_dir)
         os.makedirs(os.path.dirname(self.venv_dir), exist_ok=True)
         run(["python3", "-m", "venv", self.venv_dir])
+        lock = self._choose_lock()
+        if lock:
+            self._install_lock(lock)
+            return
         self._ensure_torch()
         self._install_requirements(self.app_dir, timeout=timeout)
         self._install_requirements(self._manager_dir, timeout=120)
+        self._record_lock()
+
+    def _lock_pins(self) -> dict[str, str]:
+        """The pins this venv serves: ComfyUI's and the Manager's (a lock is made for both)."""
+        return {app: get_pin(app).commit for app in ("comfyui", "comfyui-manager")}
+
+    def _choose_lock(self) -> str | None:
+        """The package lock a new venv installs, for this architecture and the current pins."""
+        return choose_lock(self.name, current_arch(), self._lock_pins(), self.state.cloudgpu_dir)
+
+    def _install_lock(self, lock: str) -> None:
+        """Install the lock as cloudgpu-app in place of ensure_torch and the -r installs."""
+        prepare_venv_checks(self.venv_dir)
+        install_lock(self.venv_dir, lock, install=pip_install, check=check_torch_cuda,
+                     index_url=torch_index_url())
+
+    def _record_lock(self) -> None:
+        """Record this venv's packages as the lock for this architecture and the current pins."""
+        record_lock(self.venv_dir, self.state.cloudgpu_dir, current_arch(), self.name,
+                    self._lock_pins(), step=app_step)
 
     def _install_requirements(self, directory: str, *, timeout: int) -> None:
         """Install ``directory``'s requirements as cloudgpu-app, if it has any.

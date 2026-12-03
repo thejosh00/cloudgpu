@@ -8,6 +8,7 @@ import sys
 import time
 
 from ..arch import arch_venv_dir, current_arch
+from ..locks import choose_lock, install_lock, lock_names, record_lock
 from ..pins import get_pin
 from ..installer import AppInstaller, clone_repo, needs_clone, restored_names
 from ..run_as_app import CouldNotRun, app_step
@@ -128,18 +129,20 @@ class AIToolkitInstaller(AppInstaller):
         checkout_pin_as_app(self.app_dir, pin)  # never a pull; raises unless HEAD is the pin
         commit = pin.commit
 
-        # 2. Create venv
+        # 2. Create venv. Only a new venv is installed from a package lock (4.3), and only a new
+        # one unlocked records one: an existing venv is left as it is.
         if not os.path.exists(self.venv_dir):
             log("Creating venv (for PyTorch)...")
             self._create_venv()
+            self._fill_new_venv()
         else:
             log("Venv already exists")
 
-        # 3. Verify PyTorch CUDA and install torchvision/torchaudio in venv
-        self._ensure_torch()
+            # 3. Verify PyTorch CUDA and install torchvision/torchaudio in venv
+            self._ensure_torch()
 
-        # 4. Install requirements (large dep set; aarch64 may compile sdists)
-        self._install_requirements()
+            # 4. Install requirements (large dep set; aarch64 may compile sdists)
+            self._install_requirements()
 
         # 5. Wire the UI's training-python resolution to our venv
         self._ensure_venv_symlink()
@@ -303,8 +306,27 @@ class AIToolkitInstaller(AppInstaller):
         if wipe:
             wipe_venv(self.venv_dir)
         self._create_venv()
+        self._fill_new_venv()
+
+    def _fill_new_venv(self) -> None:
+        """Install a venv _create_venv just made: from the package lock for this architecture and
+        the current pin if there is one, else as before locks and then record one (4.3)."""
+        lock = choose_lock(self.name, current_arch(), self._lock_pins(), self.state.cloudgpu_dir)
+        if lock:
+            prepare_venv_checks(self.venv_dir)
+            install_lock(self.venv_dir, lock, install=pip_install, check=check_torch_cuda,
+                         index_url=torch_index_url())
+            if "torchcodec" not in lock_names(lock):
+                self._install_torchcodec()  # the unlocked install didn't get it either
+            return
         self._ensure_torch()
         self._install_requirements()
+        record_lock(self.venv_dir, self.state.cloudgpu_dir, current_arch(), self.name,
+                    self._lock_pins(), step=app_step)
+
+    def _lock_pins(self) -> dict[str, str]:
+        """The pins this venv serves: ai-toolkit's."""
+        return {"ai-toolkit": get_pin("ai-toolkit").commit}
 
     def _create_venv(self) -> None:
         """Create the venv and bring its pip up to date.
