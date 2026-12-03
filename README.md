@@ -292,7 +292,7 @@ records nothing, so a missing sample is never mistaken for "no capacity".
 │   ├── state.json       # Tracks installed apps
 │   └── bin/             # Launch scripts
 ├── apps/
-│   └── comfyui/         # App source (git clone)
+│   └── comfyui/         # App source (git clone, checked out at its pin in src/cloudgpu/remote/pins.json)
 └── venvs/
     ├── arm64/           # One venv per app per architecture (GH200)
     │   ├── comfyui/

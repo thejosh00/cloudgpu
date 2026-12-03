@@ -1,0 +1,14 @@
+{
+  "comfyui": {
+    "repo": "https://github.com/comfyanonymous/ComfyUI.git",
+    "commit": "9e7bef501473f86a55fa6a2a6b8eb651e0f1ceac"
+  },
+  "comfyui-manager": {
+    "repo": "https://github.com/ltdrdata/ComfyUI-Manager.git",
+    "commit": "967de883db87b4da4be310b90b654d4f573adda7"
+  },
+  "ai-toolkit": {
+    "repo": "https://github.com/ostris/ai-toolkit.git",
+    "commit": "e811eda3e4ab1684542eafc63ad3648d8dc532d9"
+  }
+}

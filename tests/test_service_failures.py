@@ -83,7 +83,7 @@ class Box:
             patch(f"{m}.pip_install"), patch(f"{m}.pip_install_torch"),
             patch(f"{m}.install_requirements_as_app"),
             patch(f"{m}.prepare_app_dir"), patch(f"{m}.prepare_venv_checks"),
-            patch(f"{m}.trust_repo_as_app"), patch(f"{m}.git_pull_as_app"),
+            patch(f"{m}.trust_repo_as_app"), patch(f"{m}.checkout_pin_as_app"),
             patch(f"{m}.git_version_as_app", return_value="abc1234"),
             patch(f"{m}.check_torch_cuda", return_value=True),
             patch(f"{m}.torch_cuda_status", return_value=True),

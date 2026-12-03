@@ -25,6 +25,7 @@ import pytest
 from cloudgpu.remote import run_as_app as helper
 from cloudgpu.remote.apps.aitoolkit import AIToolkitInstaller
 from cloudgpu.remote.apps.comfyui import ComfyUIInstaller
+from cloudgpu.remote.pins import Pin
 from cloudgpu.remote.state import State
 
 APP_USER = "cloudgpu-app"
@@ -172,7 +173,25 @@ def clone_with_hook(box: Sandbox, origin: Path, dest: Path, label: str) -> None:
     git("clone", "-q", str(origin), str(dest))
     git("config", "pull.ff", "only", cwd=dest)
     executable(dest / ".git" / "hooks" / "post-merge", PLANTED_SCRIPT.format(label=label, root=box.root))
+    # 4.2: installs check out a pin instead of pulling; the same planted hook fires on checkout.
+    os.symlink("post-merge", dest / ".git" / "hooks" / "post-checkout")
     new_upstream_commit(origin)
+
+
+@pytest.fixture(autouse=True)
+def pins_at_upstream_head(tmp_path):
+    """4.2: each app is pinned to the head of its local upstream (tmp_path/origin, and
+    tmp_path/manager-origin for ComfyUI-Manager) as it is when the install asks."""
+    def get_pin(app):
+        origin = tmp_path / ("manager-origin" if app == "comfyui-manager" else "origin")
+        try:
+            commit = git("rev-parse", "HEAD", cwd=origin)
+        except (subprocess.CalledProcessError, OSError):
+            commit = "0" * 40  # no upstream: a pin it can't have
+        return Pin(app, str(origin), commit)
+    with (patch("cloudgpu.remote.apps.comfyui.get_pin", side_effect=get_pin),
+          patch("cloudgpu.remote.apps.aitoolkit.get_pin", side_effect=get_pin)):
+        yield
 
 
 @pytest.fixture
@@ -213,7 +232,6 @@ def make_installer(tmp_path: Path, cls):
 class ComfyUIApp:
     cls = ComfyUIInstaller
     module = "cloudgpu.remote.apps.comfyui"
-    repo_const = "COMFYUI_REPO"
     stubbed = ("pip_install", "pip_install_torch", "install_service")
     methods: tuple[str, ...] = ()
 
@@ -221,7 +239,6 @@ class ComfyUIApp:
 class AIToolkitApp:
     cls = AIToolkitInstaller
     module = "cloudgpu.remote.apps.aitoolkit"
-    repo_const = "AITOOLKIT_REPO"
     stubbed = ("pip_install", "pip_install_torch", "install_service")
     methods = ("_ensure_torch", "_install_requirements", "_ensure_node")
 
@@ -273,9 +290,12 @@ def toolkit(box, tmp_path):
 
 class TestGitAsApp:
     def test_pull_and_its_hook_run_only_as_app(self, box, app):
-        """Bug: a hook planted in .git runs as ubuntu on the next install, with passwordless sudo."""
+        """Bug: a hook planted in .git runs as ubuntu on the next install, with passwordless sudo.
+        Since 4.2 the update is a fetch and checkout of the pin, never a pull."""
         app.install()
-        pulls = [c for c in box.calls() if c.startswith("git ran as") and " pull" in c]
+        assert not [c for c in box.calls() if c.startswith("git ran as") and " pull" in c]
+        pulls = [c for c in box.calls() if c.startswith("git ran as")
+                 and (" fetch" in c or " checkout" in c)]
         assert pulls
         assert all(f"ran as {APP_USER}" in c for c in pulls), pulls
         box.assert_only_as_app("planted hook")
@@ -306,7 +326,7 @@ class TestGitAsApp:
         clone_with_hook(box, upstream(tmp_path / "origin"), Path(installer.app_dir), "planted hook")
         manager_origin = upstream(tmp_path / "manager-origin")
         module = ComfyUIApp.module
-        with (patch(f"{module}.MANAGER_REPO", str(manager_origin)), patch(f"{module}.pip_install"),
+        with (patch(f"{module}.pip_install"),
               patch(f"{module}.install_service"), patch(f"{module}.check_torch_cuda", return_value=True)):
             installer.install()
         box.assert_only_as_app("git")
@@ -355,10 +375,10 @@ class TestWhenItCannotRun:
         box.assert_never_ran("planted hook")
         assert box.direct() == []
 
-    def test_failed_pull_fails_the_install(self, box, app):
-        """Bug: a pull that really failed is ignored, and the install goes on with old code."""
-        git("remote", "set-url", "origin", "/nonexistent", cwd=Path(app.app_dir))
-        with pytest.raises(subprocess.CalledProcessError):
+    def test_failed_pull_fails_the_install(self, box, app, tmp_path):
+        """Bug: a fetch that really failed is ignored, and the install goes on with old code."""
+        shutil.rmtree(tmp_path / "origin")  # the pin's upstream is gone (4.2: fetch, not pull)
+        with pytest.raises(RuntimeError):
             app.install()
         box.assert_never_ran("planted hook")
 
@@ -370,7 +390,7 @@ class TestNewInstance:
         useradd = box.index("sudo useradd")
         share = box.index("sudo chgrp", app.app_dir)
         writable = box.index("sudo chmod -R g+rwX", app.app_dir)
-        pull = box.index("git ran as", " pull")
+        pull = box.index("git ran as", " fetch")
         assert useradd < share < pull
         assert useradd < writable < pull
 
@@ -381,7 +401,7 @@ class TestNewInstance:
         assert f"directory = {app.app_dir}" in config
         assert "directory = *" not in config
         assert not (box.root / "caller-home" / ".gitconfig").exists()
-        assert box.index("safe.directory", app.app_dir) < box.index("git ran as", " pull")
+        assert box.index("safe.directory", app.app_dir) < box.index("git ran as", " fetch")
 
     @pytest.mark.parametrize("spec", [ComfyUIApp, AIToolkitApp], ids=["comfyui", "ai-toolkit"])
     def test_trust_is_redone_on_recovery(self, box, tmp_path, spec):
@@ -411,10 +431,7 @@ class TestNewInstance:
         manager_origin = upstream(tmp_path / "manager-origin")
         names = [patch(f"{spec.module}.{n}") for n in spec.stubbed]
         names.append(patch(f"{spec.module}.check_torch_cuda", return_value=True))
-        names.append(patch(f"{spec.module}.{spec.repo_const}", str(origin)))
-        if spec is ComfyUIApp:
-            names.append(patch(f"{spec.module}.MANAGER_REPO", str(manager_origin)))
-        else:
+        if spec is not ComfyUIApp:
             names += [patch.object(spec.cls, m) for m in spec.methods]
             names.append(patch.object(spec.cls, "_build_ui"))
         for p in names:

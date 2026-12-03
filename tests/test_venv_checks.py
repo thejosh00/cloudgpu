@@ -250,7 +250,8 @@ def app(request, tmp_persistent_dir):
     patches = [patch(f"{module}.install_service"),
                patch(f"{module}.pip_install"),
                patch(f"{module}.pip_install_torch"),
-               patch(f"{module}.service_active", return_value="active")]
+               patch(f"{module}.service_active", return_value="active"),
+               patch(f"{module}.checkout_pin_as_app")]  # app_dir is no checkout here (4.2)
     if cls is AIToolkitInstaller:
         patches += [patch.object(cls, "_ensure_node"),
                     patch.object(cls, "_build_ui"),
@@ -308,7 +309,7 @@ class TestInstallAndRecovery:
         installer, module = app
         sandbox.torch(cuda=True)
         with (patch(f"{module}.run", return_value=MagicMock(returncode=1, stdout="")),
-              patch(f"{module}.git_pull_as_app"), patch(f"{module}.app_step", create=True)):
+              patch(f"{module}.checkout_pin_as_app"), patch(f"{module}.app_step", create=True)):
             installer.install()
         assert sandbox.index("sudo useradd") < sandbox.index(f"-u {APP_USER} -- {installer.venv_dir}")
         assert (Path(installer.venv_dir) / GOOD_VENV).exists()

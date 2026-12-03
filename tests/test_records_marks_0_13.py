@@ -324,7 +324,7 @@ class ToolkitHost:
 
     def stubs(self, **overrides) -> ExitStack:
         stack = ExitStack()
-        for name in ("prepare_app_dir", "prepare_venv_checks", "trust_repo_as_app", "git_pull_as_app"):
+        for name in ("prepare_app_dir", "prepare_venv_checks", "trust_repo_as_app", "checkout_pin_as_app"):
             stack.enter_context(patch(f"{AIT}.{name}"))
         stack.enter_context(patch(f"{AIT}.git_version_as_app", return_value="abc1234"))
         stack.enter_context(patch(f"{AIT}.check_torch_cuda", side_effect=self.check))

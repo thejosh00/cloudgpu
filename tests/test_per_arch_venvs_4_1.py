@@ -82,7 +82,7 @@ class Host:
         stack.enter_context(patch("platform.machine",
                                   return_value=MACHINES[arch]))
         for name in ("prepare_venv_checks", "prepare_app_dir", "trust_repo_as_app",
-                     "git_pull_as_app"):
+                     "checkout_pin_as_app"):
             stack.enter_context(patch(f"{module}.{name}"))
         stack.enter_context(patch(f"{module}.git_version_as_app", return_value="abc1234"))
         stack.enter_context(patch(f"{module}.check_torch_cuda", return_value=True))

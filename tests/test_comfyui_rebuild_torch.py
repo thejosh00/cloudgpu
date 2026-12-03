@@ -23,7 +23,7 @@ from cloudgpu.remote.state import State
 
 # Wherever a step may be looked up from: the installer, and the shared venv helpers.
 MODULES = ["cloudgpu.remote.apps.comfyui", "cloudgpu.remote.service"]
-NOOPS = ("prepare_venv_checks", "prepare_app_dir", "trust_repo_as_app", "git_pull_as_app",
+NOOPS = ("prepare_venv_checks", "prepare_app_dir", "trust_repo_as_app", "checkout_pin_as_app",
          "install_service", "migrate_ownership", "ensure_app_user")
 
 

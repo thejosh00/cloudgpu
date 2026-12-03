@@ -8,12 +8,13 @@ import sys
 import time
 
 from ..arch import arch_venv_dir, current_arch
+from ..pins import get_pin
 from ..installer import AppInstaller, clone_repo, needs_clone, restored_names
 from ..run_as_app import CouldNotRun, app_step
 from ..service import (app_status, ensure_torch, install_requirements_as_app, install_service,
                        prepare_app_dir, prepare_venv_checks, service_active, wipe_venv)
 from ..utils import (VenvCheckUnavailable, run, pip_install, pip_install_torch,
-                     check_torch_cuda, git_pull_as_app, git_version_as_app, requirements_present,
+                     check_torch_cuda, checkout_pin_as_app, git_version_as_app, requirements_present,
                      run_venv_check, torch_cuda_status, torch_index_url, trust_repo_as_app,
                      venv_python, log)
 
@@ -24,7 +25,7 @@ AITOOLKIT_PORT = 8675
 # upstream's defaults under the app dir. Declared here once; local/apps.py imports it.
 AITOOLKIT_SYNC_PATHS = ("apps/ai-toolkit/datasets", "apps/ai-toolkit/output")
 
-AITOOLKIT_REPO = "https://github.com/ostris/ai-toolkit.git"
+# ai-toolkit's repo and commit: remote/pins.json ("ai-toolkit").
 NODE_VERSION = "22.17.1"  # README requires Node > 20
 
 # Run as cloudgpu-app (see _patched_requirements). argv: the requirements file, the file to write.
@@ -114,17 +115,18 @@ class AIToolkitInstaller(AppInstaller):
         # 1. Clone repo. The first clone stays ubuntu's: apps_dir isn't cloudgpu-app's to write,
         # and there's nothing planted in a path that doesn't exist yet.
         # A directory holding only what a restore from the bucket put there is not an install.
+        pin = get_pin("ai-toolkit")
         fresh = needs_clone(self.app_dir, restored_names(AITOOLKIT_SYNC_PATHS, "ai-toolkit"))
         if fresh:
             log("Cloning AI Toolkit...")
             os.makedirs(self.state.apps_dir, exist_ok=True)
-            clone_repo(AITOOLKIT_REPO, self.app_dir, run)
+            clone_repo(pin.repo, self.app_dir, run)
         prepare_app_dir(self.app_dir)
-        if fresh:
-            trust_repo_as_app(self.app_dir)
-        else:
-            log("AI Toolkit repo already exists, pulling latest...")
-            git_pull_as_app(self.app_dir)
+        trust_repo_as_app(self.app_dir)
+        if not fresh:
+            log(f"AI Toolkit repo already exists, moving it to its pin {pin.commit[:12]}...")
+        checkout_pin_as_app(self.app_dir, pin)  # never a pull; raises unless HEAD is the pin
+        commit = pin.commit
 
         # 2. Create venv
         if not os.path.exists(self.venv_dir):
@@ -158,6 +160,7 @@ class AIToolkitInstaller(AppInstaller):
             "node_arch": self._arch(),
             "installed_at": time.time(),
             "version": self._get_version(),
+            "commit": commit,
         })
 
         log("AI Toolkit installed successfully!")
@@ -200,6 +203,10 @@ class AIToolkitInstaller(AppInstaller):
         # also catches an arch switch, where every .so in the venv is wrong)
         prepare_venv_checks(self.venv_dir)
         trust_repo_as_app(self.app_dir)  # for reading its version, here and in `status`
+        prepare_app_dir(self.app_dir)
+        pin = get_pin("ai-toolkit")
+        checkout_pin_as_app(self.app_dir, pin)  # never a pull; raises unless HEAD is the pin
+        commit = pin.commit
         if not check_torch_cuda(self.venv_dir):
             log("PyTorch CUDA broken, rebuilding venv...", "warn")
             self._rebuild_venv(wipe=True)
@@ -231,6 +238,7 @@ class AIToolkitInstaller(AppInstaller):
             "node_arch": self._arch(),
             "recovered_at": time.time(),
             "version": self._get_version(),
+            "commit": commit,
         })
 
         log("AI Toolkit recovery complete!")

@@ -213,7 +213,7 @@ def stubs():
     active = []
 
     def start(spec: Spec, torch=healthy):
-        names = ["git_pull_as_app", "trust_repo_as_app", "install_service"]
+        names = ["checkout_pin_as_app", "trust_repo_as_app", "install_service"]
         ps = [patch(f"{spec.module}.{n}") for n in names]
         ps.append(patch(f"{spec.module}.git_version_as_app", return_value="abc"))
         ps.append(patch(f"{spec.module}.check_torch_cuda", side_effect=torch))

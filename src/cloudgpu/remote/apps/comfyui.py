@@ -7,12 +7,13 @@ import stat
 import time
 
 from ..arch import arch_venv_dir
+from ..pins import get_pin
 from ..installer import AppInstaller, clone_repo, needs_clone, restored_names
 from ..run_as_app import app_step
 from ..service import (app_status, ensure_torch, install_requirements_as_app, install_service,
                        prepare_app_dir, prepare_venv_checks, service_active, wipe_venv)
 from ..utils import (run, pip_install, pip_install_torch, venv_python, check_torch_cuda,
-                     git_pull_as_app, git_version_as_app, requirements_present, torch_cuda_status,
+                     checkout_pin_as_app, git_version_as_app, requirements_present, torch_cuda_status,
                      trust_repo_as_app, log)
 
 COMFYUI_PORT = 8188
@@ -21,8 +22,7 @@ COMFYUI_PORT = 8188
 # inputs, and saved workflows and settings. Declared here once; local/apps.py imports it.
 COMFYUI_SYNC_PATHS = ("apps/comfyui/output", "apps/comfyui/input", "apps/comfyui/user")
 
-COMFYUI_REPO = "https://github.com/comfyanonymous/ComfyUI.git"
-MANAGER_REPO = "https://github.com/ltdrdata/ComfyUI-Manager.git"
+# Repo and commit of ComfyUI ("comfyui") and ComfyUI-Manager ("comfyui-manager"): remote/pins.json.
 
 
 class ComfyUIInstaller(AppInstaller):
@@ -52,17 +52,18 @@ class ComfyUIInstaller(AppInstaller):
         # 1. Clone ComfyUI. The first clone stays ubuntu's: apps_dir isn't cloudgpu-app's to write,
         # and there's nothing planted in a path that doesn't exist yet.
         # A directory holding only what a restore from the bucket put there is not an install.
+        pin, manager_pin = get_pin("comfyui"), get_pin("comfyui-manager")
         fresh = needs_clone(self.app_dir, restored_names(COMFYUI_SYNC_PATHS, "comfyui"))
         if fresh:
             log("Cloning ComfyUI...")
             os.makedirs(self.state.apps_dir, exist_ok=True)
-            clone_repo(COMFYUI_REPO, self.app_dir, run)
+            clone_repo(pin.repo, self.app_dir, run)
         prepare_app_dir(self.app_dir)
-        if fresh:
-            trust_repo_as_app(self.app_dir)
-        else:
-            log("ComfyUI repo already exists, pulling latest...")
-            git_pull_as_app(self.app_dir)
+        trust_repo_as_app(self.app_dir)
+        if not fresh:
+            log(f"ComfyUI repo already exists, moving it to its pin {pin.commit[:12]}...")
+        checkout_pin_as_app(self.app_dir, pin)  # never a pull; raises unless HEAD is the pin
+        commit = pin.commit
 
         # 2. Create venv with
         if not os.path.exists(self.venv_dir):
@@ -85,10 +86,12 @@ class ComfyUIInstaller(AppInstaller):
         if not os.path.exists(manager_dir):
             log("Cloning ComfyUI-Manager...")
             app_step(["mkdir", "-p", custom_nodes], timeout=60)
-            app_step(["git", "clone", MANAGER_REPO, manager_dir], timeout=600)
+            app_step(["git", "clone", manager_pin.repo, manager_dir], timeout=600)
         else:
-            log("ComfyUI-Manager already exists, pulling latest...")
-            git_pull_as_app(manager_dir)
+            log(f"ComfyUI-Manager already exists, moving it to its pin {manager_pin.commit[:12]}...")
+        trust_repo_as_app(manager_dir)
+        checkout_pin_as_app(manager_dir, manager_pin)  # never a pull
+        manager_commit = manager_pin.commit
 
         # Install manager requirements if they exist
         self._install_requirements(manager_dir, timeout=120)
@@ -104,6 +107,8 @@ class ComfyUIInstaller(AppInstaller):
             "venv_dir": self.venv_dir,
             "installed_at": time.time(),
             "version": self._get_version(),
+            "commit": commit,
+            "manager_commit": manager_commit,
         })
 
         log("ComfyUI installed successfully!")
@@ -141,6 +146,7 @@ class ComfyUIInstaller(AppInstaller):
         # Verify PyTorch CUDA (system packages may differ on new instance)
         prepare_venv_checks(self.venv_dir)
         trust_repo_as_app(self.app_dir)  # for reading its version, here and in `status`
+        commit, manager_commit = self._checkout_pins()
         if not check_torch_cuda(self.venv_dir):
             log("PyTorch CUDA broken, rebuilding venv...", "warn")
             self._rebuild_venv(wipe=True, timeout=600)
@@ -156,9 +162,25 @@ class ComfyUIInstaller(AppInstaller):
             "venv_dir": self.venv_dir,
             "recovered_at": time.time(),
             "version": self._get_version(),
+            "commit": commit,
+            "manager_commit": manager_commit,
         })
 
         log("ComfyUI recovery complete!")
+
+    def _checkout_pins(self) -> tuple[str, str | None]:
+        """Recover: move ComfyUI and (if there) ComfyUI-Manager to their pins, never pulling.
+        Returns the commits checked out; None for a Manager that isn't there."""
+        prepare_app_dir(self.app_dir)
+        pin = get_pin("comfyui")
+        checkout_pin_as_app(self.app_dir, pin)  # raises unless HEAD ends at the pin
+        manager_commit = None
+        if os.path.isdir(os.path.join(self._manager_dir, ".git")):
+            manager_pin = get_pin("comfyui-manager")
+            trust_repo_as_app(self._manager_dir)
+            checkout_pin_as_app(self._manager_dir, manager_pin)
+            manager_commit = manager_pin.commit
+        return pin.commit, manager_commit
 
     def get_status(self) -> dict:
         """Get current ComfyUI status."""

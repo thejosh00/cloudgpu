@@ -16,7 +16,7 @@ class TestAIToolkitInstaller:
     def no_real_sudo(self):
         module = "cloudgpu.remote.apps.aitoolkit"
         with (patch(f"{module}.prepare_venv_checks"), patch(f"{module}.prepare_app_dir"),
-              patch(f"{module}.trust_repo_as_app"), patch(f"{module}.git_pull_as_app"),
+              patch(f"{module}.trust_repo_as_app"), patch(f"{module}.checkout_pin_as_app"),
               patch(f"{module}.git_version_as_app", return_value="abc1234")):
             yield
 
@@ -260,7 +260,7 @@ class TestInstallAfterARestore:
     def no_real_sudo(self):
         module = "cloudgpu.remote.apps.aitoolkit"
         with (patch(f"{module}.prepare_venv_checks"), patch(f"{module}.prepare_app_dir"),
-              patch(f"{module}.trust_repo_as_app") as trust, patch(f"{module}.git_pull_as_app") as pull,
+              patch(f"{module}.trust_repo_as_app") as trust, patch(f"{module}.checkout_pin_as_app") as pull,
               patch(f"{module}.git_version_as_app", return_value="abc1234"),
               patch(f"{module}.install_service"), patch(f"{module}.pip_install"),
               patch(f"{module}.check_torch_cuda", return_value=True),
@@ -312,7 +312,7 @@ class TestInstallAfterARestore:
             with open(path) as f:
                 assert f.read() == text
         self.trust.assert_called_once_with(installer.app_dir)
-        self.pull.assert_not_called()
+        assert [c.args[0] for c in self.pull.call_args_list] == [installer.app_dir]  # the pin (4.2)
         assert installer.state.get_app("ai-toolkit")["status"] == "installed"
         assert os.path.islink(os.path.join(installer.app_dir, "venv"))
         assert not os.path.exists(installer.app_dir + ".clone")

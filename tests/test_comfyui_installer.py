@@ -17,7 +17,7 @@ class TestComfyUIInstaller:
     def no_real_sudo(self):
         module = "cloudgpu.remote.apps.comfyui"
         with (patch(f"{module}.prepare_venv_checks"), patch(f"{module}.prepare_app_dir"),
-              patch(f"{module}.trust_repo_as_app"), patch(f"{module}.git_pull_as_app"),
+              patch(f"{module}.trust_repo_as_app"), patch(f"{module}.checkout_pin_as_app"),
               patch(f"{module}.git_version_as_app", return_value="abc1234")):
             yield
 
@@ -131,7 +131,7 @@ class TestInstallAfterARestore:
     def no_real_sudo(self):
         module = "cloudgpu.remote.apps.comfyui"
         with (patch(f"{module}.prepare_venv_checks"), patch(f"{module}.prepare_app_dir") as prepare,
-              patch(f"{module}.trust_repo_as_app") as trust, patch(f"{module}.git_pull_as_app") as pull,
+              patch(f"{module}.trust_repo_as_app") as trust, patch(f"{module}.checkout_pin_as_app") as pull,
               patch(f"{module}.git_version_as_app", return_value="abc1234"),
               patch(f"{module}.install_service"), patch(f"{module}.pip_install"),
               patch(f"{module}.check_torch_cuda", return_value=True),
@@ -175,8 +175,8 @@ class TestInstallAfterARestore:
         # the repo's own file in a restored directory arrives where nothing was in its way
         assert os.path.isfile(os.path.join(installer.app_dir, "output", "_output_images_will_be_put_here"))
         # treated as a first install, not an update of an existing one
-        self.trust.assert_called_once_with(installer.app_dir)
-        self.pull.assert_not_called()
+        self.trust.assert_any_call(installer.app_dir)  # and the Manager's, since 4.2
+        assert self.pull.call_args_list[0].args[0] == installer.app_dir  # checked out at the pin
         self.prepare.assert_called_once_with(installer.app_dir)
         assert installer.state.get_app("comfyui")["status"] == "installed"
         assert not os.path.exists(installer.app_dir + ".clone")  # nothing left beside it
@@ -195,7 +195,7 @@ class TestInstallAfterARestore:
         with patch("cloudgpu.remote.apps.comfyui.run", run):
             installer.install()
         assert run.clones == []
-        self.pull.assert_any_call(installer.app_dir)
+        assert self.pull.call_args_list[0].args[0] == installer.app_dir  # moved to the pin
 
     def test_a_clone_interrupted_while_moving_in_is_done_again(self, installer):
         self._restored(installer)

@@ -139,10 +139,38 @@ def trust_repo_as_app(repo: str) -> None:
     app_step(["git", "config", "--global", "--add", "safe.directory", repo], timeout=60)
 
 
-def git_pull_as_app(repo: str) -> None:
-    """Pull as APP_USER, because a hook or config in .git is theirs to write."""
-    trust_repo_as_app(repo)
-    app_step(["git", "-C", repo, "pull"], timeout=600)
+def _has_commit_as_app(repo: str, commit: str) -> bool:
+    result = app_step(["git", "-C", repo, "cat-file", "-e", f"{commit}^{{commit}}"],
+                      capture=True, check=False, timeout=60)
+    return result.returncode == 0
+
+
+def checkout_pin_as_app(repo: str, pin) -> str:
+    """Move the checkout at ``repo`` to ``pin.commit`` (a pins.Pin) as APP_USER, and return it.
+
+    Never pulls: the commit is fetched from ``pin.repo`` only if the checkout doesn't have it,
+    then checked out detached. Run as APP_USER because a hook or config in .git is theirs to
+    write; the caller has already trusted the repo (trust_repo_as_app). Not forced, so a file
+    of the person's that a restore put over the repo's is never overwritten (git refuses
+    instead). Raises RuntimeError naming app, repo and commit if upstream doesn't have it.
+    """
+    if not _has_commit_as_app(repo, pin.commit):
+        log(f"Fetching {pin.app} pinned commit {pin.commit[:12]} from {pin.repo}...")
+        # By sha first (GitHub serves any reachable commit), then every branch and tag.
+        for refspec in ([pin.commit], ["+refs/heads/*:refs/remotes/origin/*", "--tags"]):
+            app_step(["git", "-C", repo, "fetch", pin.repo, *refspec], check=False, timeout=600)
+            if _has_commit_as_app(repo, pin.commit):
+                break
+        else:
+            raise RuntimeError(
+                f"{pin.app}: pinned commit {pin.commit} could not be fetched from {pin.repo} "
+                f"(not there, or the repo couldn't be reached); "
+                f"{repo} was left as it was. Fix the pin in src/cloudgpu/remote/pins.json.")
+    app_step(["git", "-C", repo, "checkout", "--quiet", "--detach", pin.commit], timeout=600)
+    head = app_step(["git", "-C", repo, "rev-parse", "HEAD"], capture=True, timeout=60).stdout.strip()
+    if head != pin.commit:
+        raise RuntimeError(f"{pin.app}: {repo} is at {head}, not at its pin {pin.commit}.")
+    return head
 
 
 def git_version_as_app(repo: str) -> str | None:
