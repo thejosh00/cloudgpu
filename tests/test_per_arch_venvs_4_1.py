@@ -79,7 +79,7 @@ class Host:
 
     def mocks(self, stack: ExitStack, app: str, arch: str) -> None:
         cls, module = APPS[app]
-        stack.enter_context(patch("cloudgpu.remote.arch.platform.machine",
+        stack.enter_context(patch("platform.machine",
                                   return_value=MACHINES[arch]))
         for name in ("prepare_venv_checks", "prepare_app_dir", "trust_repo_as_app",
                      "git_pull_as_app"):
@@ -235,7 +235,7 @@ def test_f_unit_symlink_pip_path_and_record_name_this_architectures_venv(host, a
         assert venv in spec["rw_paths"]
         assert host.state.get_app(app)["venv_dir"] == venv
         cls, module = APPS[app]
-        with (patch("cloudgpu.remote.arch.platform.machine", return_value=MACHINES[arch]),
+        with (patch("platform.machine", return_value=MACHINES[arch]),
               patch(f"{module}.torch_cuda_status", return_value=True),
               patch(f"{module}.service_active", return_value="active"),
               patch(f"{module}.git_version_as_app", return_value="abc1234")):
