@@ -21,7 +21,7 @@ import click
 from rich.console import Console
 from rich.markup import escape
 
-from cloudgpu.local import apps, capacity, config, configs, display, lambda_api, liveness, orchestration, profiles, ssh, sync
+from cloudgpu.local import apps, capacity, config, configs, display, lambda_api, liveness, orchestration, pins, profiles, ssh, sync
 
 console = Console()
 
@@ -402,11 +402,23 @@ def status(host: str | None, config_name: str | None) -> None:
 
     display.show_detection(status_data.get("detection", {}))
     display.show_status(status_data.get("apps", {}))
+    _show_pins(status_data.get("apps", {}))
     if "sync" in status_data:
         _show_sync(status_data["sync"])
     if overdue:
         display.error(f"Instance is past its auto-terminate deadline (see above); run 'cloudgpu down -C {config_name}'.")
         sys.exit(1)
+
+
+def _show_pins(apps: dict) -> None:
+    """The pinned vs installed commit of each installed app (4.2), from the app records the
+    instance reported and the local pins file. A pins file that can't be read is said, not fatal."""
+    try:
+        current = {pin.app: pin for pin in pins.show()}
+    except pins.PinError as e:
+        display.error(f"Can't compare commits to their pins: {escape(str(e))}")
+        return
+    display.show_pins(pins.pinned_vs_installed(apps, current))
 
 
 # A last success older than this many intervals (or STALE_FLOOR_SECONDS, if longer) is stale.
@@ -2002,6 +2014,41 @@ def capacity_report() -> None:
     display.show_capacity_report(path, samples, skipped, reports)
     if all("problem" in r for r in reports):
         sys.exit(1)
+
+
+@cli.group(name="pin")
+def pin_group() -> None:
+    """Show or move the commits ComfyUI, ComfyUI-Manager and ai-toolkit install at (remote/pins.json)."""
+    pass
+
+
+@pin_group.command(name="show")
+def pin_show() -> None:
+    """Print each app's repo and pinned commit."""
+    try:
+        current = pins.show()
+    except pins.PinError as e:
+        display.error(escape(str(e)))
+        sys.exit(1)
+    for pin in current:
+        click.echo(f"{pin.app}  {pin.repo}  {pin.commit}")
+
+
+@pin_group.command(name="upgrade")
+@click.argument("app")
+def pin_upgrade(app: str) -> None:
+    """Move APP's pin to upstream's current head (git ls-remote only) and write it to the local
+    pins file, for you to review and commit; the next `up` installs it."""
+    try:
+        old, new = pins.upgrade(app)
+    except pins.PinError as e:
+        display.error(escape(str(e)))
+        sys.exit(1)
+    if old == new:
+        click.echo(f"{app}: {old} (already at upstream's head, pin unchanged)")
+    else:
+        click.echo(f"{app}: {old} -> {new}")
+        click.echo(f"Wrote {pins.PINS_FILE}; review and commit it, then the next `up` installs it.")
 
 
 @cli.group(name="lambda")

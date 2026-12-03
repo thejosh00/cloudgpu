@@ -118,6 +118,23 @@ def show_status(apps: dict) -> None:
     console.print(table)
 
 
+def show_pins(rows: list) -> None:
+    """Pinned vs installed commit per app part, from local.pins.pinned_vs_installed. A commit
+    that differs from its pin is red and says so."""
+    if not rows:
+        return
+    table = Table(title="Pinned commits")
+    table.add_column("App", style="bold")
+    table.add_column("Pinned")
+    table.add_column("Installed")
+    table.add_column("")
+    for name, pinned, installed, state in rows:
+        style = {"match": "green", "differs": "red"}.get(state, "yellow")
+        label = "MISMATCH: differs from pin" if state == "differs" else state
+        table.add_row(name, (pinned or "no pin")[:12], (installed or "-")[:12], f"[{style}]{label}[/{style}]")
+    console.print(table)
+
+
 def _price(cents_per_hour: int | None) -> str:
     """Format Lambda's price (cents/hour) as a dollar string."""
     if cents_per_hour is None:
