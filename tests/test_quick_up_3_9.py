@@ -26,6 +26,7 @@ from cloudgpu.remote import service
 from cloudgpu.remote.installer import needs_clone
 from tests.fake_lambda import FakeLambda
 from tests.test_app_dir_as_app import (AIToolkitApp, ComfyUIApp, box, clone_with_hook,  # noqa: F401
+                                       pins_at_upstream_head,  # 4.2: pinned to the local upstream
                                        make_installer, plant_ui, upstream)
 from tests.test_up_verify_2_3 import DEAD, GEN, RECORDED_ENV, _profile, _up, report  # noqa: F401
 

@@ -108,7 +108,9 @@ class Host:
         fakes = {"run": self.run, "app_step": self.app_step, "run_stoppable": self.run_stoppable,
                  "torch_index_url": lambda: INDEX,
                  # Starts a real service and waits for it to settle; not this item's concern.
-                 "install_service": lambda spec: None}
+                 "install_service": lambda spec: None,
+                 # 4.2: the pin checkout is git in app_dir, not the venv; these app dirs are no repos.
+                 "checkout_pin_as_app": lambda repo, pin: pin.commit}
         for module_name in MODULES:
             module = importlib.import_module(module_name)
             for name, fake in fakes.items():
