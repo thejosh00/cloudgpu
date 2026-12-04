@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import pwd
+import stat
 import subprocess
 import sys
 
@@ -27,8 +28,9 @@ def run(
     timeout: int = 600,
     check: bool = True,
     capture: bool = False,
+    clean_env: bool = False,
 ) -> subprocess.CompletedProcess:
-    """Run a subprocess with sensible defaults.
+    """Run a subprocess with sensible defaults (``clean_env``: ``env`` is the whole environment).
 
     Args:
         cmd: Command and arguments.
@@ -39,7 +41,9 @@ def run(
         capture: Capture stdout/stderr instead of streaming.
     """
     full_env = None
-    if env:
+    if clean_env:
+        full_env = dict(env or {})
+    elif env:
         full_env = {**os.environ, **env}
 
     if capture:
@@ -62,19 +66,116 @@ def run(
         )
 
 
+# Left at the top of a venv by service.seal_venv once it is the installer's and nothing in it is
+# writable by group or others. Only counts (is_sealed) when the installer owns it and the venv's
+# top, bin and site-packages dirs are the installer's and not group/other-writable, so
+# cloudgpu-app can't plant one: it can't write a sealed venv, and one it can write isn't sealed.
+SEALED_MARKER = ".cloudgpu-sealed"
+LEGACY_SHARED_MARKER = ".cloudgpu-app-shared"  # what earlier versions left on a shared venv
+
+
+class UnsafePipInput(RuntimeError):
+    """A pip install as the installer was refused: the venv isn't sealed, or an input isn't one
+    only the installer can write (an apps/ path, a symlink, a group-writable file, a VCS or
+    local reference)."""
+
+
+def installer_uid() -> int:
+    return os.getuid()
+
+
+def _owned_not_shared(path: str, *, directory: bool) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    kind_ok = stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode)
+    return (kind_ok and st.st_uid in (installer_uid(), 0)
+            and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH | stat.S_ISGID))
+
+
+def is_sealed(venv_dir: str) -> bool:
+    """Whether ``venv_dir`` is sealed: an installer-owned marker in an installer-owned venv whose
+    top, bin and site-packages dirs nobody else can write, and no marker of an earlier shared
+    venv. A few lstats, so a quick `up` (3.9) keeps a sealed venv without walking it."""
+    if os.path.lexists(os.path.join(venv_dir, LEGACY_SHARED_MARKER)):
+        return False
+    if not _owned_not_shared(os.path.join(venv_dir, SEALED_MARKER), directory=False):
+        return False
+    dirs = [venv_dir, os.path.join(venv_dir, "bin"), os.path.join(venv_dir, "lib")]
+    lib = os.path.join(venv_dir, "lib")
+    try:
+        for name in os.listdir(lib):
+            dirs.append(os.path.join(lib, name))
+            dirs.append(os.path.join(lib, name, "site-packages"))
+    except OSError:
+        pass
+    return all(_owned_not_shared(d, directory=True) for d in dirs if os.path.lexists(d)
+               or d in (venv_dir,))
+
+
+_FILE_OPTIONS = ("-r", "--requirement", "-c", "--constraint")
+_REFUSED_OPTIONS = ("-e", "--editable", "-f", "--find-links", "--src", "-t", "--target",
+                    "--prefix", "--root")
+
+
+def _check_input_file(path: str) -> None:
+    real = os.path.abspath(path)
+    if "apps" in real.split(os.sep):
+        raise UnsafePipInput(f"{path} is under apps/, which cloudgpu-app can write; resolve it as "
+                             f"cloudgpu-app and install the frozen list instead")
+    if not _owned_not_shared(real, directory=False):
+        raise UnsafePipInput(f"{path} isn't a regular file only the installer can write")
+
+
+def check_pip_args(args: tuple[str, ...]) -> None:
+    """Refuse any pip argument that could hand the installer's pip something cloudgpu-app wrote.
+
+    Files (-r/-c) must be regular installer-owned files nobody else can write, never under apps/.
+    Package arguments must be names (with a version spec), never a path, URL or VCS reference.
+    """
+    it = iter(args)
+    for arg in it:
+        opt, eq, value = arg.partition("=")
+        if opt in _REFUSED_OPTIONS:
+            raise UnsafePipInput(f"pip option {opt} isn't allowed in an install as the installer")
+        if opt in _FILE_OPTIONS:
+            _check_input_file(value if eq else next(it, ""))
+            continue
+        if arg in ("--index-url", "-i", "--extra-index-url", "--timeout"):
+            next(it, None)  # chosen by the installer itself (the torch CUDA index)
+            continue
+        if arg.startswith("-"):
+            continue
+        if ("/" in arg or ":" in arg or arg.startswith(".") or "@" in arg
+                or os.path.lexists(arg)):
+            raise UnsafePipInput(f"{arg!r} isn't a package name; only names install as the "
+                                 f"installer")
+
+
 def pip_install(venv_dir: str, *args: str, timeout: int = 600) -> None:
-    """Run pip install in a venv as APP_USER, never as the caller.
+    """Run pip install in a sealed venv as the installer (ubuntu), never as APP_USER.
 
     The venv's pip is a script run by the venv's Python, which loads every .pth file in
-    site-packages before pip starts. APP_USER can write those, so whatever the packages named
-    here, running it as the caller would run APP_USER's files as a user with passwordless sudo.
-    Raises CouldNotRun if it can't run as APP_USER; there's no fallback to the caller. The venv
-    must already be shared with APP_USER (service.prepare_venv_checks). As the ``-r`` installs
-    (service.install_requirements_as_app): no caller environment, no tokens, PATH given.
+    site-packages first, so the venv must be sealed (is_sealed: nothing in it cloudgpu-app can
+    write), and every file pip is given must be one only the installer can write (a package lock,
+    or a frozen name==version list from frozen.write_frozen), never anything under apps/.
+    Raises UnsafePipInput otherwise, before pip runs. Known gap (ARCHITECTURE.md, 4.4): the names
+    in a frozen list were chosen by a cloudgpu-app-writable requirements file, so a package it
+    names can carry a .pth that runs as the installer on the next install. Only PATH and HOME
+    reach pip (no tokens), from /, with umask 022 so nothing it writes is group-writable.
     """
+    if not is_sealed(venv_dir):
+        raise UnsafePipInput(f"{venv_dir} isn't sealed; pip won't run in it as the installer")
+    check_pip_args(args)
     pip = os.path.join(venv_dir, "bin", "pip")
-    app_step([pip, "install", *args],
-             env={"PATH": os.environ.get("PATH", os.defpath)}, timeout=timeout)
+    env = {"PATH": os.environ.get("PATH", os.defpath),
+           "HOME": os.environ.get("HOME", "/"), "PIP_NO_INPUT": "1"}
+    old = os.umask(0o022)
+    try:
+        run([pip, "install", *args], cwd="/", env=env, clean_env=True, timeout=timeout)
+    finally:
+        os.umask(old)
 
 
 def requirements_present(path: str) -> bool:

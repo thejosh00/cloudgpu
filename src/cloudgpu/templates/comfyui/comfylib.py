@@ -19,8 +19,10 @@ Design notes:
   don't show up in the instance's process list).
 - Custom nodes install at the ``rev=`` the profile gives (``custom_node(url, rev="<sha>")``);
   one with no rev is cloned once and then left where it is, never pulled.
-- Custom nodes run as ``cloudgpu-app``: that user can write them and the venv, so their git hooks
-  and the venv's pip must never run as ``ubuntu``. They get none of the tokens.
+- Custom nodes' git steps run as ``cloudgpu-app``: that user can write them, so their git hooks
+  must never run as ``ubuntu``. They get none of the tokens. The venv is sealed (read-only to
+  ``cloudgpu-app``): a node's requirements are resolved as ``cloudgpu-app`` and the frozen
+  ``name==version`` list is installed by this user with ``--no-deps``.
 - A custom node's requirements install with the ComfyUI package lock in effect for this
   architecture as a pip constraint (``-c``), so they can't move a package the lock pins; with no
   lock in effect (none, or one made for other pins) they install as before, and it says so.
@@ -230,22 +232,30 @@ def custom_node(git_url: str, *, name: str | None = None, rev: str | None = None
         # This architecture's ComfyUI venv (venvs/<arch>/comfyui, as remote/arch.py names it;
         # the same test, inline, so naming the venv needs nothing from the remote tool).
         arch = "arm64" if platform.machine() in ("aarch64", "arm64") else "x64"
-        pip = Path(venvs) / arch / "comfyui" / "bin" / "pip"
-        if pip.exists():
-            cmd = [str(pip), "install", "-r", str(req)]
+        venv = Path(venvs) / arch / "comfyui"
+        if (venv / "bin" / "pip").exists():
+            # The venv is sealed (4.4): cloudgpu-app resolves the node's requirements without
+            # installing, this user installs the frozen name==version list with --no-deps
+            # (service.install_requirements_as_app). The requirements file itself never reaches
+            # this user's pip.
             constraints, lock = _lock_constraints(arch)
-            step = f"install requirements for custom node {name}"
-            if not constraints:
-                _run_as_app(step, cmd)
-                return dest
-            cmd += ["-c", constraints]
+            helper = os.environ.get("CLOUDGPU_RUN_AS_APP")
+            remote = Path(helper).parent if helper else None
+            if remote is None or not (remote / "locks.py").exists():
+                _fail(f"can't install requirements for custom node {name}: the remote tool "
+                      f"has no frozen installs; run this via `cloudgpu up`.")
             try:
-                _run_as_app(step, cmd,
-                            hint=f" Its requirements may conflict with the ComfyUI package lock "
-                                 f"{lock}, which they install under so a node can't move a "
-                                 f"package it pins.")
+                service = _load_remote(remote, "service")
+                service.install_requirements_as_app(str(venv), str(req), timeout=1800,
+                                                    constraints=constraints)
+            except Exception as e:  # noqa: BLE001 - any failure stops the provision clearly
+                hint = (f" Its requirements may conflict with the ComfyUI package lock {lock}, "
+                        f"which they install under so a node can't move a package it pins."
+                        if lock else "")
+                _fail(f"couldn't install requirements for custom node {name}: {e}.{hint}")
             finally:
-                os.unlink(constraints)
+                if constraints:
+                    os.unlink(constraints)
     return dest
 
 

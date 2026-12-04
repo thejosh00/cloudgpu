@@ -29,8 +29,10 @@ import stat
 import time
 from typing import Any, Callable
 
+from .frozen import resolve_as_app, write_frozen
 from .run_as_app import app_step
-from .utils import APP_USER, log, run
+from .utils import (APP_USER, LEGACY_SHARED_MARKER, SEALED_MARKER, is_sealed, log, pip_install,
+                    run, torch_index_url)
 
 
 APP_HOME = f"/var/lib/{APP_USER}"  # instance-local; owned by APP_USER (caches live here)
@@ -91,7 +93,7 @@ def ensure_app_user() -> None:
 # stopped part way) is walked; one with it isn't, because the walk touches every file and on the
 # NFS filesystem costs minutes per tree on every `up` (plan item 3.9). Being inside the tree, it
 # goes when the tree does (a wiped venv, a re-cloned app).
-SHARED_MARKER = ".cloudgpu-app-shared"
+SHARED_MARKER = LEGACY_SHARED_MARKER
 
 
 def is_shared(path: str) -> bool:
@@ -135,30 +137,82 @@ def prepare_app_dir(app_dir: str) -> None:
 
 
 def prepare_venv_checks(venv_dir: str) -> None:
-    """Make sure ``cloudgpu-app`` exists and can read and write ``venv_dir``, so checks and
-    installs can run as it.
-
-    Not for read-only callers: this creates the user and changes ownership. On a new
-    instance the user doesn't exist yet, and a venv from an earlier (ubuntu-run) version
-    may not have been migrated, so install and recovery call this before checking.
-    """
+    """Make sure ``cloudgpu-app`` exists, so venv checks can run as it (it reads, never writes,
+    a sealed venv). The venv is no longer shared with it (4.4): see seal_venv."""
     ensure_app_user()
-    migrate_ownership([venv_dir])
 
 
-def install_requirements_as_app(venv_dir: str, requirements: str, *, timeout: int) -> None:
-    """``pip install -r`` as cloudgpu-app, because pip builds what a requirements file names.
+def seal_venv(venv_dir: str) -> None:
+    """Make ``venv_dir`` the installer's and writable by nobody else, then mark it sealed (4.4).
 
-    cloudgpu-app can write those files, and ubuntu has passwordless sudo. Raises if it can't run or
-    pip fails. The venv must already be shared with cloudgpu-app: ensure_torch does that, and runs
-    before this in every install and rebuild. Nothing installs as ubuntu any more, so there are no
-    files of ubuntu's to share again here. No token reaches pip: a requirements file that needs
-    one has to get it some other way. PATH is for sdist compiles, as sudo may reset it. pip's cache
-    and temp files go to cloudgpu-app's own HOME and /tmp, and it streams its output.
+    cloudgpu-app reads and runs it (a+rX) but can't write any file or directory in it, so the
+    installer's pip, which runs the venv's Python, never loads a file cloudgpu-app wrote. setgid
+    goes, so nothing created later inherits the cloudgpu-app group. Only for a venv the installer
+    has just made: one an earlier version shared is rebuilt (discard_unsealed_venv), not sealed,
+    because sealing wouldn't remove a file already planted in it. The marker goes last, by
+    ``install``, which replaces a symlink rather than following it.
     """
-    pip = os.path.join(venv_dir, "bin", "pip")
-    app_step([pip, "install", "-r", requirements],
-             env={"PATH": os.environ.get("PATH", os.defpath)}, timeout=timeout)
+    user = pwd.getpwuid(os.getuid())
+    import grp
+    group = grp.getgrgid(user.pw_gid).gr_name
+    run(["sudo", "chown", "-hR", f"{user.pw_name}:{group}", venv_dir])
+    run(["sudo", "chmod", "-R", "go-w,a+rX", venv_dir])
+    run(["sudo", "find", venv_dir, "-type", "d", "-exec", "chmod", "g-s", "{}", "+"])
+    run(["sudo", "rm", "-f", os.path.join(venv_dir, SHARED_MARKER)])
+    run(["sudo", "install", "-m", "644", "-o", user.pw_name, "-g", group, "/dev/null",
+         os.path.join(venv_dir, SEALED_MARKER)])
+
+
+def discard_unsealed_venv(venv_dir: str) -> bool:
+    """Remove a venv this version didn't seal, so it is rebuilt; True if one was removed.
+
+    A venv an earlier version left shared read/write with cloudgpu-app (or the 4.1 migration
+    moved into place, or a build that stopped before its seal) may hold a file cloudgpu-app
+    planted, which making it read-only wouldn't remove. A sealed one is kept (quick `up`, 3.9).
+    """
+    if not os.path.lexists(venv_dir) or is_sealed(venv_dir):
+        return False
+    log(f"{venv_dir} isn't sealed against cloudgpu-app (an earlier version shared it); "
+        f"rebuilding it", "warn")
+    wipe_venv(venv_dir)
+    return True
+
+
+def create_venv(venv_dir: str) -> None:
+    """Make a new venv as the installer, seal it, and upgrade its pip as the installer, so it has
+    ``install --report`` (pip 22.2+) for frozen.resolve_as_app."""
+    os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
+    run(["python3", "-m", "venv", venv_dir])
+    seal_venv(venv_dir)
+    pip_install(venv_dir, "--upgrade", "pip", timeout=300)
+
+
+def install_requirements_as_app(venv_dir: str, requirements: str, *, timeout: int,
+                                constraints: str | None = None) -> None:
+    """Install what ``requirements`` names into a sealed venv: resolved as cloudgpu-app, installed
+    by the installer from a frozen list.
+
+    ``requirements`` (an app's or a custom node's, under apps/) is cloudgpu-app-writable, so only
+    cloudgpu-app's pip reads it, with ``--dry-run`` (frozen.resolve_as_app). What it would install
+    is frozen to strict ``name==version`` lines in an installer-owned file, which the installer's
+    pip installs with ``--no-deps`` from the installer's own indexes (PyPI, plus the torch CUDA
+    index); an ``--index-url`` the requirements file names isn't passed on. Raises NotFrozen,
+    CouldNotRun or UnsafePipInput rather than install anything else.
+    """
+    index_url = torch_index_url()
+    lines = resolve_as_app(venv_dir, requirements, constraints=constraints, index_url=index_url,
+                           timeout=timeout)
+    if not lines:
+        log(f"Nothing new to install for {requirements}")
+        return
+    frozen = write_frozen(lines)
+    try:
+        args = ["--no-deps", "-r", frozen]
+        if index_url:
+            args += ["--extra-index-url", index_url]
+        pip_install(venv_dir, *args, timeout=timeout)
+    finally:
+        os.unlink(frozen)
 
 
 def ensure_torch(venv_dir: str, *, prepare: Callable[[str], None], check: Callable[[str], bool],

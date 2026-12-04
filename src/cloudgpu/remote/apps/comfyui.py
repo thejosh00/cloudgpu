@@ -12,7 +12,8 @@ from ..pins import get_pin
 from ..installer import AppInstaller, clone_repo, needs_clone, restored_names
 from ..run_as_app import app_step
 from ..service import (app_status, ensure_torch, install_requirements_as_app, install_service,
-                       prepare_app_dir, prepare_venv_checks, service_active, wipe_venv)
+                       prepare_app_dir, prepare_venv_checks, service_active, wipe_venv,
+                       create_venv, discard_unsealed_venv)
 from ..utils import (run, pip_install, pip_install_torch, venv_python, check_torch_cuda,
                      checkout_pin_as_app, git_version_as_app, requirements_present, torch_cuda_status,
                      torch_index_url, trust_repo_as_app, log)
@@ -49,6 +50,7 @@ class ComfyUIInstaller(AppInstaller):
         """Install ComfyUI from scratch."""
         log("Installing ComfyUI...")
         self._migrate_flat_venv()
+        self._discard_unsealed_venv()
 
         # 1. Clone ComfyUI. The first clone stays ubuntu's: apps_dir isn't cloudgpu-app's to write,
         # and there's nothing planted in a path that doesn't exist yet.
@@ -72,8 +74,7 @@ class ComfyUIInstaller(AppInstaller):
         created = not os.path.exists(self.venv_dir)
         if created:
             log("Creating venv (for PyTorch)...")
-            os.makedirs(os.path.dirname(self.venv_dir), exist_ok=True)
-            run(["python3", "-m", "venv", self.venv_dir])
+            create_venv(self.venv_dir)
             lock = self._choose_lock()
         else:
             log("Venv already exists")
@@ -143,6 +144,7 @@ class ComfyUIInstaller(AppInstaller):
         """Recover ComfyUI on a new instance."""
         log("Recovering ComfyUI...")
         self._migrate_flat_venv()
+        self._discard_unsealed_venv()
 
         if needs_clone(self.app_dir, restored_names(COMFYUI_SYNC_PATHS, "comfyui")):
             log("App directory missing, doing full install", "warn")
@@ -226,8 +228,15 @@ class ComfyUIInstaller(AppInstaller):
             "workdir": self.app_dir,
             "port": COMFYUI_PORT,
             # Only its own dirs are writable (models, outputs, custom nodes live under app_dir).
-            "rw_paths": [self.app_dir, self.venv_dir],
+            # Not the venv: it is sealed, read-only to cloudgpu-app (4.4).
+            "rw_paths": [self.app_dir],
         }
+
+    def _discard_unsealed_venv(self) -> None:
+        """A venv this version didn't seal (shared by an earlier one, or moved by the 4.1
+        migration) is removed so it is rebuilt; what the profiles put in it has to go back."""
+        if discard_unsealed_venv(self.venv_dir):
+            self.state.mark_reprovision(self.name)
 
     def _ensure_torch(self) -> None:
         """Working CUDA torch plus matching vision/audio, as ai-toolkit gets (service.ensure_torch)."""
@@ -248,8 +257,7 @@ class ComfyUIInstaller(AppInstaller):
         prepare_app_dir(self.app_dir)
         if wipe:
             wipe_venv(self.venv_dir)
-        os.makedirs(os.path.dirname(self.venv_dir), exist_ok=True)
-        run(["python3", "-m", "venv", self.venv_dir])
+        create_venv(self.venv_dir)
         lock = self._choose_lock()
         if lock:
             self._install_lock(lock)
@@ -268,7 +276,8 @@ class ComfyUIInstaller(AppInstaller):
         return choose_lock(self.name, current_arch(), self._lock_pins(), self.state.cloudgpu_dir)
 
     def _install_lock(self, lock: str) -> None:
-        """Install the lock as cloudgpu-app in place of ensure_torch and the -r installs."""
+        """Install the lock (as the installer, into the sealed venv) in place of ensure_torch and
+        the -r installs."""
         prepare_venv_checks(self.venv_dir)
         install_lock(self.venv_dir, lock, install=pip_install, check=check_torch_cuda,
                      index_url=torch_index_url())
@@ -279,7 +288,8 @@ class ComfyUIInstaller(AppInstaller):
                     self._lock_pins(), step=app_step)
 
     def _install_requirements(self, directory: str, *, timeout: int) -> None:
-        """Install ``directory``'s requirements as cloudgpu-app, if it has any.
+        """Install ``directory``'s requirements, if it has any: resolved as cloudgpu-app, installed
+        frozen by the installer (service.install_requirements_as_app).
         prepare_app_dir must have run, so cloudgpu-app can read them."""
         requirements = os.path.join(directory, "requirements.txt")
         if requirements_present(requirements):

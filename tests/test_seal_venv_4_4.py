@@ -14,6 +14,7 @@ No sudo, pip or network: run/app_step are stubbed in-process; modes are real, in
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import types
 from pathlib import Path
@@ -44,6 +45,8 @@ def calls(monkeypatch):
 
     def fake_run(cmd, **kw):
         ran.append(list(cmd))
+        if list(cmd[:3]) == ["sudo", "rm", "-rf"]:  # as root's rm would
+            shutil.rmtree(cmd[3], ignore_errors=True)
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
     def fake_app_step(cmd, **kw):
@@ -68,7 +71,8 @@ def test_seal_makes_venv_installer_owned_and_not_group_writable(tmp_path, calls)
     assert any("chmod -R" in c and "go-w" in c for c in flat), flat
     assert any("g-s" in c for c in flat), flat
     assert any(c.startswith("sudo install") and utils.SEALED_MARKER in c for c in flat), flat
-    assert not any(APP_USER in c for c in flat), "a sealed venv is never given to cloudgpu-app"
+    assert not any(APP_USER in c for cmd in calls.run for c in cmd
+                   if not c.endswith(service.SHARED_MARKER)), "never given to cloudgpu-app"
     assert not any("g+rwX" in c or "g+s" in c for c in flat), flat
 
 

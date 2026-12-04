@@ -13,8 +13,9 @@ from ..pins import get_pin
 from ..installer import AppInstaller, clone_repo, needs_clone, restored_names
 from ..run_as_app import CouldNotRun, app_step
 from ..service import (app_status, ensure_torch, install_requirements_as_app, install_service,
-                       prepare_app_dir, prepare_venv_checks, service_active, wipe_venv)
-from ..utils import (VenvCheckUnavailable, run, pip_install, pip_install_torch,
+                       prepare_app_dir, prepare_venv_checks, service_active, wipe_venv,
+                       create_venv, discard_unsealed_venv)
+from ..utils import (UnsafePipInput, VenvCheckUnavailable, run, pip_install, pip_install_torch,
                      check_torch_cuda, checkout_pin_as_app, git_version_as_app, requirements_present,
                      run_venv_check, torch_cuda_status, torch_index_url, trust_repo_as_app,
                      venv_python, log)
@@ -112,6 +113,8 @@ class AIToolkitInstaller(AppInstaller):
         """Install AI Toolkit from scratch."""
         log("Installing AI Toolkit...")
         self._migrate_flat_venv()
+        if discard_unsealed_venv(self.venv_dir):  # shared by an earlier version: rebuilt
+            self.state.mark_reprovision(self.name)
 
         # 1. Clone repo. The first clone stays ubuntu's: apps_dir isn't cloudgpu-app's to write,
         # and there's nothing planted in a path that doesn't exist yet.
@@ -190,6 +193,8 @@ class AIToolkitInstaller(AppInstaller):
         """Recover AI Toolkit on a new instance."""
         log("Recovering AI Toolkit...")
         self._migrate_flat_venv()
+        if discard_unsealed_venv(self.venv_dir):  # shared by an earlier version: rebuilt
+            self.state.mark_reprovision(self.name)
 
         if needs_clone(self.app_dir, restored_names(AITOOLKIT_SYNC_PATHS, "ai-toolkit")):
             log("App directory missing, doing full install", "warn")
@@ -282,7 +287,8 @@ class AIToolkitInstaller(AppInstaller):
             "port": AITOOLKIT_PORT,
             # Only its own dirs are writable (UI, datasets and training outputs live under app_dir),
             # plus the HF cache that its jobs and profile provisioning, as this user, both fill.
-            "rw_paths": [self.app_dir, self.venv_dir, self.hf_home],
+            # Not the venv: it is sealed, read-only to cloudgpu-app (4.4).
+            "rw_paths": [self.app_dir, self.hf_home],
         }
 
     def _setup_service(self) -> None:
@@ -335,12 +341,8 @@ class AIToolkitInstaller(AppInstaller):
         resolver and wheel-tag work that this dependency set is best installed
         with a current pip.
         """
-        os.makedirs(os.path.dirname(self.venv_dir), exist_ok=True)
-        run(["python3", "-m", "venv", self.venv_dir])
-        # The upgrade runs the venv's pip, so it runs as cloudgpu-app (utils.pip_install), and
-        # the venv ubuntu just made has to be shared with it first.
-        prepare_venv_checks(self.venv_dir)
-        pip_install(self.venv_dir, "--upgrade", "pip", timeout=300)
+        # Made, sealed and its pip upgraded by the installer (4.4): cloudgpu-app can't write it.
+        create_venv(self.venv_dir)
 
     def _ensure_torch(self) -> None:
         """Make sure the venv has a working CUDA PyTorch, plus vision/audio (shared with ComfyUI)."""
@@ -398,9 +400,9 @@ class AIToolkitInstaller(AppInstaller):
         log("Installing torchcodec (video/audio dataset support)...")
         try:
             pip_install(self.venv_dir, *args, timeout=600)
-        except CouldNotRun:
-            # Not torchcodec's failure: nothing can run as cloudgpu-app, so the install can't
-            # be trusted to go on, and pip must not be tried any other way.
+        except (CouldNotRun, UnsafePipInput):
+            # Not torchcodec's failure: the venv isn't sealed or an input isn't safe, so the
+            # install can't be trusted to go on, and pip must not be tried any other way.
             raise
         except Exception as e:
             log(f"torchcodec install failed ({e}); video and audio datasets "

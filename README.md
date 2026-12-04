@@ -68,8 +68,13 @@ hidden, and only the app's own dirs on the persistent filesystem (plus its priva
 in `/var/lib/cloudgpu-app` and `/tmp`) are writable. That keeps third-party code away
 from the root-only Lambda key used by auto-terminate. Setup and provisioning still run
 as `ubuntu`, which shares the app dirs through the `cloudgpu-app` group; existing
-filesystems are migrated to that group automatically on install/recover, once per app dir and
-venv (a `.cloudgpu-app-shared` file at the top marks one done). cloudgpu's own
+filesystems are migrated to that group automatically on install/recover, once per app dir
+(a `.cloudgpu-app-shared` file at the top marks one done). App venvs are not shared: they are
+sealed, owned by `ubuntu` and read-only to `cloudgpu-app` (a `.cloudgpu-sealed` file, owned by
+`ubuntu` in a venv only `ubuntu` can write, marks one done); a venv an earlier version shared is
+rebuilt on the next `up`. Packages go into a venv as `ubuntu`, only from the package lock or from
+a `name==version` list `cloudgpu-app` resolved from a requirements file without installing
+(so ComfyUI-Manager can't install packages at runtime). cloudgpu's own
 checks of an app venv (`status`, install, recover) run its Python as `cloudgpu-app` too, never
 as `ubuntu`. Before install or recovery has created that user, `status` shows the app as
 `unverified` rather than running anything.
@@ -101,7 +106,8 @@ per architecture: `$CLOUDGPU_VENVS_DIR/<arch>/<app>`, where `<arch>` is `arm64` 
 time budget with `provision_timeout = 7200` (seconds) in the profile's `cloudgpu.toml`.
 
 The entry point runs as `ubuntu` with every secret from `secrets.env`, and `cloudgpu-app` can write
-the venvs and app dirs. So never run anything from those directly. Run it as `cloudgpu-app`, naming
+the app dirs (the venvs are read-only to it, but a package in them may have been named by a file it
+wrote). So never run anything from those directly. Run it as `cloudgpu-app`, naming
 the variables it needs; their values stay off the command line, and a named variable that isn't set
 stops the step:
 
