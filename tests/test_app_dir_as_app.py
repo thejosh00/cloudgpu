@@ -226,6 +226,12 @@ def make_installer(tmp_path: Path, cls):
     state._ensure_dirs()
     installer = cls(state)
     Path(installer.venv_dir).mkdir(parents=True)  # exists, so install() doesn't create one
+    # 4.4: a venv this version keeps is sealed (installer-owned, marker); an unsealed one is wiped
+    from cloudgpu.remote.utils import SEALED_MARKER
+    marker = Path(installer.venv_dir, SEALED_MARKER)
+    marker.write_text("")
+    marker.chmod(0o644)
+    Path(installer.venv_dir).chmod(0o755)
     return installer
 
 
