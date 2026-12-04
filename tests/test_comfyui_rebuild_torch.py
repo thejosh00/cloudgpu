@@ -15,11 +15,13 @@ from contextlib import ExitStack
 from unittest.mock import MagicMock, patch
 
 import pytest
+from tests.conftest import seal_test_venv
 
 from cloudgpu.remote import __main__ as remote_main
 from cloudgpu.remote import recovery
 from cloudgpu.remote.apps.comfyui import ComfyUIInstaller
 from cloudgpu.remote.state import State
+from cloudgpu.remote.utils import SEALED_MARKER
 
 # Wherever a step may be looked up from: the installer, and the shared venv helpers.
 MODULES = ["cloudgpu.remote.apps.comfyui", "cloudgpu.remote.service"]
@@ -59,6 +61,11 @@ class Host:
         if cmd[:3] == ["python3", "-m", "venv"]:
             os.makedirs(cmd[3], exist_ok=True)
             self.events.append("venv")
+        elif cmd[0] == "sudo" and any(a.startswith(self.installer.venv_dir) for a in cmd):
+            # seal_venv's steps (4.4): recorded once, as "seal", when the marker goes in last.
+            if cmd[-1] == os.path.join(self.installer.venv_dir, SEALED_MARKER):
+                seal_test_venv(self.installer.venv_dir)
+                self.events.append("seal")
         else:
             self.events.append("run " + " ".join(cmd))
         return MagicMock(returncode=0, stdout="")
@@ -116,13 +123,15 @@ def comfy(tmp_path):
 
 def host(installer, answers, *, venv: bool):
     if venv:
-        os.makedirs(installer.venv_dir, exist_ok=True)
+        seal_test_venv(installer.venv_dir)  # a venv 4.4 built and sealed: kept unless torch is broken
     stack = ExitStack()
     h = Host(installer, answers)
     h.stubs(stack)
     return h, stack
 
 
+# 4.4: a new venv is sealed, then its pip upgraded as the installer, before anything else.
+SEALED = ["seal", "pip --upgrade pip"]
 AFTER_TORCH = ["pip --no-deps torchvision torchaudio", "-r .", "-r custom_nodes/ComfyUI-Manager"]
 
 
@@ -132,7 +141,7 @@ class TestRebuildGetsTheTorchStep:
         h, stack = host(comfy, [False, True], venv=False)
         with stack:
             comfy.recover()
-        assert h.after("venv")[:7] == ["venv", "check:False", "cuda-torch", "check:True", *AFTER_TORCH], h.events
+        assert h.after("venv")[:9] == ["venv", *SEALED, "check:False", "cuda-torch", "check:True", *AFTER_TORCH], h.events
 
     def test_broken_torch_rebuild_installs_cuda_torch_rechecks_then_requirements(self, comfy):
         """Catches: the 'PyTorch CUDA broken' rebuild reinstalling requirements over a torch never fixed."""
@@ -140,7 +149,7 @@ class TestRebuildGetsTheTorchStep:
         with stack:
             comfy.recover()
         assert h.events[0] == "check:False"
-        assert h.after("wipe")[:8] == ["wipe", "venv", "check:False", "cuda-torch", "check:True",
+        assert h.after("wipe")[:10] == ["wipe", "venv", *SEALED, "check:False", "cuda-torch", "check:True",
                                        *AFTER_TORCH], h.events
 
     def test_rebuild_with_working_torch_skips_the_cuda_install_but_not_vision_audio(self, comfy):
@@ -148,7 +157,7 @@ class TestRebuildGetsTheTorchStep:
         h, stack = host(comfy, [False, True], venv=True)
         with stack:
             comfy.recover()
-        assert h.after("wipe")[:6] == ["wipe", "venv", "check:True", *AFTER_TORCH], h.events
+        assert h.after("wipe")[:8] == ["wipe", "venv", *SEALED, "check:True", *AFTER_TORCH], h.events
 
     def test_install_keeps_its_order(self, comfy):
         """Catches: sharing the torch step changing what install does, or its order."""

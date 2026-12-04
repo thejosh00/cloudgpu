@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests.conftest import seal_test_venv
 from cloudgpu.remote import utils
 from cloudgpu.remote.apps.aitoolkit import AIToolkitInstaller
 from cloudgpu.remote.apps.comfyui import ComfyUIInstaller
@@ -247,6 +248,7 @@ def app(request, tmp_persistent_dir):
     Path(installer.app_dir).mkdir(parents=True)
     Path(installer.ui_dir if cls is AIToolkitInstaller else installer.app_dir).mkdir(exist_ok=True)
     plant_venv(Path(installer.venv_dir))
+    seal_test_venv(installer.venv_dir)  # 4.4: a venv this version built is sealed; only that one is kept
     patches = [patch(f"{module}.install_service"),
                patch(f"{module}.pip_install"),
                patch(f"{module}.pip_install_torch"),
@@ -275,14 +277,19 @@ class TestInstallAndRecovery:
         assert sandbox.planted_runs() == [f"planted ran as {APP_USER}"]
 
     def test_recover_ensures_user_and_access_before_checking(self, sandbox, app):
-        """Bug: losing this order deletes good venvs, or checks a venv the user can't read."""
+        """Bug: losing this order deletes good venvs, or checks a venv the user can't read.
+
+        4.4: the venv is sealed (installer-owned, a+rX), so cloudgpu-app can read it without it
+        being shared: nothing may chgrp/chmod it to the app's group before the check."""
         installer, _ = app
         sandbox.torch(cuda=True)
         installer.recover()
         useradd = sandbox.index("sudo useradd")
-        share = sandbox.index("sudo chgrp", installer.venv_dir)
         check = sandbox.index(f"-u {APP_USER} -- {installer.venv_dir}")
-        assert useradd < share < check
+        assert useradd < check
+        assert not [c for c in sandbox.calls()
+                    if installer.venv_dir in c and ("chgrp" in c or "chmod" in c)], sandbox.calls()
+        assert (Path(installer.venv_dir) / GOOD_VENV).exists()
 
     def test_recover_keeps_venv_when_the_check_cannot_run(self, sandbox, app):
         """Bug: sudo failing mid-recovery deletes a good venv."""

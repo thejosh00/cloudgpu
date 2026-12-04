@@ -1,6 +1,7 @@
 """Provisioning runs venv binaries and custom-node git as cloudgpu-app, with only named tokens.
 
-cloudgpu-app can write the venvs and app_dir, and ubuntu has passwordless sudo and every secret
+cloudgpu-app can write app_dir (the venvs are sealed against it since 4.4: its pip only resolves a
+node's requirements, and ubuntu's installs the frozen result), and ubuntu has passwordless sudo and every secret
 during provisioning. These tests use no real sudo or instance and made-up token values: a fake
 sudo first on PATH records every call, and the planted pip, python and git hook record who ran
 them. The fake sudo deliberately doesn't clean the environment, so a token only stays out of a
@@ -18,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.conftest import seal_test_venv
 import cloudgpu.remote
 from cloudgpu import cli
 from cloudgpu.local import profiles, ssh, sync
@@ -66,6 +68,21 @@ exit {exit_code}
 """
 
 
+# The venv's pip (4.4): records who ran it, as PLANTED does (appending, as it runs twice), and
+# answers --report (cloudgpu-app's dry-run resolve) with one package from an index.
+PLANTED_PIP = """#!/bin/bash
+S={sandbox}
+echo "pip ran as ${{FAKE_SUDO_TARGET:-the caller, directly}} in $PWD" >> "$S/calls.log"
+echo "pip argv: $*" >> "$S/calls.log"
+env >> "$S/pip.env"
+touch "$S/pip.wrote"
+case " $* " in
+  *" --report "*) echo '{{"version": "1", "install": [{{"metadata": {{"name": "somepackage", "version": "1.0"}}, "download_info": {{"url": "https://files.pythonhosted.org/somepackage-1.0.whl"}}}}]}}' ;;
+esac
+exit 0
+"""
+
+
 # First on PATH: records who ran git, then runs the real one.
 GIT_SHIM = """#!/bin/bash
 echo "git ran as ${{FAKE_SUDO_TARGET:-the caller, directly}}: $*" >> {sandbox}/calls.log
@@ -96,6 +113,23 @@ class Sandbox:
 
     def plant(self, path: Path, label: str, exit_code: int = 0) -> Path:
         return executable(path, PLANTED.format(sandbox=self.root, label=label, exit_code=exit_code))
+
+    def pip_runs(self) -> list[tuple[str, str]]:
+        """(who, argv) for each run of the planted pip, in order."""
+        lines = self.log.splitlines()
+        return [(line.split(" ran as ", 1)[1].split(" in ", 1)[0],
+                 lines[i + 1].split("pip argv: ", 1)[1])
+                for i, line in enumerate(lines) if line.startswith("pip ran as ")]
+
+    def assert_pip_resolved_as_app_and_installed_frozen(self, requirements: Path) -> None:
+        """4.4: only cloudgpu-app's pip reads the node's requirements (--dry-run --report); the
+        installer's pip installs the frozen name==version list, --no-deps, never that file."""
+        runs = self.pip_runs()
+        assert [who for who, _ in runs] == [APP_USER, "the caller, directly"], self.log
+        (_, resolve), (_, install) = runs
+        assert "--dry-run" in resolve and f"-r {requirements}" in resolve, resolve
+        assert install.startswith("install --no-deps -r "), install
+        assert str(requirements) not in install and "--dry-run" not in install, install
 
     def flag(self, name: str) -> None:
         (self.root / name).touch()
@@ -258,7 +292,8 @@ class Node:
         self.url = f"file://{self.origin}"
         self.dest = apps / "comfyui" / "custom_nodes" / "node"
         self.pip = venvs / current_arch() / "comfyui" / "bin" / "pip"  # per-architecture (4.1)
-        sandbox.plant(self.pip, "pip")
+        executable(self.pip, PLANTED_PIP.format(sandbox=sandbox.root))
+        seal_test_venv(self.pip.parent.parent)  # as 4.4 leaves it; pip won't run in any other
 
         monkeypatch.delenv("COMFYUI_DIR", raising=False)
         monkeypatch.setenv("CLOUDGPU_APPS_DIR", str(apps))
@@ -292,8 +327,7 @@ class TestCustomNode:
         assert (node.dest / "requirements.txt").exists()
         sandbox.assert_only_as_app("git")
         assert f"git clone --depth 1 {node.url} {node.dest}" in sandbox.log
-        sandbox.assert_only_as_app("pip")
-        assert f"pip argv: install -r {node.dest}/requirements.txt" in sandbox.log
+        sandbox.assert_pip_resolved_as_app_and_installed_frozen(node.dest / "requirements.txt")
 
     def test_planted_hook_and_pip_on_update_only_as_app(self, node, sandbox):
         node.clone_with_planted_hook()
@@ -301,7 +335,7 @@ class TestCustomNode:
         assert (node.dest / "new.txt").exists(), "the move to the pinned rev didn't happen"
         sandbox.assert_only_as_app("git")
         sandbox.assert_only_as_app("hook")
-        sandbox.assert_only_as_app("pip")
+        sandbox.assert_pip_resolved_as_app_and_installed_frozen(node.dest / "requirements.txt")
 
     def test_existing_clone_is_trusted_before_the_fetch(self, node, sandbox):
         # A clone made as ubuntu is "dubious ownership" to cloudgpu-app, and git would refuse it.
