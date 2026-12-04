@@ -1,10 +1,14 @@
-"""`pip install -r` from app directories runs as cloudgpu-app, and never falls back to ubuntu.
+"""Requirements files from app directories are only ever read by pip as cloudgpu-app, never ubuntu.
 
 cloudgpu-app can write every requirements file in app_dir, pip builds whatever one names, and ubuntu
-has passwordless sudo. These tests use no real sudo or instance: a fake sudo first on PATH records
-every call, and a planted pip and build backend record who ran them. The fake sudo doesn't clean the
-environment, so a token only stays out if the code keeps it out. Everything runs as one real user, so
-to show what cloudgpu-app "can't" read, the fake sudo hides the marker file while a step runs as it.
+has passwordless sudo. Since 4.4 the venvs are sealed (installer-owned, read-only to cloudgpu-app),
+so a requirements file is resolved as cloudgpu-app (`pip install --dry-run --report`), frozen to
+name==version lines in an installer-owned file, and only that frozen list is installed by the
+installer (ubuntu) with --no-deps. These tests use no real sudo or instance: a fake sudo first on
+PATH records every call, and a planted pip and build backend record who ran them. The fake sudo
+doesn't clean the environment, so a token only stays out if the code keeps it out. Everything runs
+as one real user, so to show what cloudgpu-app "can't" read, the fake sudo hides the marker file
+while a step runs as it.
 """
 
 from __future__ import annotations
@@ -22,9 +26,11 @@ import pytest
 from cloudgpu.remote.apps import aitoolkit
 from cloudgpu.remote.apps.aitoolkit import AIToolkitInstaller
 from cloudgpu.remote.apps.comfyui import ComfyUIInstaller
+from cloudgpu.remote.frozen import NotFrozen
 from cloudgpu.remote.state import State
 from cloudgpu.remote.run_as_app import CouldNotRun
-from cloudgpu.remote.utils import pip_install
+from cloudgpu.remote.utils import SEALED_MARKER, UnsafePipInput, pip_install
+from tests.conftest import seal_test_venv
 
 APP_USER = "cloudgpu-app"
 TOKEN = "made-up-token-value"
@@ -43,6 +49,13 @@ fi
 if [ "$1" = rm ]; then
   [ -e "$S/rm-does-nothing" ] && exit 0
   exec "$@"
+fi
+if [ "$1" = install ]; then
+  # seal_venv's last step: the sealed marker (chown/chmod are only recorded; the venv this
+  # sandbox makes is already the caller's and not group-writable).
+  for last; do :; done
+  case "$last" in *"/{sealed}") : > "$last"; chmod 644 "$last" ;; esac
+  exit 0
 fi
 target=
 while [ $# -gt 0 ]; do
@@ -68,19 +81,48 @@ fi
 exec "$@"
 """
 
-# What a venv's pip looks like: it records who ran it, what with, and what it saw.
+# What a venv's pip looks like: it records who ran it, what with, and what it saw. A resolve
+# (--dry-run) prints an installation report naming each requirement as from an index; an -r
+# install records the (frozen) file it was given. pip-fails/pip-hangs act on the resolve,
+# install-fails/install-hangs on the frozen install.
 PLANTED_PIP = """#!/bin/bash
 S={root}
 echo "pip ran as ${{FAKE_SUDO_TARGET:-the caller, directly}} in $PWD umask $(umask): $*" >> "$S/calls.log"
-case "$*" in *" -r "*)
-  env > "$S/pip-r.env"
-  [ -e "$S/pip-fails" ] && {{ echo "pip: no matching distribution" >&2; exit 1; }}
-  [ -e "$S/pip-hangs" ] && exec sleep 60
-  [ -e "$3" ] || {{ echo "pip: could not open requirements file $3" >&2; exit 1; }}
-  cp "$3" "$S/pip-was-given.txt"
-  ;;
+req=; prev=
+for a in "$@"; do [ "$prev" = -r ] && req="$a"; prev="$a"; done
+case " $* " in
+  *" --dry-run "*)
+    env > "$S/pip-resolve.env"
+    [ -e "$S/pip-fails" ] && {{ echo "pip: no matching distribution" >&2; exit 1; }}
+    [ -e "$S/pip-hangs" ] && exec sleep 60
+    [ -e "$req" ] || {{ echo "pip: could not open requirements file $req" >&2; exit 1; }}
+    cp "$req" "$S/pip-was-given.txt"
+    exec {python} -I "$S/report.py" "$req"
+    ;;
+  *" -r "*)
+    env > "$S/pip-install.env"
+    [ -e "$S/install-fails" ] && {{ echo "pip: no matching distribution" >&2; exit 1; }}
+    [ -e "$S/install-hangs" ] && exec sleep 60
+    cp "$req" "$S/pip-frozen.txt"
+    ;;
 esac
 exit 0
+"""
+
+# The report pip --dry-run --report - prints: each requirement as a wheel from an index.
+REPORT = """
+import json, sys
+items = []
+for line in open(sys.argv[1]):
+    line = line.split("#", 1)[0].strip()
+    if not line or line.startswith("-"):
+        continue
+    name, _, version = line.partition("==")
+    version = version or "1.0"
+    items.append({"metadata": {"name": name, "version": version}, "is_direct": False,
+                  "download_info": {"url": f"https://files.example.invalid/{name}-{version}.whl",
+                                    "archive_info": {}}})
+print(json.dumps({"version": "1", "install": items}))
 """
 
 # `python3 -m venv <dir>` makes a venv holding the planted pip.
@@ -119,9 +161,11 @@ class Sandbox:
     def __init__(self, root: Path):
         self.root = root
         (root / "app-home").mkdir()
-        executable(root / "bin" / "sudo", FAKE_SUDO.format(root=root, app_user=APP_USER))
+        executable(root / "bin" / "sudo", FAKE_SUDO.format(root=root, app_user=APP_USER,
+                                                           sealed=SEALED_MARKER))
         executable(root / "bin" / "python3", PYTHON3_SHIM.format(root=root, python=sys.executable))
-        executable(root / "planted-pip", PLANTED_PIP.format(root=root))
+        executable(root / "planted-pip", PLANTED_PIP.format(root=root, python=sys.executable))
+        (root / "report.py").write_text(REPORT)
 
     def calls(self) -> list[str]:
         log = self.root / "calls.log"
@@ -130,19 +174,41 @@ class Sandbox:
     def flag(self, name: str) -> None:
         (self.root / name).touch()
 
-    def requirement_installs(self) -> list[str]:
-        return [c for c in self.calls() if c.startswith("pip ran as") and " -r " in c]
+    def pip_runs(self) -> list[str]:
+        return [c for c in self.calls() if c.startswith("pip ran as")]
 
-    def assert_requirements_only_as_app(self, count: int) -> None:
-        installs = self.requirement_installs()
-        assert len(installs) == count, "\n".join(self.calls())
-        assert all(c.startswith(f"pip ran as {APP_USER} ") for c in installs), "\n".join(installs)
+    def requirement_installs(self) -> list[str]:
+        """Every pip run given a requirements file: resolves as cloudgpu-app and frozen installs."""
+        return [c for c in self.pip_runs() if " -r " in c]
+
+    def resolutions(self) -> list[str]:
+        return [c for c in self.requirement_installs() if " --dry-run " in c]
+
+    def frozen_installs(self) -> list[str]:
+        return [c for c in self.requirement_installs() if " --dry-run " not in c]
+
+    def assert_requirements_only_as_app(self, count: int, app_dir: str) -> None:
+        """Each requirements file is read by pip only as cloudgpu-app, with --dry-run; pip as the
+        installer only ever gets a frozen list the installer wrote, outside apps/, --no-deps."""
+        everything = "\n".join(self.calls())
+        resolutions, installs = self.resolutions(), self.frozen_installs()
+        assert len(resolutions) == count, everything
+        assert all(c.startswith(f"pip ran as {APP_USER} ") for c in resolutions), everything
+        assert len(installs) == count, everything
+        for c in installs:
+            assert c.startswith("pip ran as the caller, directly "), everything
+            assert "install --no-deps -r " in c and "cloudgpu-frozen." in c, c
+        ubuntu = [c for c in self.pip_runs() if not c.startswith(f"pip ran as {APP_USER} ")]
+        assert not any(app_dir in c or "/apps/" in c for c in ubuntu), everything
 
     def index(self, *needles: str) -> int:
         return next(i for i, c in enumerate(self.calls()) if all(n in c for n in needles))
 
     def first_install(self) -> int:
         return next(i for i, c in enumerate(self.calls()) if c.startswith("pip ran as") and " -r " in c)
+
+    def first_pip(self) -> int:
+        return next(i for i, c in enumerate(self.calls()) if c.startswith("pip ran as"))
 
     def plant_pip(self, venv: Path) -> None:
         executable(venv / "bin" / "pip", (self.root / "planted-pip").read_text())
@@ -200,6 +266,7 @@ def make(box: Sandbox, tmp_path: Path, spec: Spec, *, venv: bool = True):
         (manager / "requirements.txt").write_text("gitpython\n")
     if venv:
         box.plant_pip(Path(installer.venv_dir))
+        seal_test_venv(installer.venv_dir)  # as 4.4 leaves one; an unsealed venv is rebuilt
     return installer
 
 
@@ -255,59 +322,95 @@ def go(box, tmp_path, stubs, spec, path):
     return installer, (installer.install if path == "install" else installer.recover)
 
 
+def env_of(path: Path) -> dict[str, str]:
+    return dict(l.split("=", 1) for l in path.read_text().splitlines() if "=" in l)
+
+
+def recording(target: str):
+    """Patch ``target`` with a mock that calls through to it, to see the arguments it gets."""
+    import importlib
+    from unittest.mock import MagicMock
+    module, name = target.rsplit(".", 1)
+    return patch(target, MagicMock(wraps=getattr(importlib.import_module(module), name)))
+
+
 class TestEveryInstallRunsAsApp:
     @pytest.mark.parametrize("spec,path,count", PATHS)
     def test_reaches_pip_only_through_sudo_as_app(self, box, tmp_path, stubs, spec, path, count):
-        """Bug: pip builds what a planted requirements file names, as ubuntu, with sudo."""
-        _, call = go(box, tmp_path, stubs, spec, path)
+        """Bug: pip builds what a planted requirements file names, as ubuntu, with sudo.
+
+        Since 4.4 ubuntu's pip does install into the (sealed) venv, but only the frozen
+        name==version list the installer wrote: the requirements file itself is only ever read
+        by cloudgpu-app's pip, resolving with --dry-run."""
+        installer, call = go(box, tmp_path, stubs, spec, path)
         call()
-        box.assert_requirements_only_as_app(count)
+        box.assert_requirements_only_as_app(count, installer.app_dir)
 
     @pytest.mark.parametrize("spec,path,count", PATHS)
     def test_token_does_not_reach_pip(self, box, tmp_path, stubs, spec, path, count):
         """Bug: `run` merges os.environ, so HF_TOKEN reaches pip and what it builds."""
         _, call = go(box, tmp_path, stubs, spec, path)
         call()
-        assert TOKEN not in (box.root / "pip-r.env").read_text()
+        assert TOKEN not in (box.root / "pip-resolve.env").read_text()
+        assert TOKEN not in (box.root / "pip-install.env").read_text()
 
     def test_comfyui_timeouts_kept(self, box, tmp_path, stubs):
         """Bug: moving the install loses a timeout, and a hung build hangs `up` for ever."""
         installer = make(box, tmp_path, COMFY)
         stubs(COMFY)
-        with patch("cloudgpu.remote.service.app_step") as step:
+        with (recording("cloudgpu.remote.service.resolve_as_app") as resolve,
+              recording("cloudgpu.remote.service.pip_install") as install,
+              recording("cloudgpu.remote.utils.run") as run):
             installer.install()
-        assert [c.kwargs["timeout"] for c in step.call_args_list] == [600, 120]
-        assert all(not c.kwargs.get("capture") for c in step.call_args_list), "pip must stream"
+        assert [c.kwargs["timeout"] for c in resolve.call_args_list] == [600, 120]
+        assert [c.kwargs["timeout"] for c in install.call_args_list] == [600, 120]
+        frozen = [c for c in run.call_args_list if "--no-deps" in c.args[0] and "-r" in c.args[0]]
+        assert len(frozen) == 2 and all(not c.kwargs.get("capture") for c in frozen), "pip must stream"
 
     # A missing venv is rebuilt from nothing, so it gets a fresh install's 600 s (0.7-fix).
     @pytest.mark.parametrize("path,timeout", [("venv-missing", 600), ("rebuild", 600)])
     def test_comfyui_recover_timeouts_kept(self, box, tmp_path, stubs, path, timeout):
         """Bug: as above, on the recovery paths (the app's, then ComfyUI-Manager's as in install)."""
         _, call = go(box, tmp_path, stubs, COMFY, path)
-        with patch("cloudgpu.remote.service.app_step") as step:
+        with (recording("cloudgpu.remote.service.resolve_as_app") as resolve,
+              recording("cloudgpu.remote.service.pip_install") as install):
             call()
-        assert [c.kwargs["timeout"] for c in step.call_args_list] == [timeout, 120]
+        assert [c.kwargs["timeout"] for c in resolve.call_args_list] == [timeout, 120]
+        assert [c.kwargs["timeout"] for c in install.call_args_list] == [timeout, 120]
 
     def test_ai_toolkit_timeout_kept(self, box, tmp_path, stubs):
         """Bug: as above: ai-toolkit's set can compile sdists for half an hour on aarch64."""
         installer = make(box, tmp_path, TOOLKIT)
         stubs(TOOLKIT)
-        with patch("cloudgpu.remote.service.app_step") as step:
+        with (recording("cloudgpu.remote.service.resolve_as_app") as resolve,
+              recording("cloudgpu.remote.service.pip_install") as install,
+              recording("cloudgpu.remote.utils.run") as run):
             installer.install()
-        assert [c.kwargs["timeout"] for c in step.call_args_list] == [1800]
-        assert not step.call_args.kwargs.get("capture"), "pip must stream"
+        assert [c.kwargs["timeout"] for c in resolve.call_args_list] == [1800]
+        assert [c.kwargs["timeout"] for c in install.call_args_list] == [1800]
+        frozen = [c for c in run.call_args_list if "--no-deps" in c.args[0] and "-r" in c.args[0]]
+        assert len(frozen) == 1 and not frozen[0].kwargs.get("capture"), "pip must stream"
 
-    def test_pip_gets_a_compilers_path_and_group_write(self, box, tmp_path, stubs):
-        """Bug: sudo resets PATH so sdists find no compiler; or files lack group write for ubuntu."""
+    def test_pip_gets_a_compilers_path_and_no_shared_writes(self, box, tmp_path, stubs):
+        """Bug: sudo resets PATH so sdists find no compiler; or what the installer's pip writes is
+        group-writable, so cloudgpu-app could change a sealed venv; or a cwd file counts.
+
+        Was test_pip_gets_a_compilers_path_and_group_write: since 4.4 the venv isn't shared, so
+        the installer's pip runs with umask 022 (nothing it writes is group-writable), with its
+        own HOME; cloudgpu-app's resolve keeps its PATH and its own HOME (the pip cache)."""
         installer = make(box, tmp_path, COMFY)
         box.flag("secure-path")
         stubs(COMFY)
         installer.install()
-        seen = dict(l.split("=", 1) for l in (box.root / "pip-r.env").read_text().splitlines() if "=" in l)
-        assert seen["PATH"].startswith(str(box.root / "bin"))
-        assert seen["HOME"] == str(box.root / "app-home"), "pip's cache must be cloudgpu-app's"
-        assert "umask 0002" in box.requirement_installs()[0]
-        assert " in / " in box.requirement_installs()[0], "a planted file in the cwd mustn't count"
+        resolve = env_of(box.root / "pip-resolve.env")
+        assert resolve["PATH"].startswith(str(box.root / "bin"))
+        assert resolve["HOME"] == str(box.root / "app-home"), "the resolve's cache must be cloudgpu-app's"
+        assert " in / " in box.resolutions()[0], "a planted file in the cwd mustn't count"
+        install = env_of(box.root / "pip-install.env")
+        assert install["PATH"].startswith(str(box.root / "bin"))
+        assert install["HOME"] == str(box.root / "caller-home")
+        assert "umask 0022" in box.frozen_installs()[0]
+        assert " in / " in box.frozen_installs()[0], "a planted file in the cwd mustn't count"
 
 
 class TestRealPipRealPackage:
@@ -317,6 +420,7 @@ class TestRealPipRealPackage:
     def planted(self, box, tmp_path):
         installer = make(box, tmp_path, COMFY, venv=False)
         subprocess.run([sys.executable, "-m", "venv", installer.venv_dir], check=True, env={"PATH": os.defpath})
+        seal_test_venv(installer.venv_dir)
         pkg = Path(installer.app_dir) / "planted"
         marker = box.root / "backend-ran"
         pkg.mkdir()
@@ -328,10 +432,14 @@ class TestRealPipRealPackage:
         return installer, marker
 
     def test_build_backend_runs_only_as_app_without_the_token(self, box, stubs, planted):
-        """Bug, the driver's own demo: a planted package's backend runs as ubuntu, with its tokens."""
+        """Bug, the driver's own demo: a planted package's backend runs as ubuntu, with its tokens.
+
+        The named torchvision/torchaudio installs are stubbed (they'd reach the network); the
+        requirements step is real pip: its resolve, as cloudgpu-app, runs the backend, which
+        fails, and the install stops there (NotFrozen) with nothing installed as ubuntu."""
         installer, marker = planted
         stubs(COMFY)
-        with pytest.raises(subprocess.CalledProcessError):
+        with patch(f"{COMFY.module}.pip_install"), pytest.raises(NotFrozen):
             installer.install()
         lines = marker.read_text().splitlines()
         assert lines and all(l == f"planted build backend ran as {APP_USER}" for l in lines), lines
@@ -342,7 +450,7 @@ class TestRealPipRealPackage:
         installer, marker = planted
         box.flag("sudo-refuses")
         stubs(COMFY)
-        with pytest.raises(RuntimeError, match="couldn't run as"):
+        with patch(f"{COMFY.module}.pip_install"), pytest.raises(RuntimeError, match="couldn't run as"):
             installer.install()
         assert not marker.exists()
 
@@ -368,32 +476,52 @@ class TestFailuresLookLikeFailures:
 
     @pytest.mark.parametrize("spec,path,count", PATHS)
     def test_pip_failure_fails(self, box, tmp_path, stubs, spec, path, count):
-        """Bug: pip's own failure no longer stops the install, leaving a half-built venv "installed"."""
+        """Bug: pip's own failure no longer stops the install, leaving a half-built venv "installed".
+
+        Since 4.4 there are two pips: cloudgpu-app's resolve failing raises NotFrozen, and nothing
+        is installed from that file as ubuntu."""
         installer, call = go(box, tmp_path, stubs, spec, path)
         box.flag("pip-fails")
+        with pytest.raises(NotFrozen):
+            call()
+        assert (installer.state.get_app(installer.name) or {}).get("status") != "installed"
+        assert box.frozen_installs() == []
+
+    @pytest.mark.parametrize("spec,path,count", PATHS)
+    def test_frozen_install_failure_fails(self, box, tmp_path, stubs, spec, path, count):
+        """Bug: the installer's install of the frozen list fails and the app is still "installed"."""
+        installer, call = go(box, tmp_path, stubs, spec, path)
+        box.flag("install-fails")
         with pytest.raises(subprocess.CalledProcessError):
             call()
         assert (installer.state.get_app(installer.name) or {}).get("status") != "installed"
 
     @pytest.mark.parametrize("spec", [COMFY, TOOLKIT], ids=["comfyui", "ai-toolkit"])
-    def test_timeout_fails(self, box, tmp_path, stubs, spec):
+    @pytest.mark.parametrize("which,target", [
+        ("pip-hangs", "cloudgpu.remote.service.resolve_as_app"),
+        ("install-hangs", "cloudgpu.remote.service.pip_install"),
+    ], ids=["resolve", "frozen-install"])
+    def test_timeout_fails(self, box, tmp_path, stubs, spec, which, target):
         """Bug: a hung pip isn't stopped, or its timeout reads as success."""
-        import cloudgpu.remote.service as service
-        real = service.app_step
+        import importlib
+        module, name = target.rsplit(".", 1)
+        real = getattr(importlib.import_module(module), name)
         installer = make(box, tmp_path, spec)
         stubs(spec)
-        box.flag("pip-hangs")
-        with patch.object(service, "app_step",
-                          side_effect=lambda cmd, **kw: real(cmd, **{**kw, "timeout": 1})):
+        box.flag(which)
+        with patch(target, side_effect=lambda *a, **kw: real(*a, **{**kw, "timeout": 1})):
             with pytest.raises(subprocess.TimeoutExpired):
                 installer.install()
 
-    def test_torchcodec_warning_does_not_swallow_a_requirements_failure(self, box, tmp_path):
+    @pytest.mark.parametrize("flag,raised", [("pip-fails", NotFrozen),
+                                             ("install-fails", subprocess.CalledProcessError)],
+                             ids=["resolve", "frozen-install"])
+    def test_torchcodec_warning_does_not_swallow_a_requirements_failure(self, box, tmp_path, flag, raised):
         """Bug: the warn-and-carry-on for torchcodec catches the -r install's failure too."""
         installer = make(box, tmp_path, TOOLKIT)
         box.flag("user-exists")
-        box.flag("pip-fails")
-        with pytest.raises(subprocess.CalledProcessError):
+        box.flag(flag)
+        with pytest.raises(raised):
             installer._install_requirements()
 
     def test_torchcodec_failure_still_only_warns(self, box, tmp_path, capsys):
@@ -401,9 +529,10 @@ class TestFailuresLookLikeFailures:
         installer = make(box, tmp_path, TOOLKIT)
         box.flag("user-exists")
         real = Path(installer.venv_dir) / "bin" / "pip"
-        real.write_text(real.read_text().replace('case "$*" in', '[ "$2" = --no-deps ] && exit 1\ncase "$*" in'))
+        real.write_text(real.read_text().replace('case " $* " in', 'case " $* " in *" torchcodec "*) exit 1 ;; esac\ncase " $* " in'))
         with patch("cloudgpu.remote.apps.aitoolkit.torch_index_url", return_value=None):
             installer._install_requirements()
+        assert len(box.frozen_installs()) == 1, "the requirements themselves did install"
         assert "torchcodec install failed" in capsys.readouterr().err
 
 
@@ -416,6 +545,7 @@ class TestPresenceCheck:
         stubs(COMFY)
         installer.install()
         assert box.requirement_installs() == []
+        assert (installer.state.get_app(installer.name) or {}).get("status") == "installed"
 
     @pytest.mark.parametrize("spec", [COMFY, TOOLKIT], ids=["comfyui", "ai-toolkit"])
     def test_broken_symlink_fails_rather_than_skipping(self, box, tmp_path, stubs, spec):
@@ -428,6 +558,7 @@ class TestPresenceCheck:
         with pytest.raises((subprocess.CalledProcessError, RuntimeError)):
             installer.install()
         assert (installer.state.get_app(installer.name) or {}).get("status") != "installed"
+        assert box.frozen_installs() == []
 
 
 class TestFlatten:
@@ -457,11 +588,13 @@ class TestFlatten:
         (app / "requirements.txt").write_text("-r requirements_base.txt\nscipy==1.12.0\n")
         with patch.object(AIToolkitInstaller, "_install_torchcodec"):
             toolkit._install_requirements()
-        box.assert_requirements_only_as_app(1)
-        assert f"-r {app / '.cloudgpu-requirements.txt'}" in box.requirement_installs()[0]
+        box.assert_requirements_only_as_app(1, toolkit.app_dir)
+        assert f"-r {app / '.cloudgpu-requirements.txt'}" in box.resolutions()[0]
         given = (box.root / "pip-was-given.txt").read_text().splitlines()
         assert [l for l in given if l and not l.startswith("#")] == ["av==16.0.1", "librosa==0.11.0", "scipy==1.12.0"]
         assert "# torchcodec==0.9.1  (pin dropped by cloudgpu)" in given
+        frozen = (box.root / "pip-frozen.txt").read_text().splitlines()
+        assert frozen == ["av==16.0.1", "librosa==0.11.0", "scipy==1.12.0"]
 
     def test_flatten_runs_through_sudo_as_app(self, box, toolkit):
         """Bug: flattening stays ubuntu's, following paths cloudgpu-app chose."""
@@ -571,26 +704,32 @@ class TestFlatten:
 class TestWriteAccessComesFirst:
     @pytest.mark.parametrize("spec,path,count", PATHS)
     def test_user_and_sharing_come_before_the_first_install(self, box, tmp_path, stubs, spec, path, count):
-        """Bug: in the "venv missing" paths the first -r install ran before the user or sharing existed."""
+        """Bug: in the "venv missing" paths the first -r step ran before the user or sharing existed.
+
+        Since 4.4 only app_dir is shared (cloudgpu-app must read its requirements files); the
+        venv never is: it is the installer's and sealed."""
         installer, call = go(box, tmp_path, stubs, spec, path)
         call()
         first = box.first_install()
         assert box.index("sudo useradd") < first
-        assert box.index("sudo chgrp", installer.venv_dir) < first
         assert box.index("sudo chgrp", installer.app_dir) < first
+        assert not any("chgrp" in c and installer.venv_dir in c for c in box.calls()), box.calls()
 
     @pytest.mark.parametrize("spec", [COMFY, TOOLKIT], ids=["comfyui", "ai-toolkit"])
-    def test_venv_shared_before_any_pip_step(self, box, tmp_path, stubs, spec):
-        """Bug: pip as cloudgpu-app runs on a venv it can't write yet, and every install fails.
+    def test_venv_sealed_before_any_pip_step(self, box, tmp_path, stubs, spec):
+        """Bug: pip runs in a new venv before it is sealed, or the venv is shared with cloudgpu-app.
 
-        Was test_venv_shared_again_after_ubuntus_own_installs: since 0.1-fix no install is ubuntu's,
-        so the venv is shared once, before the first pip step, rather than again before each -r.
-        """
-        installer = make(box, tmp_path, spec)
-        stubs(spec)
-        installer.install()
-        first_pip = box.index("pip ran as")
-        assert box.index("sudo chgrp", installer.venv_dir) < first_pip
+        Was test_venv_shared_before_any_pip_step: since 4.4 the venv is never shared; a new one
+        is made, chowned to the installer and marked sealed before its first pip step."""
+        installer, call = go(box, tmp_path, stubs, spec, "venv-missing")
+        call()
+        venv = installer.venv_dir
+        first_pip = box.first_pip()
+        assert box.index("venv created at", venv) < box.index("sudo chown", venv) < first_pip
+        assert box.index("sudo install", os.path.join(venv, SEALED_MARKER)) < first_pip
+        assert not any("chgrp" in c and venv in c for c in box.calls()), box.calls()
+        assert not any(c.startswith(f"pip ran as {APP_USER} ") and " --dry-run " not in c
+                       and venv in c and " install " in c for c in box.calls())
 
 
 class TestVenvWipe:
@@ -615,6 +754,7 @@ class TestVenvWipe:
         try:
             with pytest.raises((subprocess.CalledProcessError, RuntimeError)):
                 call()
+            assert any("sudo rm -rf" in c for c in box.calls()), "the wipe must have been tried"
             assert not any("venv created at" in c for c in box.calls())
             assert box.requirement_installs() == []
         finally:
@@ -633,59 +773,90 @@ class TestVenvWipe:
         """Bug: the wipe runs on every recovery, rebuilding a good venv."""
         installer, _ = go(box, tmp_path, stubs, COMFY, "install")
         installer.recover()
-        assert not any("sudo rm" in c for c in box.calls())
+        assert not any("sudo rm" in c for c in box.calls()), box.calls()
+
+    @pytest.mark.parametrize("spec", [COMFY, TOOLKIT], ids=["comfyui", "ai-toolkit"])
+    def test_unsealed_venv_is_rebuilt_not_installed_into(self, box, tmp_path, stubs, spec):
+        """Bug: a venv an earlier version shared with cloudgpu-app is kept, and the installer's pip
+        runs its (possibly planted) files."""
+        installer, call = go(box, tmp_path, stubs, spec, "install")
+        (Path(installer.venv_dir) / SEALED_MARKER).unlink()
+        planted = Path(installer.venv_dir) / "planted.pth"
+        planted.touch()
+        call()
+        assert not planted.exists()
+        assert box.index("sudo rm -rf", installer.venv_dir) < box.index("venv created at", installer.venv_dir)
+        assert (installer.state.get_app(installer.name) or {}).get("reprovision") is True
 
 
-class TestNamedInstallsRunAsApp:
-    """Since 0.1-fix: the venv's pip loads cloudgpu-app's .pth files whatever it's asked to install,
-    so installs that name their packages run as cloudgpu-app too. These replace
-    TestUbuntusOwnInstalls, which held them to running as ubuntu (through utils._with_app_group,
-    now removed)."""
+class TestNamedInstallsRunAsInstaller:
+    """Since 4.4: the venv is sealed, so nothing in it is cloudgpu-app's, and installs that name
+    their packages run as the installer, directly (no sudo), with no tokens, from /, umask 022.
+    These replace TestNamedInstallsRunAsApp (0.1-fix), which held them to running as
+    cloudgpu-app while the venv was shared with it."""
 
     def venv(self, box, tmp_path) -> Path:
         venv = tmp_path / "venv"
         box.plant_pip(venv)
+        seal_test_venv(venv)
         box.flag("user-exists")
         return venv
 
-    def test_pip_install_runs_as_app(self, box, tmp_path):
-        """Bug: a named-package install runs the venv's pip as ubuntu."""
+    def test_pip_install_runs_as_the_installer_not_through_sudo(self, box, tmp_path):
+        """Bug: a named-package install goes through sudo, or carries the caller's tokens."""
         pip_install(str(self.venv(box, tmp_path)), "--no-deps", "torchvision")
-        ran = [c for c in box.calls() if c.startswith("pip ran as")]
-        assert len(ran) == 1 and ran[0].startswith(f"pip ran as {APP_USER} "), box.calls()
+        ran = box.pip_runs()
+        assert len(ran) == 1 and ran[0].startswith("pip ran as the caller, directly in / umask 0022:"), box.calls()
         assert ran[0].endswith("install --no-deps torchvision")
+        assert not any(c.startswith("sudo ") for c in box.calls()), box.calls()
 
-    def test_refused_sudo_fails_and_pip_never_runs(self, box, tmp_path):
-        """Bug: when it can't run as cloudgpu-app, pip is run as ubuntu instead."""
+    def test_unsealed_venv_is_refused_and_pip_never_runs(self, box, tmp_path):
+        """Bug: the installer's pip runs in a venv cloudgpu-app could have written (it loads its .pth)."""
         venv = self.venv(box, tmp_path)
-        box.flag("sudo-refuses")
-        with pytest.raises(CouldNotRun):
+        (venv / SEALED_MARKER).unlink()
+        with pytest.raises(UnsafePipInput):
             pip_install(str(venv), "--upgrade", "pip")
-        assert not any(c.startswith("pip ran as") for c in box.calls()), box.calls()
+        assert box.pip_runs() == [], box.calls()
+
+    def test_requirements_file_under_apps_is_refused(self, box, tmp_path):
+        """Bug: an app's requirements file reaches the installer's pip directly."""
+        venv = self.venv(box, tmp_path)
+        requirements = tmp_path / "apps" / "comfyui" / "requirements.txt"
+        requirements.parent.mkdir(parents=True)
+        requirements.write_text("pyyaml\n")
+        with pytest.raises(UnsafePipInput):
+            pip_install(str(venv), "-r", str(requirements))
+        assert box.pip_runs() == [], box.calls()
 
     def test_pip_failure_still_fails(self, box, tmp_path):
-        """Bug: going through sudo loses pip's non-zero exit."""
+        """Bug: pip's non-zero exit is lost."""
         venv = self.venv(box, tmp_path)
         (venv / "bin" / "pip").write_text("#!/bin/bash\nexit 3\n")
         with pytest.raises(subprocess.CalledProcessError):
             pip_install(str(venv), "--no-deps", "torchvision")
 
     @pytest.mark.parametrize("spec", [COMFY, TOOLKIT], ids=["comfyui", "ai-toolkit"])
-    def test_every_pip_step_of_install_runs_as_app(self, box, tmp_path, stubs, spec):
-        """Bug: the torchvision/torchaudio step (or any other pip step) of install runs as ubuntu."""
+    def test_only_resolves_run_as_app(self, box, tmp_path, stubs, spec):
+        """Bug: a pip step of install (torchvision/torchaudio, an -r) installs as cloudgpu-app into
+        the sealed venv, or as the installer from something cloudgpu-app wrote."""
         installer = make(box, tmp_path, spec)
         stubs(spec)
         installer.install()
-        ran = [c for c in box.calls() if c.startswith("pip ran as")]
-        assert any("--no-deps" in c for c in ran), ran
-        assert all(c.startswith(f"pip ran as {APP_USER} ") for c in ran), "\n".join(ran)
+        ran = box.pip_runs()
+        assert any("install --no-deps torchvision torchaudio" in c for c in ran), ran
+        for c in ran:
+            if c.startswith(f"pip ran as {APP_USER} "):
+                assert " --dry-run " in c or c.endswith(": freeze --exclude-editable"), c
+            else:
+                assert c.startswith("pip ran as the caller, directly "), c
+                assert installer.app_dir not in c, c
 
-    def test_force_reinstall_of_torch_runs_as_app(self, box, tmp_path, stubs):
+    def test_force_reinstall_of_torch_runs_as_the_installer(self, box, tmp_path, stubs):
         """Bug: as above, for the torch install, in the path where torch is broken."""
         installer = make(box, tmp_path, COMFY)
         answers = iter([False, True])
         stubs(COMFY, torch=lambda *_: next(answers))
         with patch("cloudgpu.remote.utils.torch_index_url", return_value="https://example.invalid/cu124"):
             installer.install()
-        torch = [c for c in box.calls() if "--force-reinstall" in c and c.startswith("pip ran as")]
-        assert torch and torch[0].startswith(f"pip ran as {APP_USER} ")
+        torch = [c for c in box.pip_runs() if "--force-reinstall" in c]
+        assert torch and torch[0].startswith("pip ran as the caller, directly "), torch
