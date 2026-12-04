@@ -71,6 +71,15 @@ def _walks_over(box, *trees):
             and any(re.search(rf" {re.escape(t)}( |$)", c) for t in trees)]
 
 
+def _seal(venv):
+    """The venv as this version leaves it (4.4): sealed, installer-owned, not group-writable."""
+    from cloudgpu.remote.utils import SEALED_MARKER
+    for root, dirs, _ in os.walk(venv):
+        os.chmod(root, 0o755)
+    Path(venv, SEALED_MARKER).write_text("")
+    os.chmod(os.path.join(venv, SEALED_MARKER), 0o644)
+
+
 def _mark(*trees):
     for tree in trees:
         Path(tree, MARKER).write_text("")
@@ -81,7 +90,8 @@ def _mark(*trees):
 def test_recovering_an_already_shared_app_walks_neither_tree(box, tmp_path, spec):
     """Catches: every `up` re-walking every file of the app dir and venv (minutes each on NFS)."""
     installer = _recoverable(box, tmp_path, spec)
-    _mark(installer.app_dir, installer.venv_dir)
+    _mark(installer.app_dir)
+    _seal(installer.venv_dir)  # 4.4: a venv is sealed, not shared, and a sealed one is kept
     _recover(installer, spec)
     assert _walks_over(box, installer.app_dir, installer.venv_dir) == [], "\n".join(box.calls())
     # Recovery itself still happened: the service was (re)installed and restarted.
@@ -93,17 +103,18 @@ def test_recovering_an_already_shared_app_walks_neither_tree(box, tmp_path, spec
 def test_recovering_an_unshared_app_still_walks_both_trees_before_anything_runs_as_app(box, tmp_path, spec):
     """Catches: a filesystem from an older version (no marker) left unshared, or shared too late."""
     installer = _recoverable(box, tmp_path, spec)
+    _seal(installer.venv_dir)  # 4.4: the venv is sealed, never walked or shared
     _recover(installer, spec)
-    first_as_app = box.index("ran as cloudgpu-app")
     start = box.index("sudo systemctl enable --now", installer.name)
-    for tree in (installer.app_dir, installer.venv_dir):
+    for tree in (installer.app_dir,):
         for walk in (f"sudo chgrp -hR cloudgpu-app {tree}", f"sudo chmod -R g+rwX {tree}",
                      f"sudo find {tree} -type d -exec chmod g+s"):
             assert box.index(walk) < start, (walk, "\n".join(box.calls()))
         marked = box.index("sudo install", os.path.join(tree, MARKER))
         assert box.index(f"sudo find {tree} ") < marked  # marked only once the walk finished
-    venv_walk = box.index(f"sudo chgrp -hR cloudgpu-app {installer.venv_dir}")
-    assert venv_walk < first_as_app, "\n".join(box.calls())
+    # 4.4: this used to check the venv walk came before the first cloudgpu-app step; the venv
+    # is sealed now, never walked or shared with cloudgpu-app.
+    assert f"sudo chgrp -hR cloudgpu-app {installer.venv_dir}" not in "\n".join(box.calls())
 
 
 @pytest.mark.parametrize("spec", APPS, ids=IDS)
@@ -112,11 +123,11 @@ def test_a_marker_that_is_a_symlink_does_not_count(box, tmp_path, spec):
     installer = _recoverable(box, tmp_path, spec)
     target = tmp_path / "elsewhere"
     target.write_text("")
-    for tree in (installer.app_dir, installer.venv_dir):
+    _seal(installer.venv_dir)  # 4.4: venvs aren't shared (the sealed marker: test_seal_venv_4_4)
+    for tree in (installer.app_dir,):
         os.symlink(target, os.path.join(tree, MARKER))
     _recover(installer, spec)
     assert box.index(f"sudo chgrp -hR cloudgpu-app {installer.app_dir}") >= 0
-    assert box.index(f"sudo chgrp -hR cloudgpu-app {installer.venv_dir}") >= 0
 
 
 def test_a_walk_that_fails_leaves_no_marker(monkeypatch, tmp_path):

@@ -74,7 +74,7 @@ class ComfyUIInstaller(AppInstaller):
         created = not os.path.exists(self.venv_dir)
         if created:
             log("Creating venv (for PyTorch)...")
-            create_venv(self.venv_dir)
+            create_venv(self.venv_dir, run=run, install=pip_install)
             lock = self._choose_lock()
         else:
             log("Venv already exists")
@@ -235,7 +235,7 @@ class ComfyUIInstaller(AppInstaller):
     def _discard_unsealed_venv(self) -> None:
         """A venv this version didn't seal (shared by an earlier one, or moved by the 4.1
         migration) is removed so it is rebuilt; what the profiles put in it has to go back."""
-        if discard_unsealed_venv(self.venv_dir):
+        if discard_unsealed_venv(self.venv_dir, wipe=wipe_venv):
             self.state.mark_reprovision(self.name)
 
     def _ensure_torch(self) -> None:
@@ -257,7 +257,7 @@ class ComfyUIInstaller(AppInstaller):
         prepare_app_dir(self.app_dir)
         if wipe:
             wipe_venv(self.venv_dir)
-        create_venv(self.venv_dir)
+        create_venv(self.venv_dir, run=run, install=pip_install)
         lock = self._choose_lock()
         if lock:
             self._install_lock(lock)

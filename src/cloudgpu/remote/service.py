@@ -142,7 +142,7 @@ def prepare_venv_checks(venv_dir: str) -> None:
     ensure_app_user()
 
 
-def seal_venv(venv_dir: str) -> None:
+def seal_venv(venv_dir: str, *, run: Callable[..., Any] | None = None) -> None:
     """Make ``venv_dir`` the installer's and writable by nobody else, then mark it sealed (4.4).
 
     cloudgpu-app reads and runs it (a+rX) but can't write any file or directory in it, so the
@@ -152,6 +152,7 @@ def seal_venv(venv_dir: str) -> None:
     because sealing wouldn't remove a file already planted in it. The marker goes last, by
     ``install``, which replaces a symlink rather than following it.
     """
+    run = run or globals()["run"]
     user = pwd.getpwuid(os.getuid())
     import grp
     group = grp.getgrgid(user.pw_gid).gr_name
@@ -163,7 +164,7 @@ def seal_venv(venv_dir: str) -> None:
          os.path.join(venv_dir, SEALED_MARKER)])
 
 
-def discard_unsealed_venv(venv_dir: str) -> bool:
+def discard_unsealed_venv(venv_dir: str, *, wipe: Callable[[str], None] | None = None) -> bool:
     """Remove a venv this version didn't seal, so it is rebuilt; True if one was removed.
 
     A venv an earlier version left shared read/write with cloudgpu-app (or the 4.1 migration
@@ -174,17 +175,23 @@ def discard_unsealed_venv(venv_dir: str) -> bool:
         return False
     log(f"{venv_dir} isn't sealed against cloudgpu-app (an earlier version shared it); "
         f"rebuilding it", "warn")
-    wipe_venv(venv_dir)
+    (wipe or globals()["wipe_venv"])(venv_dir)  # the installer's own, as its tests stub it
     return True
 
 
-def create_venv(venv_dir: str) -> None:
+def create_venv(venv_dir: str, *, run: Callable[..., Any] | None = None,
+                install: Callable[..., None] | None = None) -> None:
     """Make a new venv as the installer, seal it, and upgrade its pip as the installer, so it has
-    ``install --report`` (pip 22.2+) for frozen.resolve_as_app."""
+    ``install --report`` (pip 22.2+) for frozen.resolve_as_app.
+
+    The installer passes its own ``run`` and ``install`` (pip_install), as for ensure_torch, so
+    each command is the one it imports (and that its tests stub, in-process)."""
+    run = run or globals()["run"]
+    install = install or globals()["pip_install"]
     os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
     run(["python3", "-m", "venv", venv_dir])
-    seal_venv(venv_dir)
-    pip_install(venv_dir, "--upgrade", "pip", timeout=300)
+    globals()["seal_venv"](venv_dir, run=run)
+    install(venv_dir, "--upgrade", "pip", timeout=300)
 
 
 def install_requirements_as_app(venv_dir: str, requirements: str, *, timeout: int,

@@ -146,7 +146,7 @@ def test_missing_venv_is_not_discarded(tmp_path, calls):
 def test_create_venv_seals_then_upgrades_pip_as_ubuntu(tmp_path, calls, monkeypatch):
     venv = tmp_path / "venvs" / "x64" / "comfyui"
     order: list[str] = []
-    monkeypatch.setattr(service, "seal_venv", lambda v: order.append("seal"))
+    monkeypatch.setattr(service, "seal_venv", lambda v, **k: order.append("seal"))
     monkeypatch.setattr(service, "pip_install",
                         lambda v, *a, **k: order.append("pip " + " ".join(a)))
     service.create_venv(str(venv))

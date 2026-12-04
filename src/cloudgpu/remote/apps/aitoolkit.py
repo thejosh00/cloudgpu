@@ -113,7 +113,7 @@ class AIToolkitInstaller(AppInstaller):
         """Install AI Toolkit from scratch."""
         log("Installing AI Toolkit...")
         self._migrate_flat_venv()
-        if discard_unsealed_venv(self.venv_dir):  # shared by an earlier version: rebuilt
+        if discard_unsealed_venv(self.venv_dir, wipe=wipe_venv):  # shared by an earlier version: rebuilt
             self.state.mark_reprovision(self.name)
 
         # 1. Clone repo. The first clone stays ubuntu's: apps_dir isn't cloudgpu-app's to write,
@@ -193,7 +193,7 @@ class AIToolkitInstaller(AppInstaller):
         """Recover AI Toolkit on a new instance."""
         log("Recovering AI Toolkit...")
         self._migrate_flat_venv()
-        if discard_unsealed_venv(self.venv_dir):  # shared by an earlier version: rebuilt
+        if discard_unsealed_venv(self.venv_dir, wipe=wipe_venv):  # shared by an earlier version: rebuilt
             self.state.mark_reprovision(self.name)
 
         if needs_clone(self.app_dir, restored_names(AITOOLKIT_SYNC_PATHS, "ai-toolkit")):
@@ -342,7 +342,7 @@ class AIToolkitInstaller(AppInstaller):
         with a current pip.
         """
         # Made, sealed and its pip upgraded by the installer (4.4): cloudgpu-app can't write it.
-        create_venv(self.venv_dir)
+        create_venv(self.venv_dir, run=run, install=pip_install)
 
     def _ensure_torch(self) -> None:
         """Make sure the venv has a working CUDA PyTorch, plus vision/audio (shared with ComfyUI)."""
