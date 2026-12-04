@@ -11,3 +11,6 @@ a new lock on the filesystem, <fs>/cloudgpu/locks/<arch>/<app>.txt, to be review
 here with `cloudgpu lock pull <config> <app>`, which writes only that one lock). `cloudgpu lock show`
 says which locks here match the current pins. See src/cloudgpu/remote/locks.py and
 src/cloudgpu/local/locks.py.
+
+Custom nodes' requirements (comfylib) install with the ComfyUI lock in effect for the
+architecture as a pip constraint (`node_constraints` in src/cloudgpu/remote/locks.py).

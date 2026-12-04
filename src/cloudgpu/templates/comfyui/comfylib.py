@@ -21,6 +21,9 @@ Design notes:
   one with no rev is cloned once and then left where it is, never pulled.
 - Custom nodes run as ``cloudgpu-app``: that user can write them and the venv, so their git hooks
   and the venv's pip must never run as ``ubuntu``. They get none of the tokens.
+- A custom node's requirements install with the ComfyUI package lock in effect for this
+  architecture as a pip constraint (``-c``), so they can't move a package the lock pins; with no
+  lock in effect (none, or one made for other pins) they install as before, and it says so.
 - Reads the ``CLOUDGPU_*`` env vars that ``cloudgpu up`` sets, and writes everything under
   the persistent filesystem so it survives instance termination.
 """
@@ -225,10 +228,64 @@ def custom_node(git_url: str, *, name: str | None = None, rev: str | None = None
     venvs = os.environ.get("CLOUDGPU_VENVS_DIR")
     if req.exists() and venvs:
         # This architecture's ComfyUI venv (venvs/<arch>/comfyui, as remote/arch.py names it;
-        # this file runs standalone on the instance, so it can't import that module).
+        # the same test, inline, so naming the venv needs nothing from the remote tool).
         arch = "arm64" if platform.machine() in ("aarch64", "arm64") else "x64"
         pip = Path(venvs) / arch / "comfyui" / "bin" / "pip"
         if pip.exists():
-            _run_as_app(f"install requirements for custom node {name}",
-                        [str(pip), "install", "-r", str(req)])
+            cmd = [str(pip), "install", "-r", str(req)]
+            constraints, lock = _lock_constraints(arch)
+            step = f"install requirements for custom node {name}"
+            if not constraints:
+                _run_as_app(step, cmd)
+                return dest
+            cmd += ["-c", constraints]
+            try:
+                _run_as_app(step, cmd,
+                            hint=f" Its requirements may conflict with the ComfyUI package lock "
+                                 f"{lock}, which they install under so a node can't move a "
+                                 f"package it pins.")
+            finally:
+                os.unlink(constraints)
     return dest
+
+
+_REMOTE_PACKAGE = "_cloudgpu_remote"
+
+
+def _lock_constraints(arch: str) -> tuple[str | None, str | None]:
+    """A pip constraint file from the ComfyUI package lock in effect for ``arch``, and that lock;
+    (None, None) when there's none (the requirements then install as before, and it says so).
+
+    The lock is chosen by the instance's own remote tool (remote/locks.py, beside the
+    CLOUDGPU_RUN_AS_APP helper that `cloudgpu up` sets): this file is copied into profiles, so it
+    loads that code rather than carrying its own copy of the choice.
+    """
+    helper = os.environ.get("CLOUDGPU_RUN_AS_APP")
+    remote = Path(helper).parent if helper else None
+    if remote is None or not (remote / "locks.py").exists():
+        _log("  · no package locks in this remote tool: "
+             "custom node requirements install unconstrained")
+        return None, None
+    try:
+        locks = _load_remote(remote, "locks")
+        constraints, lock, message = locks.node_constraints(arch, str(remote.parent))
+    except Exception as e:  # noqa: BLE001 - a lock that can't be read leaves today's install
+        _log(f"  ! couldn't read the ComfyUI package lock ({e}): "
+             f"custom node requirements install unconstrained")
+        return None, None
+    _log(message)
+    return constraints, lock
+
+
+def _load_remote(remote: Path, module: str):
+    """Import ``module`` from the remote tool package at ``remote`` (fresh, under a private name)."""
+    import importlib
+    import importlib.util
+    for key in [k for k in sys.modules if k == _REMOTE_PACKAGE or k.startswith(_REMOTE_PACKAGE + ".")]:
+        del sys.modules[key]
+    spec = importlib.util.spec_from_file_location(
+        _REMOTE_PACKAGE, remote / "__init__.py", submodule_search_locations=[str(remote)])
+    package = importlib.util.module_from_spec(spec)
+    sys.modules[_REMOTE_PACKAGE] = package
+    spec.loader.exec_module(package)
+    return importlib.import_module(f"{_REMOTE_PACKAGE}.{module}")

@@ -20,11 +20,15 @@ looked at, because the path names the arch):
 
 A lock made for other pins than the current ones is never installed: the install goes unlocked,
 as before locks, and records a new lock for the current pins.
+
+Custom nodes' requirements (comfylib, in a profile's provisioning) install with the ComfyUI lock
+in effect as a pip ``-c`` constraint (node_constraints), so a node can't move a package it pins.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 
 from .utils import log
@@ -105,6 +109,24 @@ def lock_names(path: str) -> set[str]:
     return names
 
 
+def find_lock(app: str, arch: str, pins: dict[str, str], cloudgpu_dir: str,
+              *, locks_dir: str | None = None) -> tuple[str | None, list[tuple[str, dict | None]]]:
+    """The lock in effect for ``app`` on ``arch`` (or None), and each lock looked at before it
+    that was made for other pins (its path and the pins it was made for). Logs nothing.
+
+    The repo lock if it was made for ``pins``, else the recorded one if it was, else none.
+    """
+    stale = []
+    for path in (repo_lock_path(arch, app, locks_dir), recorded_lock_path(cloudgpu_dir, arch, app)):
+        if not os.path.isfile(path):
+            continue
+        made_for = lock_pins(path)
+        if made_for == pins:
+            return path, stale
+        stale.append((path, made_for))
+    return None, stale
+
+
 def choose_lock(app: str, arch: str, pins: dict[str, str], cloudgpu_dir: str,
                 *, locks_dir: str | None = None) -> str | None:
     """The lock a fresh venv (or a rebuild) of ``app`` on ``arch`` installs, or None.
@@ -112,18 +134,66 @@ def choose_lock(app: str, arch: str, pins: dict[str, str], cloudgpu_dir: str,
     The repo lock if it was made for ``pins``, else the recorded one if it was, else none. A lock
     for other pins is logged as stale and not installed.
     """
-    for path in (repo_lock_path(arch, app, locks_dir), recorded_lock_path(cloudgpu_dir, arch, app)):
-        if not os.path.isfile(path):
-            continue
-        made_for = lock_pins(path)
-        if made_for == pins:
-            log(f"Installing {app} from its package lock {path}")
-            return path
+    lock, stale = find_lock(app, arch, pins, cloudgpu_dir, locks_dir=locks_dir)
+    for path, made_for in stale:
         was = format_pins(made_for) if made_for else "no recorded pins"
         log(f"Package lock {path} was made for {was}, pins are now {format_pins(pins)}; "
             f"installing unlocked and recording a new lock; run `cloudgpu lock pull` to review it",
             "warn")
-    return None
+    if lock:
+        log(f"Installing {app} from its package lock {lock}")
+    return lock
+
+
+_CONSTRAINT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\s*===?\s*[^\s;@]+\s*(;.*)?$")
+
+
+def constraint_lines(path: str) -> list[str]:
+    """The lines of a lock a pip constraint file can hold: ``name==version`` (or ``===``), with an
+    optional environment marker. Comments, options (``-e``, ``--extra-index-url`` ...) and direct
+    references (``name @ file://...``) are left out: pip refuses them as constraints."""
+    with open(path) as f:
+        return [line.strip() for line in f if _CONSTRAINT.match(line.strip())]
+
+
+def node_constraints(arch: str, cloudgpu_dir: str, *, app: str = "comfyui",
+                     locks_dir: str | None = None,
+                     pins_file: str | None = None) -> tuple[str | None, str | None, str]:
+    """A pip constraint file from the lock in effect for ``app``'s venv on ``arch``, for a custom
+    node's requirements: ``(constraint file, lock, message)``.
+
+    The lock is chosen as a fresh venv chooses it (find_lock, current pins from pins.json); a lock
+    for other pins, or for the other architecture, is never a constraint, and then the file and
+    lock are None and the message says the requirements install unconstrained. The file is
+    written by the caller's user (the provisioning user, not cloudgpu-app), 0644 so pip as
+    cloudgpu-app can read it; the caller deletes it after pip.
+    """
+    from .pins import load_pins
+    all_pins = load_pins(pins_file)
+    pins = {name: all_pins[name].commit for name in LOCK_APPS[app]}
+    lock, stale = find_lock(app, arch, pins, cloudgpu_dir, locks_dir=locks_dir)
+    notes = []
+    for path, made_for in stale:
+        was = format_pins(made_for) if made_for else "no recorded pins"
+        notes.append(f"  ! package lock {path} was made for {was}, pins are now "
+                     f"{format_pins(pins)}: not used as a constraint")
+    if not lock:
+        notes.append(f"  · no {app} package lock in effect for {arch}: "
+                     f"custom node requirements install unconstrained")
+        return None, None, "\n".join(notes)
+    fd, constraints = tempfile.mkstemp(prefix=f"cloudgpu-{app}-constraints.", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("".join(line + "\n" for line in constraint_lines(lock)))
+        os.chmod(constraints, 0o644)
+    except BaseException:
+        try:
+            os.unlink(constraints)
+        except OSError:
+            pass
+        raise
+    notes.append(f"  · custom node requirements constrained by the {app} package lock {lock}")
+    return constraints, lock, "\n".join(notes)
 
 
 def lock_install_args(lock: str, index_url: str | None) -> list[str]:

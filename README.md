@@ -138,6 +138,13 @@ branch head, and after that it stays where it is (it is never pulled) and provis
 template (`src/cloudgpu/templates/comfyui/comfylib.py`) over it to get pinning, keeping any
 changes you made to it.
 
+A node's `requirements.txt` installs into ComfyUI's venv with the ComfyUI package lock in effect
+for the instance's architecture (see [Package locks](#package-locks)) as a pip constraint (`-c`),
+so a node can't move a package the lock pins; a node whose requirements need other versions
+fails provisioning, naming the lock. With no lock in effect (none yet, or one made for other
+pins) the requirements install unconstrained, and provisioning says so. Older vendored copies of
+`comfylib.py` don't do this; copy the current template over them to get it.
+
 `comfylib` downloads idempotently/resumably, resolves ComfyUI's model dirs
 (`checkpoints()`, `vae()`, `loras()`, ...), and passes auth tokens to `curl` via stdin so
 they never hit the process list. (A plain `provision.sh` still works for non-ComfyUI or
@@ -254,6 +261,8 @@ Instance commands (`up`, `provision`, `down`, `install`, `recover`, `status`, `s
 | `cloudgpu forward [-C config] [-p port] [--run [cmd]]` | Tunnel the config's app port(s) to localhost (e.g. 8188 for ComfyUI); `-p` forwards a specific port; `--run` runs a command over the tunnel |
 | `cloudgpu pin show` | Print the commit ComfyUI, ComfyUI-Manager and ai-toolkit install at (`src/cloudgpu/remote/pins.json`) |
 | `cloudgpu pin upgrade <app>` | Move an app's pin to upstream's current head (git only, no Lambda API) and write it to `pins.json` for you to review and commit; the next `up` installs it |
+| `cloudgpu lock show` | Say, per architecture and venv, whether the repo's package lock matches the current pins, is stale, or is missing |
+| `cloudgpu lock pull <config> <app>` | Copy the lock the config's instance recorded for its architecture into the repo (that one file only), for you to review and commit |
 | `cloudgpu lambda ...` | Manage Lambda Cloud resources via the API (see below) |
 
 ## Lambda Cloud API
@@ -300,7 +309,8 @@ records nothing, so a missing sample is never mistaken for "no capacity".
 ```
 /lambda/nfs/<filesystem>/
 ├── .cloudgpu/
-│   ├── remote/          # Tool scripts (synced from local)
+│   ├── remote/          # Tool scripts (synced from local), with the repo's package locks
+│   ├── locks/<arch>/    # Package locks recorded on this filesystem (see Package locks)
 │   ├── state.json       # Tracks installed apps
 │   └── bin/             # Launch scripts
 ├── apps/
@@ -312,6 +322,36 @@ records nothing, so a missing sample is never mistaken for "no capacity".
     └── x64/             # (A100/H100); a flat venvs/<app> from before is moved here
         └── comfyui/     #   in place, under the architecture its binaries were built for
 ```
+
+## Package locks
+
+The app code is pinned (`src/cloudgpu/remote/pins.json`), and so are the Python packages in each
+venv: a lock per architecture (`arm64` for GH200, `x64` for A100/H100, which resolve differently)
+and venv (`comfyui`, `ai-toolkit`), each `pip freeze` output headed with the app pins it was made
+for. A fresh venv, or a rebuild, installs exactly the locked versions (torch, torchvision and
+torchaudio included, from the CUDA index), instead of whatever the requirements resolve that day.
+An existing venv is left as it is.
+
+Locks live in two places:
+
+- `src/cloudgpu/remote/locks/<arch>/<app>.txt` in this repo: reviewed and committed like any other
+  change, and synced to the instance with the remote tool. This is the lock that is meant to be
+  used.
+- `<filesystem>/cloudgpu/locks/<arch>/<app>.txt`: recorded on the persistent filesystem after an
+  install that had no lock, so the first good install on each architecture produces one. It
+  survives the instance. The installer writes it as `ubuntu` (0644), so `cloudgpu-app`, which runs
+  pip and the apps, can read it but never change what later installs read.
+
+The installer uses the repo lock if it was made for the current pins, else the recorded one if it
+was, else installs unlocked and records a lock. A lock made for other pins (after `cloudgpu pin
+upgrade`, say) is never installed: the install warns that it is stale, goes unlocked, and records
+a new lock for the new pins. Locks move forward deliberately: `cloudgpu lock show` lists which
+repo locks match the current pins, and `cloudgpu lock pull <config> <app>` copies the instance's
+recorded lock into the repo, refusing one for another architecture or other pins, and prints
+what changed for you to review and commit.
+
+Custom nodes' requirements install with the ComfyUI lock in effect as a pip constraint (see
+[Provisioning](#provisioning-extra-setup-eg-model-downloads)).
 
 ## Adding New Apps
 
