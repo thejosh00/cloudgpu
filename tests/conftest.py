@@ -83,3 +83,25 @@ def _refuse_real_privileged_commands(monkeypatch):
         return real_init(self, args, *a, **kw)
 
     monkeypatch.setattr(subprocess.Popen, "__init__", guarded_init)
+
+
+def seal_test_venv(venv):
+    """Leave a fixture venv as 4.4 leaves a real one: sealed, installer-owned, not group-writable.
+
+    An unsealed venv is treated as a legacy shared venv and wiped (via sudo) before any install,
+    so a test that builds its own venv and expects it to be kept must seal it first.
+    """
+    import os
+    from pathlib import Path
+    from cloudgpu.remote.utils import SEALED_MARKER
+    os.makedirs(venv, exist_ok=True)
+    for root, _dirs, _files in os.walk(venv):
+        os.chmod(root, 0o755)
+    Path(venv, SEALED_MARKER).write_text("")
+    os.chmod(os.path.join(venv, SEALED_MARKER), 0o644)
+
+
+@pytest.fixture
+def seal_venv_fixture():
+    """The seal_test_venv helper, for tests that take it as a fixture."""
+    return seal_test_venv
