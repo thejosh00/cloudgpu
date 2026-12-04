@@ -50,3 +50,36 @@ def _instance_marker(tmp_path_factory, monkeypatch):
     marker = tmp_path_factory.mktemp("instance") / "instance"
     marker.write_text("")
     monkeypatch.setattr(instance, "MARKER", str(marker))
+
+
+_REAL_ONLY = {"sudo", "su", "runuser", "systemctl", "systemd-run", "rclone"}
+_SYSTEM_DIRS = ("/usr/", "/bin/", "/sbin/", "/opt/", "/Library/", "/System/")
+
+
+@pytest.fixture(autouse=True)
+def _refuse_real_privileged_commands(monkeypatch):
+    """A test that reaches the real sudo/systemctl/rclone fails instead of running it.
+
+    Fakes put on a temp PATH (or stubbed runners) are fine; only a program resolved
+    to a system directory is refused, before it starts.
+    """
+    import shutil
+    import subprocess
+
+    real_init = subprocess.Popen.__init__
+
+    def guarded_init(self, args, *a, **kw):
+        argv = [args] if isinstance(args, (str, bytes, os.PathLike)) else list(args)
+        first = os.fsdecode(argv[0]) if argv else ""
+        if kw.get("shell") and isinstance(args, str):
+            first = args.split()[0] if args.split() else ""
+        name = os.path.basename(first)
+        if name in _REAL_ONLY:
+            env = kw.get("env")
+            path = (env or os.environ).get("PATH", os.defpath) if env is not None else os.environ.get("PATH", os.defpath)
+            resolved = first if os.sep in first else shutil.which(first, path=path)
+            if resolved and os.path.realpath(resolved).startswith(_SYSTEM_DIRS):
+                raise RuntimeError(f"test tried to run the real {name}: {argv!r}")
+        return real_init(self, args, *a, **kw)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", guarded_init)
