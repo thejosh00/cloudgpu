@@ -18,6 +18,7 @@ import pytest
 from cloudgpu.remote.apps.aitoolkit import AIToolkitInstaller
 from cloudgpu.remote.apps.comfyui import ComfyUIInstaller
 from cloudgpu.remote.state import State
+from tests.conftest import seal_test_venv
 
 COMFY = "cloudgpu.remote.apps.comfyui"
 TOOLKIT = "cloudgpu.remote.apps.aitoolkit"
@@ -258,7 +259,7 @@ def test_recover_on_an_older_comfyui_checkout_moves_it_and_manager_to_the_pins_w
     host.existing_checkout("comfyui", host.app_dir("comfyui"), host.ups["comfyui"].commits[0])
     host.existing_checkout("comfyui-manager", host.manager_dir(),
                            host.ups["comfyui-manager"].commits[0])
-    os.makedirs(ComfyUIInstaller(host.state).venv_dir)
+    seal_test_venv(ComfyUIInstaller(host.state).venv_dir)  # an existing venv 4.4 sealed: kept
 
     host.run("comfyui", "recover")
 
@@ -270,7 +271,7 @@ def test_recover_on_an_older_comfyui_checkout_moves_it_and_manager_to_the_pins_w
 
 def test_recover_on_an_older_aitoolkit_checkout_moves_it_to_the_pin_without_pull(host):
     host.existing_checkout("ai-toolkit", host.app_dir("ai-toolkit"), host.ups["ai-toolkit"].commits[0])
-    os.makedirs(AIToolkitInstaller(host.state).venv_dir)
+    seal_test_venv(AIToolkitInstaller(host.state).venv_dir)  # an existing venv 4.4 sealed: kept
 
     host.run("ai-toolkit", "recover")
 

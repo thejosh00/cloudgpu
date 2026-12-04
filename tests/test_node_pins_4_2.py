@@ -2,7 +2,8 @@
 
 The comfylib template's ``custom_node(url, rev=...)`` must end at that revision on a first clone
 and on later runs after upstream moved, never pulling past it, still running every git step as
-cloudgpu-app after trusting the checkout. A node given no rev clones the default branch head on
+cloudgpu-app after trusting the checkout (and, since 4.4, resolving its requirements as
+cloudgpu-app for the installer to install frozen into the sealed venv). A node given no rev clones the default branch head on
 first install, and after that is left where it is with a warning naming the commit to pin
 (today's silent ``git pull --ff-only`` is gone). A profile's older vendored comfylib keeps working.
 
@@ -20,7 +21,9 @@ import pytest
 
 from cloudgpu.remote.arch import current_arch
 from cloudgpu.templates.comfyui import comfylib
-from tests.test_provision_as_app import APP_USER, HELPER, REAL_GIT, Sandbox, git
+from tests.conftest import seal_test_venv
+from tests.test_provision_as_app import (APP_USER, HELPER, PLANTED_PIP, REAL_GIT, Sandbox,
+                                         executable, git)
 
 PROFILE_COPY = Path(__file__).parent / "vendored_comfylib" / "profile_copy_comfylib.py"
 
@@ -44,7 +47,9 @@ class Upstream:
         apps, venvs = tmp_path / "apps", tmp_path / "venvs"
         self.dest = apps / "comfyui" / "custom_nodes" / name
         self.pip = venvs / current_arch() / "comfyui" / "bin" / "pip"
-        sandbox.plant(self.pip, "pip")
+        # The venv as 4.4 leaves it, sealed; its pip answers cloudgpu-app's dry-run resolve.
+        executable(self.pip, PLANTED_PIP.format(sandbox=sandbox.root))
+        seal_test_venv(self.pip.parent.parent)
         monkeypatch.delenv("COMFYUI_DIR", raising=False)
         monkeypatch.setenv("CLOUDGPU_APPS_DIR", str(apps))
         monkeypatch.setenv("CLOUDGPU_VENVS_DIR", str(venvs))
@@ -88,7 +93,8 @@ class TestRev:
         assert comfylib.custom_node(up.url, rev=first) == up.dest
         assert head(up.dest) == first != second
         sandbox.assert_only_as_app("git")
-        sandbox.assert_only_as_app("pip")
+        # 4.4: requirements resolved as cloudgpu-app, the frozen list installed by the installer
+        sandbox.assert_pip_resolved_as_app_and_installed_frozen(up.dest / "requirements.txt")
 
     def test_later_run_after_upstream_moved_stays_at_rev(self, up, sandbox):
         first = up.commits[0]
@@ -168,7 +174,8 @@ class TestNoRev:
         assert git_calls(sandbox) == [], sandbox.log  # no pull, no fetch
         out = capfd.readouterr().out
         assert "unpinned" in out and f'rev="{was}"' in out
-        sandbox.assert_only_as_app("pip")  # requirements are still installed, as cloudgpu-app
+        # requirements are still installed: resolved as cloudgpu-app, installed frozen (4.4)
+        sandbox.assert_pip_resolved_as_app_and_installed_frozen(up.dest / "requirements.txt")
 
 
 # --- (g) a profile's older vendored copy -----------------------------------------------------

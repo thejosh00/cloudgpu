@@ -11,6 +11,11 @@ src/cloudgpu/remote (comfylib finds it beside CLOUDGPU_RUN_AS_APP, as `cloudgpu 
 locks/ dir holds the repo locks, <fs>/cloudgpu/locks the recorded ones. sudo is the fake from
 test_provision_as_app; the node's upstream is a local repo (file://); pip is a planted script
 that records who ran it, its argv, and a copy and the mode of the constraint file it was given.
+
+Since 4.4 the ComfyUI venv is sealed (read-only to cloudgpu-app): the node's requirements are
+resolved by cloudgpu-app's pip (``--dry-run --report``, with the lock as ``-c``), and the frozen
+``name==version`` list it reports is installed by the installer's own pip with ``--no-deps``. So
+the constraint shapes the resolution, which is what decides every version installed.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ import pytest
 import cloudgpu.remote
 from cloudgpu.remote.arch import current_arch
 from cloudgpu.templates.comfyui import comfylib
+from tests.conftest import seal_test_venv
 from tests.test_provision_as_app import APP_USER, Sandbox, executable, git
 
 ARCH = current_arch()
@@ -32,20 +38,31 @@ OTHER_ARCH = "x64" if ARCH == "arm64" else "arm64"
 LOCKED = ["torch==2.5.1+cu124", "torchvision==0.20.1+cu124", "torchaudio==2.5.1+cu124",
           "numpy==1.26.4", "pillow==10.4.0"]
 
-# pip as cloudgpu-app would run it: records itself and keeps what it was given with -c.
+# The venv's pip: records who ran it and its argv, keeps what it was given with -c (the resolve)
+# and with -r when not a dry run (the frozen list the installer installs). A dry run prints the
+# installation report cloudgpu-app's resolve reads; pip-fails makes the resolve conflict.
+REPORT = json.dumps({"version": "1", "install": [
+    {"metadata": {"name": "numpy", "version": "1.26.4"},
+     "download_info": {"url": "https://files.pythonhosted.org/numpy-1.26.4.whl"}}]})
 FAKE_PIP = """#!/bin/bash
 S={sandbox}
 echo "pip ran as ${{FAKE_SUDO_TARGET:-the caller, directly}}" >> "$S/calls.log"
 echo "pip argv: $*" >> "$S/calls.log"
 prev=
+dry=
+for a in "$@"; do [ "$a" = "--dry-run" ] && dry=1; done
 for a in "$@"; do
   if [ "$prev" = "-c" ]; then
     cat "$a" > "$S/constraints.seen" 2>/dev/null || echo UNREADABLE > "$S/constraints.seen"
     ls -l "$a" | cut -c1-10 > "$S/constraints.mode"
   fi
+  if [ "$prev" = "-r" ] && [ -z "$dry" ]; then
+    cat "$a" > "$S/frozen.seen"
+  fi
   prev="$a"
 done
 [ -e "$S/pip-fails" ] && {{ echo "ERROR: Cannot install because these package versions have conflicting dependencies." >&2; exit 1; }}
+[ -n "$dry" ] && echo '{report}'
 exit 0
 """
 
@@ -85,7 +102,9 @@ class Instance:
         apps, venvs = tmp_path / "fs" / "apps", tmp_path / "fs" / "venvs"
         self.dest = apps / "comfyui" / "custom_nodes" / "node"
         self.req = self.dest / "requirements.txt"
-        executable(venvs / ARCH / "comfyui" / "bin" / "pip", FAKE_PIP.format(sandbox=sandbox.root))
+        executable(venvs / ARCH / "comfyui" / "bin" / "pip",
+                   FAKE_PIP.format(sandbox=sandbox.root, report=REPORT))
+        seal_test_venv(venvs / ARCH / "comfyui")  # as 4.4 leaves it: the installer's, sealed
         monkeypatch.delenv("COMFYUI_DIR", raising=False)
         monkeypatch.setenv("CLOUDGPU_PERSISTENT_DIR", str(tmp_path / "fs"))
         monkeypatch.setenv("CLOUDGPU_APPS_DIR", str(apps))
@@ -112,9 +131,16 @@ class Instance:
 
     @property
     def pip_argv(self) -> list[str]:
-        lines = [l for l in self.sandbox.log.splitlines() if l.startswith("pip argv: ")]
-        assert len(lines) == 1, self.sandbox.log
-        return lines[0][len("pip argv: "):].split()
+        """The argv of the one resolve, by cloudgpu-app's pip, of the node's requirements."""
+        runs = [argv for who, argv in self.sandbox.pip_runs() if who == APP_USER]
+        assert len(runs) == 1, self.sandbox.log
+        return runs[0].split()
+
+    def assert_installed_frozen(self):
+        """The installer installed exactly what the resolve reported, frozen, and never read the
+        node's requirements file itself (sandbox.assert_pip_resolved_as_app_and_installed_frozen)."""
+        self.sandbox.assert_pip_resolved_as_app_and_installed_frozen(self.req)
+        assert (self.sandbox.root / "frozen.seen").read_text().splitlines() == ["numpy==1.26.4"]
 
     @property
     def constraints_seen(self) -> list[str]:
@@ -146,10 +172,10 @@ class TestLockInEffect:
         lock = box.repo_lock()
         box.install()
         argv = box.pip_argv
-        assert argv[:3] == ["install", "-r", str(box.req)]
+        assert argv[:7] == ["install", "--dry-run", "--quiet", "--report", "-", "-r", str(box.req)]
         constraint_file(argv)
         assert box.constraints_seen == LOCKED   # exactly the lock's pins, header left out
-        sandbox.assert_only_as_app("pip")
+        box.assert_installed_frozen()  # resolved as cloudgpu-app, frozen list as the installer
         assert str(lock) in capsys.readouterr().out
 
     def test_recorded_lock_is_the_constraint_when_the_repo_has_none(self, box, capsys):
@@ -212,34 +238,39 @@ class TestLockInEffect:
 class TestNoLockInEffect:
     def test_no_lock_installs_as_before_and_says_unconstrained(self, box, sandbox, capsys):
         box.install()
-        assert box.pip_argv == ["install", "-r", str(box.req)]
-        sandbox.assert_only_as_app("pip")
+        assert box.pip_argv == ["install", "--dry-run", "--quiet", "--report", "-", "-r", str(box.req)]
+        box.assert_installed_frozen()
         assert "unconstrained" in capsys.readouterr().out
 
     def test_other_arch_lock_is_never_a_constraint(self, box, capsys):
         box.repo_lock(arch=OTHER_ARCH)
         box.recorded_lock(arch=OTHER_ARCH)
         box.install()
-        assert box.pip_argv == ["install", "-r", str(box.req)]
+        assert box.pip_argv == ["install", "--dry-run", "--quiet", "--report", "-", "-r", str(box.req)]
         assert "unconstrained" in capsys.readouterr().out
 
     def test_stale_lock_is_never_a_constraint_and_says_so(self, box, capsys):
         lock = box.repo_lock(pins=box.stale_pins())
         box.install()
-        assert box.pip_argv == ["install", "-r", str(box.req)]
+        assert box.pip_argv == ["install", "--dry-run", "--quiet", "--report", "-", "-r", str(box.req)]
         out = capsys.readouterr().out
         assert str(lock) in out and "0" * 40 in out and "unconstrained" in out
 
     def test_stale_recorded_lock_is_never_a_constraint(self, box, capsys):
         box.recorded_lock(pins=box.stale_pins())
         box.install()
-        assert box.pip_argv == ["install", "-r", str(box.req)]
+        assert box.pip_argv == ["install", "--dry-run", "--quiet", "--report", "-", "-r", str(box.req)]
         assert "unconstrained" in capsys.readouterr().out
 
-    def test_remote_tool_from_before_locks_installs_as_before(
-            self, tmp_path, monkeypatch, sandbox, capsys):
+    def test_remote_tool_from_before_locks_fails_clearly_and_runs_no_pip(
+            self, tmp_path, monkeypatch, sandbox, capfd):
+        """Catches (4.4): a remote tool from before package locks has no frozen installs, so the
+        node's requirements can't go into the sealed venv safely; the provision must stop saying
+        so, never fall back to handing the requirements file to a pip."""
         box = Instance(tmp_path, monkeypatch, sandbox, with_locks=False)
-        box.install()
-        assert box.pip_argv == ["install", "-r", str(box.req)]
-        sandbox.assert_only_as_app("pip")
-        assert "unconstrained" in capsys.readouterr().out
+        with pytest.raises(SystemExit) as e:
+            box.install()
+        assert e.value.code != 0
+        err = capfd.readouterr().err
+        assert "requirements for custom node node" in err and "cloudgpu up" in err
+        sandbox.assert_never_ran("pip")

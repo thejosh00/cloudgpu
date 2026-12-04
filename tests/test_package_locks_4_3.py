@@ -1,13 +1,17 @@
 """Plan item 4.3 (part 1): per-architecture package locks, installed by a fresh venv or a rebuild.
 
 The filesystem is a temp dir and the repo's locks dir is a temp dir too; the architecture is
-mocked (platform.machine). Every pip step is stubbed at app_step (the installer's own, utils'
-and service's), so each pip command is recorded with the user it would run as: app_step runs
-as cloudgpu-app. Nothing runs pip, sudo, git or the network.
+mocked (platform.machine). Every pip step is stubbed and recorded with the user it would run
+as (plan item 4.4): app_step (the installer's own, service's, and frozen.resolve_as_app's) runs
+as cloudgpu-app, which only resolves (``--dry-run --report``) and freezes; utils.run, through
+utils.pip_install, runs as the installer, which installs into the sealed venv only a lock or a
+frozen ``name==version`` list. The venv is sealed by the installer's own (stubbed) sudo steps.
+Nothing runs pip, sudo, git or the network.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -16,11 +20,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from cloudgpu.remote import locks
+from cloudgpu.remote import frozen, locks
 from cloudgpu.remote.apps.aitoolkit import AIToolkitInstaller
 from cloudgpu.remote.apps.comfyui import ComfyUIInstaller
 from cloudgpu.remote.pins import get_pin
 from cloudgpu.remote.state import State
+from cloudgpu.remote.utils import SEALED_MARKER
+from tests.conftest import seal_test_venv
 
 INDEX = "https://download.pytorch.org/whl/cu124"
 MACHINES = {"arm64": "aarch64", "x64": "x86_64"}
@@ -31,6 +37,10 @@ APPS = {
 LOCKED = ["torch==2.5.1+cu124", "torchvision==0.20.1+cu124", "torchaudio==2.5.1+cu124",
           "numpy==1.26.4", "pillow==10.4.0"]
 FREEZE = "torch==2.9.0+cu124\ntorchvision==0.24.0+cu124\ntorchaudio==2.9.0+cu124\nnumpy==2.1.0\n"
+# What cloudgpu-app's dry run says an app's requirements.txt would install (newer than any lock).
+REPORT = json.dumps({"version": "1", "install": [
+    {"metadata": {"name": "numpy", "version": "2.1.0"},
+     "download_info": {"url": "https://files.pythonhosted.org/numpy-2.1.0.whl"}}]})
 
 
 def current_pins(app: str) -> dict[str, str]:
@@ -44,7 +54,8 @@ def lock_text(pins: dict[str, str], arch: str, lines: list[str]) -> str:
 
 class Box:
     """Both installers on a temp filesystem with every host step stubbed; ``steps`` is every
-    command run as cloudgpu-app, ``reqs`` every ``-r`` requirements file installed."""
+    command run as cloudgpu-app, ``installer`` every command run as the installer (ubuntu)
+    through utils.run, and ``frozen`` the name==version lines of each frozen list installed."""
 
     def __init__(self, tmp_path, monkeypatch):
         self.persistent = str(tmp_path / "fs")
@@ -53,6 +64,9 @@ class Box:
         self.repo_locks = str(tmp_path / "repo-locks")
         monkeypatch.setattr(locks, "REPO_LOCKS_DIR", self.repo_locks)
         self.steps: list[list[str]] = []
+        self.installer: list[list[str]] = []
+        self.order: list[list[str]] = []  # both, in the order they ran
+        self.frozen: list[list[str]] = []
         self.fail_lock_install = False
         self.cuda = True
 
@@ -79,15 +93,38 @@ class Box:
 
     def step(self, cmd, **kw):
         self.steps.append(list(cmd))
+        self.order.append(list(cmd))
         if cmd[:2] == ["git", "clone"]:
             self.make_app_dir(cmd[3])
-        if "install" in cmd and "-r" in cmd and self.fail_lock_install:
-            raise subprocess.CalledProcessError(1, cmd)
-        out = FREEZE if "freeze" in cmd else ""
+        out = FREEZE if "freeze" in cmd else REPORT if "--dry-run" in cmd else ""
         return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
 
-    def pip_cmds(self):
+    def installer_run(self, cmd, *a, **kw):
+        """utils.run: pip_install's pip, as the installer, into the sealed venv."""
+        self.installer.append(list(cmd))
+        self.order.append(list(cmd))
+        if "-r" in cmd:
+            req = cmd[cmd.index("-r") + 1]
+            if os.path.basename(req).startswith("cloudgpu-frozen."):
+                with open(req) as f:
+                    self.frozen.append(f.read().splitlines())
+            if self.fail_lock_install:
+                raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def app_pips(self):
         return [c for c in self.steps if c and c[0].endswith("/bin/pip")]
+
+    def installer_pips(self):
+        return [c for c in self.installer if c and c[0].endswith("/bin/pip")]
+
+    def pip_cmds(self):
+        """Every pip command, as cloudgpu-app or as the installer, in the order they ran."""
+        return [c for c in self.order if c and c[0].endswith("/bin/pip")]
+
+    def clear(self):
+        for log in (self.steps, self.installer, self.order, self.frozen):
+            log.clear()
 
     def run(self, app, method, arch="arm64", **kwargs):
         cls, module, _ = APPS[app]
@@ -99,18 +136,26 @@ class Box:
             s.enter_context(patch(f"{module}.git_version_as_app", return_value="abc1234"))
             s.enter_context(patch(f"{module}.check_torch_cuda", side_effect=lambda v: self.cuda))
             s.enter_context(patch(f"{module}.torch_index_url", return_value=INDEX))
-            s.enter_context(patch("cloudgpu.remote.utils.torch_index_url", return_value=INDEX))
+            for where in ("cloudgpu.remote.utils", "cloudgpu.remote.service"):
+                s.enter_context(patch(f"{where}.torch_index_url", return_value=INDEX))
             s.enter_context(patch(f"{module}.clone_repo",
                                   side_effect=lambda repo, dest, run: self.make_app_dir(dest)))
 
             def run_cmd(cmd, *a, **kw):
                 if cmd[:3] == ["python3", "-m", "venv"]:
                     os.makedirs(os.path.join(cmd[3], "bin"), exist_ok=True)
+                if cmd[:2] == ["sudo", "install"] and cmd[-1].endswith(SEALED_MARKER):
+                    seal_test_venv(os.path.dirname(cmd[-1]))  # service.seal_venv's last step
                 return MagicMock(returncode=0, stdout="")
 
             s.enter_context(patch(f"{module}.run", side_effect=run_cmd))
+            s.enter_context(patch("cloudgpu.remote.utils.run", side_effect=self.installer_run))
             for where in (module, "cloudgpu.remote.utils", "cloudgpu.remote.service"):
                 s.enter_context(patch(f"{where}.app_step", side_effect=self.step))
+            real_resolve = frozen.resolve_as_app
+            s.enter_context(patch(
+                "cloudgpu.remote.service.resolve_as_app",
+                side_effect=lambda *a, **k: real_resolve(*a, **{**k, "step": self.step})))
             if app == "ai-toolkit":
                 s.enter_context(patch(f"{module}.run_venv_check", return_value=True))
                 for name in ("_ensure_node", "_build_ui", "_wipe_node_modules"):
@@ -132,7 +177,11 @@ def locked_install_cmd(box, app, lock, arch="arm64"):
 
 
 def r_installs(box):
-    return [c for c in box.pip_cmds() if c[1:3] == ["install", "-r"]]
+    """The requirements installs: each app requirements.txt resolved as cloudgpu-app (dry run),
+    and each frozen list from one installed by the installer."""
+    return ([c for c in box.app_pips() if c[1:3] == ["install", "--dry-run"] and "-r" in c]
+            + [c for c in box.installer_pips() if "-r" in c
+               and os.path.basename(c[c.index("-r") + 1]).startswith("cloudgpu-frozen.")])
 
 
 # (a) a lock for this architecture and the current pins is what a fresh venv gets
@@ -216,7 +265,7 @@ def test_b_without_a_lock_it_installs_as_today_then_records_one(box, app):
 
 def test_b_the_next_fresh_venv_on_that_architecture_installs_the_recorded_lock(box):
     box.run("comfyui", "install")
-    box.steps.clear()
+    box.clear()
     with patch("cloudgpu.remote.apps.comfyui.wipe_venv"):
         box.run("comfyui", "_rebuild_venv", wipe=True, timeout=600)
     assert locked_install_cmd(box, "comfyui", box.recorded("arm64", "comfyui")) in box.pip_cmds()
@@ -270,18 +319,32 @@ def test_d_a_stale_recorded_lock_is_replaced_by_the_new_one(box):
         assert f.read() == lock_text(current_pins("ai-toolkit"), "arm64", FREEZE.splitlines())
 
 
-# (f) every pip step runs as cloudgpu-app; a failed locked install fails with the lock's path
+# (f) pip as cloudgpu-app only resolves and freezes; pip as the installer only installs a lock or
+# a frozen list into the sealed venv; a failed locked install fails with the lock's path
 
 @pytest.mark.parametrize("app", list(APPS))
 @pytest.mark.parametrize("with_lock", [True, False])
-def test_f_every_pip_step_runs_through_app_step(box, app, with_lock):
+def test_f_every_pip_step_runs_as_app_or_as_the_installer_from_safe_input(box, app, with_lock):
+    """Catches (4.4): pip run straight from subprocess (bypassing both app_step and
+    utils.pip_install's seal and input checks), an app's requirements.txt handed to the
+    installer's pip, or cloudgpu-app's pip installing into the venv."""
     if with_lock:
         box.repo_lock("arm64", app, current_pins(app), LOCKED)
     pips = []
-    with patch("subprocess.run", side_effect=lambda cmd, *a, **k: pips.append(cmd)):
+    with patch("subprocess.run", side_effect=lambda cmd, *a, **k: pips.append(cmd)
+               or subprocess.CompletedProcess(cmd, 1, "", "")):
         box.run(app, "install")
     assert box.pip_cmds()
-    assert not [c for c in pips if c and str(c[0]).endswith("pip")]  # none outside app_step
+    assert not [c for c in pips if c and str(c[0]).endswith("pip")]  # none outside the two
+    for cmd in box.app_pips():  # cloudgpu-app: a dry run or a freeze, never an install
+        assert "--dry-run" in cmd or cmd[1] == "freeze", cmd
+    assert box.installer_pips()
+    for cmd in box.installer_pips():  # the installer: installs, nothing from apps/
+        assert cmd[1] == "install", cmd
+        assert not any(box.app_dir(app) in arg or "requirements.txt" in arg for arg in cmd), cmd
+    if not with_lock:
+        # each requirements file's dry-run report, frozen (comfyui: its own and the manager's)
+        assert box.frozen and all(f == ["numpy==2.1.0"] for f in box.frozen), box.frozen
 
 
 @pytest.mark.parametrize("app", list(APPS))
@@ -301,7 +364,8 @@ def test_f_a_lock_whose_torch_has_no_cuda_fails_the_install(box):
     assert lock in str(e.value)
 
 
-# (g) an existing venv (quick up, per-arch migration) is never reinstalled from a lock
+# (g) an existing (sealed) venv (quick up) is never reinstalled from a lock; a flat venv from
+# before 4.1 is unsealed, so it is rebuilt (4.4), and the rebuild gets the lock
 
 @pytest.mark.parametrize("app", list(APPS))
 @pytest.mark.parametrize("method", ["install", "recover"])
@@ -309,8 +373,7 @@ def test_g_an_existing_venv_installs_nothing_from_a_lock_and_records_nothing(box
     lock = box.repo_lock("arm64", app, current_pins(app), LOCKED)
     box.make_app_dir(box.app_dir(app))
     os.makedirs(os.path.join(box.venv(app), "bin"))
-    with open(os.path.join(box.venv(app), ".cloudgpu-app-shared"), "w"):
-        pass
+    seal_test_venv(box.venv(app))  # one 4.4 built and sealed
     record = {"status": "installed", "app_dir": box.app_dir(app), "venv_dir": box.venv(app)}
     if app == "ai-toolkit":
         record["node_arch"] = "arm64"
@@ -326,8 +389,11 @@ def test_g_an_existing_venv_installs_nothing_from_a_lock_and_records_nothing(box
     assert not os.path.exists(box.recorded("arm64", app))
 
 
-def test_g_a_flat_venv_migrated_into_its_arch_slot_is_not_reinstalled_from_a_lock(box):
-    """4.1's migration moves an existing venv; moving it must not trigger a locked install."""
+def test_g_a_flat_venv_migrated_into_its_arch_slot_is_rebuilt_from_the_lock(box):
+    """4.1's migration moves an existing venv into its arch slot. Before 4.4 that venv was shared
+    with cloudgpu-app, so it isn't sealed: it is wiped and rebuilt (not kept and not sealed in
+    place), and the rebuilt venv, being fresh, gets the lock. Catches: a moved legacy venv kept
+    as is, or the rebuild resolving the requirements anew when a lock is in effect."""
     from tests.test_per_arch_venvs_4_1 import make_venv
     app = "comfyui"
     lock = box.repo_lock("arm64", app, current_pins(app), LOCKED)
@@ -336,8 +402,14 @@ def test_g_a_flat_venv_migrated_into_its_arch_slot_is_not_reinstalled_from_a_loc
     make_venv(flat, "arm64")
     box.state.set_app(app, {"status": "installed", "app_dir": box.app_dir(app), "venv_dir": flat})
 
-    box.run(app, "recover")
+    import shutil
+    with patch("cloudgpu.remote.apps.comfyui.wipe_venv", side_effect=shutil.rmtree) as wipe:
+        box.run(app, "recover")
 
-    assert os.path.isdir(box.venv(app))
-    assert not any(lock in c for c in box.pip_cmds())
+    assert os.path.islink(flat)  # moved (4.1), the old path left as a link
+    assert box.state.get_app(app).get("reprovision")  # what profiles put in it is gone
+    wipe.assert_called_once_with(box.venv(app))  # the migrated venv, in its arch slot
+    assert os.path.isfile(os.path.join(box.venv(app), SEALED_MARKER))
+    assert locked_install_cmd(box, app, lock) in box.pip_cmds()
+    assert r_installs(box) == []
     assert not any("freeze" in c for c in box.pip_cmds())
