@@ -26,6 +26,7 @@ from cloudgpu.remote import recovery
 from cloudgpu.remote.apps.aitoolkit import AIToolkitInstaller
 from cloudgpu.remote.apps.comfyui import ComfyUIInstaller
 from cloudgpu.remote.state import State
+from tests.conftest import seal_test_venv
 from tests.fake_lambda import FakeLambda, run_cloudgpu
 
 APPS = [(ComfyUIInstaller, "cloudgpu.remote.apps.comfyui"),
@@ -63,6 +64,7 @@ class Box:
         inst = self.installer
         Path(inst.app_dir).mkdir(parents=True, exist_ok=True)
         Path(inst.venv_dir, "bin").mkdir(parents=True, exist_ok=True)
+        seal_test_venv(inst.venv_dir)  # 4.4: as a version that seals left it (an unsealed one is wiped)
         if self.cls is ComfyUIInstaller:
             Path(inst.app_dir, "custom_nodes", "ComfyUI-Manager").mkdir(parents=True, exist_ok=True)
         else:

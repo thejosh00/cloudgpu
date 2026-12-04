@@ -66,13 +66,15 @@ class TestAIToolkitInstaller:
     @patch("cloudgpu.remote.apps.aitoolkit.pip_install")
     @patch("cloudgpu.remote.apps.aitoolkit.check_torch_cuda", return_value=True)
     def test_install(self, mock_torch, mock_pip, mock_run, mock_service,
-                     mock_node, mock_build, mock_requirements, installer, state):
+                     mock_node, mock_build, mock_requirements, installer, state,
+                     seal_venv_fixture):
         """Install records state, creates the launch script and venv symlink."""
         mock_run.return_value = MagicMock(returncode=0, stdout="abc1234\n")
 
         # Dirs that git clone / venv creation would have made
         os.makedirs(os.path.join(installer.app_dir, "ui"))
         os.makedirs(installer.venv_dir)
+        seal_venv_fixture(installer.venv_dir)  # 4.4: a sealed venv is kept, an unsealed one wiped
         with open(os.path.join(installer.app_dir, "run.py"), "w") as f:
             f.write("# run")
         with open(os.path.join(installer.app_dir, "requirements.txt"), "w") as f:
@@ -123,12 +125,13 @@ class TestAIToolkitInstaller:
     @patch("cloudgpu.remote.apps.aitoolkit.check_torch_cuda", return_value=True)
     def test_recover_arch_change_rebuilds_node_modules(
             self, mock_torch, mock_pip, mock_run, mock_service,
-            mock_node, mock_build, mock_wipe, installer, state):
+            mock_node, mock_build, mock_wipe, installer, state, seal_venv_fixture):
         """An arch switch wipes per-arch node_modules and rebuilds the UI."""
         mock_run.return_value = MagicMock(returncode=0, stdout="abc1234\n")
         node_modules = os.path.join(installer.ui_dir, "node_modules")
         os.makedirs(node_modules)
         os.makedirs(installer.venv_dir)
+        seal_venv_fixture(installer.venv_dir)  # 4.4: a sealed venv is kept, an unsealed one wiped
         state.set_app("ai-toolkit", {"status": "installed", "node_arch": "other-arch"})
 
         installer.recover()
@@ -145,11 +148,12 @@ class TestAIToolkitInstaller:
     @patch("cloudgpu.remote.apps.aitoolkit.check_torch_cuda", return_value=True)
     def test_recover_same_arch_skips_ui_build(
             self, mock_torch, mock_run, mock_service,
-            mock_node, mock_build, mock_built, installer, state):
+            mock_node, mock_build, mock_built, installer, state, seal_venv_fixture):
         """Normal instance replacement: everything on NFS, no npm rebuild."""
         mock_run.return_value = MagicMock(returncode=0, stdout="abc1234\n")
         os.makedirs(os.path.join(installer.ui_dir, "node_modules"))
         os.makedirs(installer.venv_dir)
+        seal_venv_fixture(installer.venv_dir)  # 4.4: a sealed venv is kept, an unsealed one wiped
         state.set_app("ai-toolkit", {"status": "installed", "node_arch": installer._arch()})
 
         installer.recover()

@@ -7,7 +7,6 @@ from types import SimpleNamespace
 import pytest
 
 from cloudgpu.remote import service
-from cloudgpu.remote.arch import current_arch
 
 
 def _healthy_run(calls):
@@ -105,12 +104,12 @@ class TestSandboxedAppUnit:
         assert self._directive(unit, "PrivateTmp") == "yes"
 
     def test_comfyui_read_write_paths_are_only_its_own_dirs(self, tmp_path):
+        """Catches: the app able to write outside its own dirs, or into its venv, which is
+        sealed and read-only to cloudgpu-app since 4.4."""
         p, unit = self._comfyui_unit(tmp_path)
-        assert set(self._directive(unit, "ReadWritePaths").split()) == {
-            f"{p}/apps/comfyui",
-            f"{p}/venvs/{current_arch()}/comfyui",
-            service.APP_HOME,
-        }
+        writable = set(self._directive(unit, "ReadWritePaths").split())
+        assert writable == {f"{p}/apps/comfyui", service.APP_HOME}
+        assert not any("/venvs" in w for w in writable)
 
     def test_home_is_owned_app_dir_not_ubuntu(self, tmp_path):
         _, unit = self._comfyui_unit(tmp_path)
@@ -125,9 +124,10 @@ class TestSandboxedAppUnit:
         assert self._directive(unit, "User") == "cloudgpu-app"
         assert self._directive(unit, "NoNewPrivileges") == "yes"
         assert self._directive(unit, "ProtectSystem") == "strict"
-        assert set(self._directive(unit, "ReadWritePaths").split()) == {
-            f"{p}/apps/ai-toolkit", f"{p}/venvs/{current_arch()}/ai-toolkit", f"{p}/hf_cache", service.APP_HOME,
-        }
+        writable = set(self._directive(unit, "ReadWritePaths").split())
+        # 4.4: not the venv, which is sealed and read-only to cloudgpu-app.
+        assert writable == {f"{p}/apps/ai-toolkit", f"{p}/hf_cache", service.APP_HOME}
+        assert not any("/venvs" in w for w in writable)
 
     def test_rw_paths_default_to_workdir(self):
         unit = service.unit_text(SPEC)

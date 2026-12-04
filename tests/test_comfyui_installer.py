@@ -58,7 +58,8 @@ class TestComfyUIInstaller:
     @patch("cloudgpu.remote.apps.comfyui.run")
     @patch("cloudgpu.remote.apps.comfyui.pip_install")
     @patch("cloudgpu.remote.apps.comfyui.check_torch_cuda", return_value=True)
-    def test_install_clones_and_creates_venv(self, mock_torch, mock_pip, mock_run, mock_service, installer, state):
+    def test_install_clones_and_creates_venv(self, mock_torch, mock_pip, mock_run, mock_service, installer, state,
+                                             seal_venv_fixture):
         """Test that install calls git clone and creates venv."""
         # Mock _get_version
         mock_run.return_value = MagicMock(returncode=0, stdout="abc1234\n")
@@ -66,6 +67,7 @@ class TestComfyUIInstaller:
         # Create the dirs that would be created by git clone / venv
         os.makedirs(installer.app_dir)
         os.makedirs(installer.venv_dir)
+        seal_venv_fixture(installer.venv_dir)  # 4.4: a sealed venv is kept, an unsealed one wiped
         os.makedirs(os.path.join(installer.app_dir, "custom_nodes"))
         os.makedirs(os.path.join(installer.app_dir, "custom_nodes", "ComfyUI-Manager"))
 

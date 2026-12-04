@@ -31,6 +31,7 @@ from cloudgpu.remote import recovery
 from cloudgpu.remote.apps.aitoolkit import AIToolkitInstaller
 from cloudgpu.remote.apps.comfyui import ComfyUIInstaller
 from cloudgpu.remote.state import State
+from tests.conftest import seal_test_venv
 from tests.test_comfyui_rebuild_torch import comfy, host  # noqa: F401  (comfy is a fixture)
 from tests.test_up_recovery import BOTH, _clears, _provisions, _remote, _up_after_rebuild
 
@@ -118,6 +119,7 @@ def test_failed_first_install_still_records_nothing(comfy):
     """Guard (0.6): an app installed for the first time that fails stays unrecorded."""
     comfy.state.remove_app("comfyui")
     _, stack = host(comfy, [True], venv=True)
+    seal_test_venv(comfy.venv_dir)  # 4.4: an unsealed venv would be discarded (and marked)
     with stack, _fail_service(), pytest.raises(RuntimeError):
         comfy.install()
     assert comfy.state.get_app("comfyui") is None
@@ -313,8 +315,8 @@ class ToolkitHost:
     def event(self, name):
         def step(*args, **kwargs):
             self.events.append((name, self.marked()))
-            if name == "create-venv":
-                os.makedirs(self.installer.venv_dir, exist_ok=True)
+            if name == "create-venv":  # as service.create_venv leaves it (4.4): sealed
+                seal_test_venv(self.installer.venv_dir)
             if name == "wipe":
                 shutil.rmtree(self.installer.venv_dir, ignore_errors=True)
         return step
@@ -350,6 +352,7 @@ def toolkit(tmp_path):
     installer = AIToolkitInstaller(state)
     os.makedirs(os.path.join(installer.ui_dir, "node_modules"))
     os.makedirs(installer.venv_dir)
+    seal_test_venv(installer.venv_dir)  # 4.4: the venv a version that seals left
     state.set_app("ai-toolkit", {"status": "installed", "app_dir": installer.app_dir,
                                  "venv_dir": installer.venv_dir, "node_arch": installer._arch(),
                                  "recovered_at": 1.0, "version": "old"})
@@ -426,6 +429,18 @@ def test_ai_toolkit_healthy_recover_sets_no_mark(toolkit):
         toolkit.recover()
     assert not [e for e in h.events if e[0] in ("wipe", "create-venv")], h.events
     assert not toolkit.state.get_app("ai-toolkit").get("reprovision")
+
+
+def test_ai_toolkit_unsealed_venv_is_rebuilt_and_marked(toolkit):
+    """Catches (4.4): a venv an earlier version shared with cloudgpu-app (unsealed) wiped and
+    rebuilt on recover with no re-provision mark, so the profiles' packages are never put back."""
+    os.chmod(toolkit.venv_dir, 0o775)  # group-writable: not sealed
+    h = ToolkitHost(toolkit, [True])
+    with h.stubs():
+        toolkit.recover()
+    assert [e[0] for e in h.events][:2] == ["wipe", "create-venv"], h.events
+    record = toolkit.state.get_app("ai-toolkit")
+    assert record["reprovision"] is True and record["status"] == "installed", record
 
 
 def test_up_reprovisions_the_ai_toolkit_profiles_after_its_rebuild_and_clears_the_mark(tmp_path):
