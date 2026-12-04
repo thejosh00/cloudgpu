@@ -8,7 +8,7 @@ import sys
 import time
 
 from ..arch import arch_venv_dir, current_arch
-from ..locks import choose_lock, install_lock, lock_names, record_lock
+from ..locks import LOCK_APPS, choose_lock, install_lock, lock_names, record_lock
 from ..pins import get_pin
 from ..installer import AppInstaller, clone_repo, needs_clone, restored_names
 from ..run_as_app import CouldNotRun, app_step
@@ -326,7 +326,7 @@ class AIToolkitInstaller(AppInstaller):
 
     def _lock_pins(self) -> dict[str, str]:
         """The pins this venv serves: ai-toolkit's."""
-        return {"ai-toolkit": get_pin("ai-toolkit").commit}
+        return {app: get_pin(app).commit for app in LOCK_APPS[self.name]}
 
     def _create_venv(self) -> None:
         """Create the venv and bring its pip up to date.

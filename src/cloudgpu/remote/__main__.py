@@ -104,6 +104,21 @@ def cmd_status(state: State, args: argparse.Namespace) -> None:
     print(json.dumps(data, indent=2))
 
 
+def cmd_lock_read(state: State, args: argparse.Namespace) -> None:
+    """Print this instance's architecture and the lock recorded on the filesystem for that
+    architecture and the app (JSON; "text" is null when none is recorded). Reads only."""
+    from .arch import current_arch
+    from .locks import recorded_lock_path
+    arch = current_arch()
+    path = recorded_lock_path(state.cloudgpu_dir, arch, args.app)
+    try:
+        with open(path) as f:
+            text = f.read()
+    except FileNotFoundError:
+        text = None
+    print(json.dumps({"arch": arch, "path": path, "text": text}))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="CloudGPU remote tool")
     parser.add_argument("--persistent-dir", required=True, help="Path to persistent directory")
@@ -126,6 +141,10 @@ def main() -> None:
     verify_parser.add_argument("--service", action="append", required=True)
     verify_parser.add_argument("--settle", type=float, default=None,
                                help="Seconds each must stay up (default: the install settle); 0 looks once")
+
+    lock_parser = subparsers.add_parser("lock-read",
+                                        help="Print the lock recorded for an app on this architecture")
+    lock_parser.add_argument("--app", required=True, choices=list(APP_INSTALLERS.keys()))
 
     at_parser = subparsers.add_parser("autoterminate", help="Arm/disarm the instance lifetime cap")
     at_parser.add_argument("--hours", type=float, required=True, help="Cap in hours; <= 0 disarms")
@@ -154,6 +173,7 @@ def main() -> None:
         "verify": cmd_verify,
         "autoterminate": cmd_autoterminate,
         "datasync": cmd_datasync,
+        "lock-read": cmd_lock_read,
     }
 
     try:

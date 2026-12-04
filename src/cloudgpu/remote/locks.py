@@ -34,6 +34,13 @@ REPO_LOCKS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "locks
 HEADER = "# cloudgpu-lock pins:"
 ARCH_HEADER = "# arch:"
 
+# Each venv that has a lock, and the pins (remote/pins.json names) its lock is made for: the
+# ComfyUI venv serves ComfyUI and ComfyUI-Manager, so its lock is headed with both.
+LOCK_APPS = {
+    "comfyui": ("comfyui", "comfyui-manager"),
+    "ai-toolkit": ("ai-toolkit",),
+}
+
 
 def repo_lock_path(arch: str, app: str, locks_dir: str | None = None) -> str:
     """The committed lock for ``app`` on ``arch`` (it may not exist)."""
@@ -53,19 +60,34 @@ def lock_pins(path: str) -> dict[str, str] | None:
     """The pins a lock was made for, from its header; None if it has no (readable) header."""
     try:
         with open(path) as f:
-            for line in f:
-                if line.startswith(HEADER):
-                    pins = {}
-                    for item in line[len(HEADER):].split():
-                        app, sep, commit = item.partition("=")
-                        if not sep:
-                            return None
-                        pins[app] = commit
-                    return pins
-                if line.strip() and not line.startswith("#"):
-                    return None  # the header comes before any requirement
+            return header_pins(f)
     except OSError:
         return None
+
+
+def header_pins(lines) -> dict[str, str] | None:
+    """The pins in a lock's header, from its lines; None if it has no (well-formed) header."""
+    for line in lines:
+        if line.startswith(HEADER):
+            pins = {}
+            for item in line[len(HEADER):].split():
+                app, sep, commit = item.partition("=")
+                if not sep:
+                    return None
+                pins[app] = commit
+            return pins
+        if line.strip() and not line.startswith("#"):
+            return None  # the header comes before any requirement
+    return None
+
+
+def header_arch(lines) -> str | None:
+    """The architecture in a lock's ``# arch:`` header line (before any requirement), or None."""
+    for line in lines:
+        if line.startswith(ARCH_HEADER):
+            return line[len(ARCH_HEADER):].strip() or None
+        if line.strip() and not line.startswith("#"):
+            return None
     return None
 
 

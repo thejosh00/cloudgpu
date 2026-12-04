@@ -8,4 +8,6 @@ it was made for:
 A fresh venv or a rebuild installs the lock for its architecture when its pins header matches
 remote/pins.json; a lock for other pins is never installed (the install goes unlocked and records
 a new lock on the filesystem, <fs>/cloudgpu/locks/<arch>/<app>.txt, to be reviewed and copied
-here). See src/cloudgpu/remote/locks.py.
+here with `cloudgpu lock pull <config> <app>`, which writes only that one lock). `cloudgpu lock show`
+says which locks here match the current pins. See src/cloudgpu/remote/locks.py and
+src/cloudgpu/local/locks.py.

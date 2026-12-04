@@ -7,7 +7,7 @@ import stat
 import time
 
 from ..arch import arch_venv_dir, current_arch
-from ..locks import choose_lock, install_lock, record_lock
+from ..locks import LOCK_APPS, choose_lock, install_lock, record_lock
 from ..pins import get_pin
 from ..installer import AppInstaller, clone_repo, needs_clone, restored_names
 from ..run_as_app import app_step
@@ -261,7 +261,7 @@ class ComfyUIInstaller(AppInstaller):
 
     def _lock_pins(self) -> dict[str, str]:
         """The pins this venv serves: ComfyUI's and the Manager's (a lock is made for both)."""
-        return {app: get_pin(app).commit for app in ("comfyui", "comfyui-manager")}
+        return {app: get_pin(app).commit for app in LOCK_APPS[self.name]}
 
     def _choose_lock(self) -> str | None:
         """The package lock a new venv installs, for this architecture and the current pins."""
