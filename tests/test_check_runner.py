@@ -624,3 +624,22 @@ def test_interrupt_fails_when_the_command_ends_before_the_ctrl_c(tmp_path):
 def test_interrupt_steps_are_held_to_the_allowlist(tmp_path, bad):
     with pytest.raises(SessionError):
         session_mod.load(_write(tmp_path, f'name = "t"\nconfig = "box"\n[[step]]\nid = "i"\n{bad}\n'))
+
+
+# --- M2: the ssh shim and forward ------------------------------------------------------------
+
+FORWARD_STATE = {"instance_id": "fake-instance-1", "host": "ubuntu@192.0.2.1", "persistent_dir": "/lambda/nfs/box-fs"}
+
+
+def test_ssh_shim_parses_forwards_L_spec_N_host(tmp_path):
+    """Catches: the shim skipping `-L spec -N host` two at a time, so it loses the host (plan §3)."""
+    log = tmp_path / "shim-calls.jsonl"
+    with FakeLambda() as fake:
+        result = run_cloudgpu(fake, tmp_path, ["forward", "-C", "box", "-p", "8188"], state=FORWARD_STATE,
+                              timeout=30, interrupt_when=lambda: log.exists() and log.read_text().strip() != "")
+    assert "Traceback" not in result.output, result.output
+    assert result.shim_calls, result.output
+    call = result.shim_calls[0]
+    assert call["host"] == "ubuntu@192.0.2.1", call
+    assert call["command"] == ""
+    assert call["forwards"] == ["8188:localhost:8188"]

@@ -4,12 +4,79 @@ import json
 import os
 import sys
 
+# ssh's options that take a value; every other option (-N, -T, -t, -v, ...) stands alone.
+WITH_VALUE = set("BbcDEeFIiJLlmOoPpQRSWw")
 args = sys.argv[1:]
-while args and args[0].startswith("-"):
-    args = args[2:]  # up only passes `-o <option>` pairs
+forwards: list[str] = []
+no_command = False
+while args and args[0].startswith("-") and len(args[0]) > 1:
+    flag = args[0][1]
+    if flag in WITH_VALUE:
+        value = args[0][2:] or (args[1] if len(args) > 1 else "")
+        if flag == "L":
+            forwards.append(value)
+        args = args[1:] if args[0][2:] else args[2:]
+    else:
+        no_command = no_command or "N" in args[0][1:]
+        args = args[1:]
 host, command = args[0], " ".join(args[1:])
+entry = {"tool": "ssh", "host": host, "command": command}
+if forwards:
+    entry["forwards"] = forwards
 with open(os.environ["FAKE_SHIM_LOG"], "a") as log:
-    log.write(json.dumps({"tool": "ssh", "host": host, "command": command}) + "\n")
+    log.write(json.dumps(entry) + "\n")
+
+
+def _forward(spec: str) -> None:
+    """-L lport:localhost:rport, with this machine standing in for the instance: lport -> 127.0.0.1:rport."""
+    import socket
+    import threading
+
+    parts = spec.split(":")
+    lport, rport = int(parts[0]), int(parts[-1])
+    listener = socket.create_server(("127.0.0.1", lport), reuse_port=False)
+
+    def pump(src, dst):
+        try:
+            while data := src.recv(65536):
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for s in (src, dst):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def serve():
+        while True:
+            client, _ = listener.accept()
+            try:
+                upstream = socket.create_connection(("127.0.0.1", rport))
+            except OSError:
+                client.close()
+                continue
+            threading.Thread(target=pump, args=(client, upstream), daemon=True).start()
+            threading.Thread(target=pump, args=(upstream, client), daemon=True).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+
+
+if forwards:
+    for spec in forwards:
+        _forward(spec)
+    if no_command:
+        # FAKE_SHIM_FORWARD_PIDFILE: where the holding tunnel writes its pid, so a test can see it die.
+        pidfile = os.environ.get("FAKE_SHIM_FORWARD_PIDFILE")
+        if pidfile:
+            with open(pidfile, "w") as f:
+                f.write(str(os.getpid()))
+        import threading
+        try:
+            threading.Event().wait()  # hold the tunnel until killed, as `ssh -N` does
+        except KeyboardInterrupt:
+            sys.exit(255)
 
 # FAKE_SHIM_FAIL_ON: a call whose command contains this stops there. With FAKE_SHIM_FAIL_AFTER,
 # only once an earlier call this run contained that. FAKE_SHIM_FAIL_MODE: "exit" (default) exits
