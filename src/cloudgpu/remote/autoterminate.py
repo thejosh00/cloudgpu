@@ -18,6 +18,12 @@ guard termination is appended to ``<persistent dir>/cloudgpu/guard.log``, the on
 the guard writes off the instance's own disk; a failure to write either never blocks
 termination.
 
+Each ``--check`` also logs one line reading the instance's activity (``read_activity``):
+GPU utilisation from nvidia-smi, ComfyUI's /queue on loopback, and running jobs in
+ai-toolkit's SQLite database (opened read-only). Each source is active, idle (including
+an app that isn't installed or running) or unknown (it couldn't be read); the reading is
+logged only and does not change when the guard terminates.
+
 Everything else lives on the instance-local disk (root-owned; the config is mode 600) and
 dies with the instance. This file must
 stay standalone (stdlib imports only, no package-relative imports): the /etc copy runs
@@ -29,13 +35,17 @@ from __future__ import annotations
 import calendar
 import json
 import os
+import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from typing import NamedTuple
 
 ETC_DIR = "/etc/cloudgpu"
 SCRIPT_PATH = f"{ETC_DIR}/autoterminate.py"
@@ -61,6 +71,20 @@ SYNC_SPEC_PATH = f"{ETC_DIR}/datasync.json"
 SYNC_SERVICE_PATH = f"/etc/systemd/system/{SYNC_UNIT}.service"
 SYNC_TIMER_PATH = f"/etc/systemd/system/{SYNC_UNIT}.timer"
 SYNC_LAST_SUCCESS = "/var/lib/cloudgpu-sync/last-success"
+
+# Activity (plan v2, Phase 6). A GPU counts as busy above this utilisation: an idle GPU with
+# models loaded reads 0%, and real work (sampling, training) reads well above it.
+GPU_BUSY_ABOVE_PERCENT = 10
+NVIDIA_SMI = "nvidia-smi"
+# ComfyUI listens on loopback only (remote/apps/comfyui.py, COMFYUI_PORT).
+COMFYUI_QUEUE_URL = "http://127.0.0.1:8188/queue"
+# ai-toolkit keeps its jobs in this SQLite file at the root of its app dir
+# (<persistent dir>/apps/ai-toolkit, remote/apps/aitoolkit.py); upstream's Job.status.
+AITOOLKIT_DB_RELPATH = ("apps", "ai-toolkit", "aitk_db.db")
+AITOOLKIT_RUNNING_STATUS = "running"
+# Every activity read (a command, a request, waiting on a db lock) is cut off after this.
+ACTIVITY_TIMEOUT_SECONDS = 5
+ACTIVE, IDLE, UNKNOWN = "active", "idle", "unknown"
 
 
 def log(msg: str) -> None:
@@ -333,6 +357,155 @@ def append_guard_log(conf: dict, outcome: str, now: float) -> None:
         log(f"could not write {os.path.join(directory, GUARD_LOG_NAME)}: {e}")
 
 
+class Reading(NamedTuple):
+    """One source's (or the combined) activity: ACTIVE, IDLE or UNKNOWN, and why."""
+    state: str
+    reason: str
+
+
+def read_gpu() -> Reading:
+    """Busy if any GPU's utilisation is above GPU_BUSY_ABOVE_PERCENT; unknown if unreadable."""
+    smi = shutil.which(NVIDIA_SMI)
+    if smi is None:
+        return Reading(UNKNOWN, f"{NVIDIA_SMI} not found")
+    try:
+        done = subprocess.run([smi, "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+                              check=False, capture_output=True, text=True,
+                              timeout=ACTIVITY_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        return Reading(UNKNOWN, f"nvidia-smi did not answer within {ACTIVITY_TIMEOUT_SECONDS:g}s")
+    except (OSError, subprocess.SubprocessError) as e:
+        return Reading(UNKNOWN, f"nvidia-smi could not run: {e}")
+    if done.returncode != 0:
+        return Reading(UNKNOWN, f"nvidia-smi failed (exit {done.returncode})")
+    try:
+        values = [int(line.strip()) for line in (done.stdout or "").splitlines() if line.strip()]
+    except ValueError:
+        return Reading(UNKNOWN, f"nvidia-smi gave unreadable utilisation {done.stdout.strip()!r}")
+    if not values:
+        return Reading(UNKNOWN, "nvidia-smi listed no GPU")
+    shown = "/".join(f"{v}%" for v in values)
+    if max(values) > GPU_BUSY_ABOVE_PERCENT:
+        return Reading(ACTIVE, f"utilisation {shown} (above {GPU_BUSY_ABOVE_PERCENT}%)")
+    return Reading(IDLE, f"utilisation {shown} (at most {GPU_BUSY_ABOVE_PERCENT}%)")
+
+
+def read_comfyui() -> Reading:
+    """Busy if ComfyUI's queue has a running or pending prompt; idle if it isn't running."""
+    # No proxy: the request is to loopback, whatever the environment says.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(COMFYUI_QUEUE_URL, timeout=ACTIVITY_TIMEOUT_SECONDS) as resp:
+            queue = json.loads(resp.read(1 << 20))
+    except urllib.error.HTTPError as e:
+        return Reading(UNKNOWN, f"/queue answered HTTP {e.code}")
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, ConnectionRefusedError):
+            return Reading(IDLE, "not running")
+        if isinstance(e.reason, (TimeoutError, OSError)) and "timed out" in str(e.reason):
+            return Reading(UNKNOWN, f"/queue did not answer within {ACTIVITY_TIMEOUT_SECONDS:g}s")
+        return Reading(UNKNOWN, f"/queue could not be read: {e.reason}")
+    except TimeoutError:
+        return Reading(UNKNOWN, f"/queue did not answer within {ACTIVITY_TIMEOUT_SECONDS:g}s")
+    except (OSError, ValueError) as e:
+        return Reading(UNKNOWN, f"/queue could not be read: {e}")
+    running = queue.get("queue_running") if isinstance(queue, dict) else None
+    pending = queue.get("queue_pending") if isinstance(queue, dict) else None
+    if not isinstance(running, list) or not isinstance(pending, list):
+        return Reading(UNKNOWN, "/queue answer has no queue_running/queue_pending lists")
+    if running or pending:
+        return Reading(ACTIVE, f"queue {len(running)} running, {len(pending)} pending")
+    return Reading(IDLE, "queue empty")
+
+
+def aitoolkit_db_path(persistent_dir: str) -> str:
+    return os.path.join(persistent_dir, *AITOOLKIT_DB_RELPATH)
+
+
+def read_aitoolkit(persistent_dir: str | None) -> Reading:
+    """Busy if ai-toolkit's database has a running job; idle if the app or db isn't there.
+
+    The db is opened read-only (``mode=ro``: never created, written or rolled back, no
+    journal made) and closed straight after one SELECT, so the only lock taken is SQLite's
+    shared read lock for that query; a writer holding it is waited on for at most
+    ACTIVITY_TIMEOUT_SECONDS, then the reading is unknown.
+    """
+    if not persistent_dir:
+        return Reading(UNKNOWN, "the persistent filesystem was not given when armed")
+    path = aitoolkit_db_path(persistent_dir)
+    if not os.path.isdir(os.path.dirname(path)):
+        return Reading(IDLE, "not installed")
+    if not os.path.exists(path):
+        return Reading(IDLE, "no job database")
+    uri = f"file:{urllib.parse.quote(path)}?mode=ro"
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=ACTIVITY_TIMEOUT_SECONDS,
+                              isolation_level=None, check_same_thread=False)
+        try:
+            # Checked first: SQLite reads a double-quoted name that is no column as a
+            # string, so a renamed column would otherwise match nothing and look idle.
+            columns = {row[1] for row in con.execute("PRAGMA table_info(Job)")}
+            if not {"name", "status"} <= columns:
+                return Reading(UNKNOWN, "job database has no Job table with name and status")
+            rows = con.execute("SELECT name FROM Job WHERE status = ?",
+                               (AITOOLKIT_RUNNING_STATUS,)).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        return Reading(UNKNOWN, f"job database could not be read: {e}")
+    if rows:
+        names = ", ".join(str(r[0]) for r in rows)
+        return Reading(ACTIVE, f"{len(rows)} job running ({names})")
+    return Reading(IDLE, "no job running")
+
+
+def combine(readings: dict[str, Reading]) -> Reading:
+    """Active if any source is, else unknown if any is, else idle; the reason names the
+    sources that decided it."""
+    for state in (ACTIVE, UNKNOWN, IDLE):
+        deciding = [f"{name}: {r.reason}" for name, r in readings.items() if r.state == state]
+        if deciding:
+            return Reading(state, "; ".join(deciding))
+    return Reading(UNKNOWN, "no source read")
+
+
+def read_activity(conf: dict) -> Reading:
+    """Read every source at once, each in a daemon thread bounded beyond its own timeout,
+    so a source that hangs (a stuck filesystem, say) is unknown instead of holding the
+    guard up."""
+    sources = {
+        "gpu": read_gpu,
+        "comfyui": read_comfyui,
+        "ai-toolkit": lambda: read_aitoolkit(conf.get("persistent_dir")),
+    }
+    results: dict[str, Reading] = {}
+
+    def run(name, read):
+        try:
+            results[name] = read()
+        except Exception as e:  # a reader bug is an unreadable source, never a crash
+            results[name] = Reading(UNKNOWN, f"read failed: {e!r}")
+
+    threads = {name: threading.Thread(target=run, args=(name, read), daemon=True)
+               for name, read in sources.items()}
+    for t in threads.values():
+        t.start()
+    for name, t in threads.items():
+        t.join(ACTIVITY_TIMEOUT_SECONDS + 2)
+    readings = {name: results.get(name) or Reading(UNKNOWN, "did not answer in time")
+                for name in sources}
+    return combine(readings)
+
+
+def _log_activity(conf: dict) -> None:
+    """The one activity line of a ``--check`` run. Never raises; changes nothing else."""
+    try:
+        reading = read_activity(conf)
+        log(f"activity: {reading.state} ({reading.reason})")
+    except Exception as e:
+        log(f"activity: unknown (could not be read: {e!r})")
+
+
 def check() -> int:
     """Timer entry point (runs as root from the /etc copy every few minutes)."""
     try:
@@ -341,6 +514,8 @@ def check() -> int:
     except (OSError, ValueError) as e:
         log(f"no valid config at {CONF_PATH}: {e}")
         return 1
+    # Logged only (item 6.1); deciding on it is item 6.2's.
+    _log_activity(conf)
     now = time.time()
     if not due(conf, now):
         log(f"deadline in {(float(conf['deadline_epoch']) - now) / 3600:.1f}h; nothing to do")
