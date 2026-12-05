@@ -575,3 +575,52 @@ want = { file_absent = ['"$D"/lo*'] }
 def test_malformed_m2_steps_are_refused(tmp_path, bad):
     with pytest.raises(SessionError):
         session_mod.load(_write(tmp_path, 'name = "t"\nconfig = "box"\n' + bad))
+
+
+# --- M2: interrupt ---------------------------------------------------------------------------
+
+INTERRUPT = '''
+name = "t"
+config = "box"
+[[step]]
+id = "ctrl-c-up"
+interrupt = { local = ["up"], after = "3s" }
+want = { exit = "nonzero", output = ['fake-instance-1'], absent = ['Traceback'] }
+timeout = "1m"
+[[step]]
+id = "state-after"
+local = ["lambda", "instances"]
+want = { output = ['{instance_id}\\W+booting'] }
+'''
+
+
+def test_interrupt_sends_sigint_to_up_and_the_next_step_sees_what_it_left(tmp_path):
+    # The runner sends the SIGINT itself after `after`, as run_cloudgpu's interrupt_when does for a test.
+    with FakeLambda(boot_polls=10**6) as fake:
+        result = _check(fake, tmp_path, INTERRUPT, poll_seconds=1, timeout=180)
+        alive = fake.alive()
+    assert alive == []  # teardown still ran
+    st = {s["id"]: s for s in _verdict(tmp_path)["steps"]}
+    assert st["ctrl-c-up"]["status"] == "pass", (st, result.output)
+    assert st["state-after"]["status"] == "pass", st
+    text = (tmp_path / "out" / "transcripts" / "01-ctrl-c-up.txt").read_text()
+    assert "Ctrl-C after 3s" in text
+    assert result.returncode == 0, result.output
+
+
+def test_interrupt_fails_when_the_command_ends_before_the_ctrl_c(tmp_path):
+    text = 'name = "t"\nconfig = "box"\n[[step]]\nid = "i"\ninterrupt = { local = ["status"], after = "30s" }\n'
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, text)
+    assert result.returncode == 1
+    assert "before the Ctrl-C at 30s" in _verdict(tmp_path)["steps"][0]["reason"]
+
+
+@pytest.mark.parametrize("bad", [
+    'interrupt = { local = ["lambda", "terminate", "x"], after = "3s" }',
+    'interrupt = { local = ["up"] }',
+    'interrupt = { local = ["up", "-C", "other"], after = "3s" }',
+])
+def test_interrupt_steps_are_held_to_the_allowlist(tmp_path, bad):
+    with pytest.raises(SessionError):
+        session_mod.load(_write(tmp_path, f'name = "t"\nconfig = "box"\n[[step]]\nid = "i"\n{bad}\n'))

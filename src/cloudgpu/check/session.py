@@ -34,7 +34,7 @@ NEVER_LOCAL = {
     ("setup",): "never allowed in a session",
     ("init",): "never allowed in a session",
 }
-STEP_KINDS = ("local", "remote", "manual", "wait", "poll")
+STEP_KINDS = ("local", "remote", "manual", "wait", "poll", "interrupt")
 WANT_KEYS = {"exit", "output", "absent", "file_absent"}
 POLL_KEYS = {"local", "remote", "every", "until", "within"}
 DEFAULT_EVERY = 30.0
@@ -72,6 +72,7 @@ class Step:
     poll: Step | None = None  # for kind "poll": the local or remote step repeated, want = poll.until
     every: float = DEFAULT_EVERY
     within: float | None = None
+    after: float | None = None  # for kind "interrupt": SIGINT the local command after this many seconds
 
 
 @dataclass
@@ -220,6 +221,15 @@ def _step(raw: Any, n: int, config_name: str) -> Step:
         if "want" in raw:
             raise SessionError(f"{where}: a poll's want goes in poll.until")
         step.poll, step.every, step.within = _poll(raw["poll"], sid, config_name, where, step.timeout)
+    elif kind == "interrupt":
+        raw_i = raw["interrupt"]
+        if not isinstance(raw_i, dict) or set(raw_i) != {"local", "after"}:
+            raise SessionError(f"{where}: `interrupt` must be {{ local = [...], after = \"20s\" }}")
+        check_local(raw_i["local"], config_name, f"{where}.interrupt")
+        step.local = list(raw_i["local"])
+        step.after = parse_duration(raw_i["after"], f"{where}.interrupt.after")
+        if step.want.file_absent:
+            raise SessionError(f"{where}: want.file_absent checks remote paths, so it needs a remote step")
     elif kind == "wait":
         step.wait = parse_duration(raw["wait"], f"{where}.wait")
     else:

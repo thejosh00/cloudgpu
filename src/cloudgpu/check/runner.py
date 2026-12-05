@@ -57,6 +57,8 @@ def _shown(step: Step) -> str:
         return "cloudgpu " + shlex.join(step.local or [])
     if step.kind == "wait":
         return f"wait {step.wait:.0f}s"
+    if step.kind == "interrupt":
+        return f"cloudgpu {shlex.join(step.local or [])}, Ctrl-C after {step.after or 0:.0f}s"
     if step.kind == "poll" and step.poll:
         return f"poll every {step.every:.0f}s within {step.within or 0:.0f}s: {_shown(step.poll)}"
     return step.remote or ""
@@ -271,11 +273,23 @@ def _once(step: Step, session: Session, transport, env_vars: dict[str, str], clo
     """One local or remote command, checked against its want."""
     _now = clock.now  # noqa: N806
     started = _now()
-    if step.kind == "local":
+    if step.kind in ("local", "interrupt"):
         argv = local_argv(step, session)
         shown = "cloudgpu " + shlex.join(argv)
+        if step.kind == "interrupt":
+            shown += f"  (Ctrl-C after {step.after or 0:.0f}s)"
         proc = subprocess.Popen(_cli_argv(argv), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         try:
+            if step.kind == "interrupt":
+                # As tests/fake_lambda.run_cloudgpu's interrupt_when does: a SIGINT, as from a Ctrl-C.
+                try:
+                    proc.wait(timeout=step.after)
+                except subprocess.TimeoutExpired:
+                    proc.send_signal(signal.SIGINT)
+                else:
+                    output = proc.communicate()[0]
+                    return (Outcome("fail", f"exited {proc.returncode} before the Ctrl-C at {step.after:.0f}s",
+                                    proc.returncode, started=started, ended=_now()), shown, output)
             output, _ = proc.communicate(timeout=step.timeout)
             code = proc.returncode
         except subprocess.TimeoutExpired:
@@ -536,7 +550,7 @@ def dry_run(session: Session, echo=click.echo) -> int:
     for n, outer in enumerate(session.steps, 1):
         where = f"step {n} ({outer.id})"
         step = outer.poll if outer.kind == "poll" and outer.poll else outer
-        if step.kind == "local":
+        if step.kind in ("local", "interrupt"):
             argv = step.local or []
             cmd = _find_command(cli, argv)
             if cmd is None or isinstance(cmd, click.Group):
@@ -563,7 +577,8 @@ def dry_run(session: Session, echo=click.echo) -> int:
                 "remote": lambda: (step.remote or "").strip().splitlines()[0][:80],
                 "manual": lambda: f"by hand: {step.manual}",
                 "wait": lambda: f"wait {(step.wait or 0) / 60:.0f}m, running nothing",
-                "poll": lambda: _shown(step)[:100]}[step.kind]()
+                "poll": lambda: _shown(step)[:100],
+                "interrupt": lambda: _shown(step)}[step.kind]()
         echo(f"  {n:2d}. {step.id:<16} {step.kind:<6} timeout {step.timeout / 60:.0f}m  {what}")
     echo(f"  then teardown: cloudgpu down -C {session.config} -y --skip-sync"
          + (" --delete-filesystem" if session.delete_filesystem else ""))
