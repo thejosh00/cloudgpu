@@ -1,0 +1,447 @@
+"""Run a session: every step in order, teardown always, then transcripts, verdict.json and a table.
+
+Local steps run the real CLI in a subprocess (argv, never a shell). Remote steps go through a
+transport: ssh (`ssh.ssh_run`) for real, or local bash in a sandbox dir when
+CLOUDGPU_TEST_CHECK_TRANSPORT=local-bash (tests only, so whole sessions run against the fake Lambda).
+Teardown is `cloudgpu down -y --skip-sync [--delete-filesystem]`, confirmed through liveness.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+import click
+
+from cloudgpu.check import transcript
+from cloudgpu.check.session import Session, SessionError, Step, command_path, config_flag_value
+from cloudgpu.check.session import load as load_session
+
+TRANSPORT_ENV = "CLOUDGPU_TEST_CHECK_TRANSPORT"  # "local-bash": tests only
+RAISE_AFTER_ENV = "CLOUDGPU_TEST_CHECK_RAISE_AFTER"  # tests only: the runner raises after this step id
+REMOTE_PRELUDE = "set +H; set -o pipefail\n"
+TEARDOWN_TIMEOUT = 1800
+EXIT_FAILED = 1
+EXIT_TEARDOWN_FAILED = 3
+EXIT_INTERRUPTED = 130
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _cli_argv(args: list[str]) -> list[str]:
+    return [sys.executable, "-c", "from cloudgpu.cli import cli; cli()", *args]
+
+
+@dataclass
+class Outcome:
+    status: str  # pass | fail | not-run | manual
+    reason: str = ""
+    exit_code: int | None = None
+    transcript: str | None = None
+    started: str | None = None
+    ended: str | None = None
+
+
+@dataclass
+class Teardown:
+    ok: bool = False
+    detail: str = "not run"
+    instance_id: str | None = None
+    instance_type: str | None = None
+    price_cents_per_hour: int | None = None
+    still_billing: list[str] = field(default_factory=list)
+
+
+# --- transports ------------------------------------------------------------------------------
+
+
+class SshTransport:
+    """Remote steps on the instance, via ssh.ssh_run, host from the config's state."""
+
+    def __init__(self, config_name: str):
+        self.config_name = config_name
+
+    def run(self, script: str, timeout: float) -> tuple[int, str]:
+        from cloudgpu.cli import _resolve_target  # lazy: cli imports this package
+        from cloudgpu.local import ssh
+
+        host, _ = _resolve_target(config_name=self.config_name)
+        result = ssh.ssh_run(host, "bash -c " + shlex.quote(script), timeout=int(timeout))
+        return result.returncode, result.stdout + result.stderr
+
+    def persistent_dir(self) -> str:
+        from cloudgpu.cli import _resolve_target
+
+        try:
+            return _resolve_target(config_name=self.config_name)[1]
+        except click.UsageError:
+            return ""
+
+
+class LocalBashTransport:
+    """Tests only: remote steps run in local bash, in a sandbox dir, never on a machine."""
+
+    def __init__(self, sandbox: Path):
+        self.sandbox = sandbox
+
+    def run(self, script: str, timeout: float) -> tuple[int, str]:
+        self.sandbox.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.Popen(["bash", "-c", script], cwd=self.sandbox, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+        except BaseException:
+            proc.kill()
+            proc.communicate()
+            raise
+        return proc.returncode, out
+
+    def persistent_dir(self) -> str:
+        return str(self.sandbox)
+
+
+def make_transport(session: Session, out_dir: Path):
+    if os.environ.get(TRANSPORT_ENV) == "local-bash":
+        return LocalBashTransport(out_dir / "remote-sandbox")
+    return SshTransport(session.config)
+
+
+# --- steps -----------------------------------------------------------------------------------
+
+
+def check_want(step: Step, code: int, output: str) -> tuple[bool, str]:
+    """Whether the output and exit code are what the step wants, and why not."""
+    want = step.want
+    if want.exit == "nonzero":
+        if code == 0:
+            return False, "exited 0, wanted nonzero"
+    elif code != want.exit:
+        return False, f"exited {code}, wanted {want.exit}"
+    for pattern in want.output:
+        if not re.search(pattern, output, re.MULTILINE):
+            return False, f"output didn't match {pattern!r}"
+    for pattern in want.absent:
+        if re.search(pattern, output, re.MULTILINE):
+            return False, f"output matched {pattern!r}, which must be absent"
+    return True, ""
+
+
+def local_argv(step: Step, session: Session) -> list[str]:
+    """The step's argv with -C <session config> (and -P for up) added where the command takes them."""
+    from cloudgpu.cli import cli  # lazy: cli imports this package
+
+    argv = list(step.local or [])
+    cmd = _find_command(cli, argv)
+    opts = {o for p in getattr(cmd, "params", []) for o in (*getattr(p, "opts", []), *getattr(p, "secondary_opts", []))}
+    if "-C" in opts and not config_flag_value(argv):
+        argv += ["-C", session.config]
+    if command_path(argv) == ("up",) and session.profiles and "-P" not in argv and "--profile" not in argv:
+        argv += ["-P", ",".join(session.profiles)]
+    return argv
+
+
+def _find_command(group, argv: list[str]):
+    cmd = group
+    for word in command_path(argv):
+        cmd = getattr(cmd, "commands", {}).get(word)
+        if cmd is None:
+            return None
+    return cmd
+
+
+def run_step(step: Step, session: Session, transport, env_vars: dict[str, str]) -> tuple[Outcome, str, str]:
+    """Run one step. Returns its outcome, the command as shown, and its output."""
+    started = _now()
+    if step.kind == "local":
+        argv = local_argv(step, session)
+        shown = "cloudgpu " + shlex.join(argv)
+        proc = subprocess.Popen(_cli_argv(argv), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            output, _ = proc.communicate(timeout=step.timeout)
+            code = proc.returncode
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            output = proc.communicate()[0]
+            return Outcome("fail", f"timed out after {step.timeout:.0f}s", None, started=started, ended=_now()), shown, output
+        except BaseException:
+            # Ctrl-C reached us, not the child: stop the child before teardown runs.
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+            raise
+    else:
+        exports = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env_vars.items())
+        script = REMOTE_PRELUDE + exports + (step.remote or "")
+        shown = step.remote or ""
+        try:
+            code, output = transport.run(script, step.timeout)
+        except subprocess.TimeoutExpired as e:
+            out = e.output or ""
+            out = out.decode(errors="replace") if isinstance(out, bytes) else out
+            return Outcome("fail", f"timed out after {step.timeout:.0f}s", None, started=started, ended=_now()), shown, out
+        except click.UsageError as e:
+            return Outcome("fail", f"no instance to run on: {e.format_message()}", None, started=started,
+                           ended=_now()), shown, ""
+    ok, why = check_want(step, code, output)
+    return Outcome("pass" if ok else "fail", why, code, started=started, ended=_now()), shown, output
+
+
+# --- teardown --------------------------------------------------------------------------------
+
+
+def teardown(session: Session, out_dir: Path, redact) -> Teardown:
+    """`down`, then confirm through liveness that nothing is left billing. Never raises."""
+    from cloudgpu.local import configs, liveness
+
+    td = Teardown()
+    started = _now()
+    output = ""
+    try:
+        state = configs.load_state(session.config)
+        filesystem = configs.load_config(session.config)["filesystem"]
+        td.instance_id = state.get("instance_id")
+        if td.instance_id:
+            read = liveness.read_instance(td.instance_id)
+            if read.instance:
+                itype = read.instance.get("instance_type") or {}
+                td.instance_type = itype.get("name")
+                td.price_cents_per_hour = itype.get("price_cents_per_hour")
+        argv = ["down", "-C", session.config, "-y", "--skip-sync"]
+        if session.delete_filesystem:
+            argv.append("--delete-filesystem")
+        try:
+            proc = subprocess.run(_cli_argv(argv), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                  timeout=TEARDOWN_TIMEOUT)
+            output, code = proc.stdout, proc.returncode
+        except subprocess.TimeoutExpired as e:
+            output, code = (e.output or b"").decode(errors="replace") if isinstance(e.output, bytes) else (e.output or ""), None
+        # Confirm, whatever `down` said.
+        if td.instance_id:
+            read = liveness.read_instance(td.instance_id)
+            if read.kind is not liveness.Kind.GONE:
+                td.still_billing.append(f"instance {td.instance_id}" + (
+                    f" ({td.instance_type}, ${td.price_cents_per_hour / 100:.2f}/h)" if td.price_cents_per_hour else ""))
+        mounting = liveness.find_mounting(filesystem)
+        if mounting.kind is liveness.Kind.ALIVE:
+            inst = mounting.instance or {}
+            label = f"instance {inst.get('id')} on filesystem '{filesystem}'"
+            if not any(str(inst.get("id")) in s for s in td.still_billing):
+                td.still_billing.append(label)
+        elif mounting.kind is liveness.Kind.UNKNOWN:
+            td.still_billing.append(f"possibly an instance on filesystem '{filesystem}' ({mounting.detail})")
+        td.ok = not td.still_billing and code == 0
+        td.detail = ("down exited 0; confirmed nothing is running" if td.ok else
+                     f"down exited {code}" + (f"; may still be billing: {'; '.join(td.still_billing)}"
+                                              if td.still_billing else ""))
+    except Exception as e:  # noqa: BLE001 - teardown must report, never raise
+        td.ok = False
+        td.detail = f"teardown raised {type(e).__name__}: {e}"
+        td.still_billing.append(f"whatever config '{session.config}' launched (couldn't check)")
+    transcript.write(out_dir / "transcripts" / "teardown.txt", redact,
+                     command=f"cloudgpu down -C {session.config} -y --skip-sync"
+                             + (" --delete-filesystem" if session.delete_filesystem else ""),
+                     started=started, ended=_now(), exit_code=None, output=output, note=td.detail)
+    return td
+
+
+# --- the run ---------------------------------------------------------------------------------
+
+
+def _commit() -> str:
+    try:
+        out = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, capture_output=True,
+                             text=True, timeout=5)
+        return out.stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def default_out_dir(session: Session) -> Path:
+    return Path("check-runs") / f"{session.name}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+
+
+def run(session: Session, out_dir: Path, echo=click.echo) -> int:
+    """Run every step, then always tear down. Returns the exit code."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    redact = transcript.Redactor(transcript.secret_values(dict(os.environ), session.vars))
+    transport = make_transport(session, out_dir)
+    outcomes: dict[str, Outcome] = {s.id: Outcome("not-run", "not reached") for s in session.steps}
+    raise_after = os.environ.get(RAISE_AFTER_ENV)
+    t0 = time.monotonic()
+    interrupted = False
+    crashed = ""
+    td = Teardown()
+    try:
+        stopped_by = None
+        for n, step in enumerate(session.steps, 1):
+            if stopped_by:
+                outcomes[step.id] = Outcome("not-run", f"stopped after '{stopped_by}' failed")
+                continue
+            if step.kind == "manual":
+                outcomes[step.id] = Outcome("manual", step.manual or "")
+                continue
+            echo(f"[{n}/{len(session.steps)}] {step.id} ...")
+            started = _now()
+            env_vars = dict(session.vars)
+            try:
+                outcome, shown, output = run_step(step, session, transport, env_vars)
+            except KeyboardInterrupt:
+                outcome, shown, output = Outcome("fail", "interrupted (Ctrl-C)", None, started=started,
+                                                 ended=_now()), step.local and shlex.join(step.local) or step.remote or "", ""
+                tpath = out_dir / "transcripts" / f"{n:02d}-{step.id}.txt"
+                transcript.write(tpath, redact, command=shown, started=started, ended=_now(), exit_code=None,
+                                 output=output, note=outcome.reason)
+                outcome.transcript = str(tpath.relative_to(out_dir))
+                outcomes[step.id] = outcome
+                raise
+            tpath = out_dir / "transcripts" / f"{n:02d}-{step.id}.txt"
+            transcript.write(tpath, redact, command=shown, started=outcome.started or started,
+                             ended=outcome.ended or _now(), exit_code=outcome.exit_code, output=output,
+                             note=outcome.reason)
+            outcome.transcript = str(tpath.relative_to(out_dir))
+            outcomes[step.id] = outcome
+            echo(f"    {outcome.status}" + (f": {outcome.reason}" if outcome.reason else ""))
+            if raise_after == step.id:
+                raise RuntimeError(f"test: runner raises after step '{step.id}'")
+            if outcome.status == "fail" and step.stop_on_fail:
+                stopped_by = step.id
+    except KeyboardInterrupt:
+        interrupted = True
+        echo("Interrupted: tearing down before exiting.")
+    except Exception as e:  # noqa: BLE001 - recorded, then teardown, then re-raised below
+        crashed = f"{type(e).__name__}: {e}"
+        echo(f"The runner raised ({crashed}): tearing down before exiting.")
+    finally:
+        # A second Ctrl-C must not cut the teardown short.
+        previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            echo("Teardown: cloudgpu down ...")
+            td = teardown(session, out_dir, redact)
+        finally:
+            signal.signal(signal.SIGINT, previous)
+    for o in outcomes.values():
+        if interrupted and o.status == "not-run" and o.reason == "not reached":
+            o.reason = "run interrupted"
+        elif crashed and o.status == "not-run" and o.reason == "not reached":
+            o.reason = f"runner raised: {crashed}"
+    minutes = (time.monotonic() - t0) / 60
+    cost = round(minutes / 60 * td.price_cents_per_hour / 100, 4) if td.price_cents_per_hour else None
+    verdict = {
+        "session": session.name,
+        "session_file": str(session.path),
+        "session_sha256": session.sha256,
+        "cloudgpu_commit": _commit(),
+        "config": session.config,
+        "instance_id": td.instance_id,
+        "instance_type": td.instance_type,
+        "steps": [
+            {"id": s.id, "kind": s.kind, "status": outcomes[s.id].status, "reason": outcomes[s.id].reason,
+             "exit_code": outcomes[s.id].exit_code, "transcript": outcomes[s.id].transcript}
+            for s in session.steps
+        ],
+        "teardown": {"ok": td.ok, "detail": td.detail, "still_billing": td.still_billing},
+        "interrupted": interrupted,
+        "runner_error": crashed or None,
+        "total_minutes": round(minutes, 2),
+        "cost_estimate_usd": cost,
+    }
+    (out_dir / "verdict.json").write_text(redact(json.dumps(verdict, indent=2)) + "\n")
+    _table(verdict, out_dir, echo)
+    if not td.ok:
+        click.echo(
+            f"TEARDOWN FAILED: {td.detail}. May still be billing: "
+            f"{'; '.join(td.still_billing) or 'unknown'}. Run 'cloudgpu down -C {session.config}' "
+            "and check 'cloudgpu lambda instances' now.", err=True)
+        return EXIT_TEARDOWN_FAILED
+    if interrupted:
+        return EXIT_INTERRUPTED
+    if crashed:
+        return EXIT_FAILED
+    passed = all(outcomes[s.id].status == "pass" for s in session.steps if s.kind != "manual")
+    return 0 if passed else EXIT_FAILED
+
+
+def _table(verdict: dict, out_dir: Path, echo) -> None:
+    rows = [(s["id"], s["kind"], s["status"], s["reason"]) for s in verdict["steps"]]
+    w = max([len(r[0]) for r in rows] + [4])
+    echo("")
+    echo(f"{'step':<{w}}  {'kind':<6}  {'result':<7}  reason")
+    for sid, kind, status, reason in rows:
+        echo(f"{sid:<{w}}  {kind:<6}  {status:<7}  {reason[:100]}")
+    td = verdict["teardown"]
+    echo(f"{'teardown':<{w}}  {'':<6}  {'pass' if td['ok'] else 'FAIL':<7}  {td['detail'][:100]}")
+    cost = verdict["cost_estimate_usd"]
+    echo(f"\n{verdict['total_minutes']:.1f} min" + (f", ~${cost:.2f}" if cost is not None else "")
+         + f". Verdict: {out_dir / 'verdict.json'}")
+
+
+# --- dry run ---------------------------------------------------------------------------------
+
+
+def dry_run(session: Session, echo=click.echo) -> int:
+    """Check every step without running anything. Returns 0 if the session looks runnable."""
+    from cloudgpu.cli import cli
+
+    problems: list[str] = []
+    for n, step in enumerate(session.steps, 1):
+        where = f"step {n} ({step.id})"
+        if step.kind == "local":
+            argv = step.local or []
+            cmd = _find_command(cli, argv)
+            if cmd is None or isinstance(cmd, click.Group):
+                problems.append(f"{where}: `cloudgpu {' '.join(command_path(argv))}` is not a cloudgpu command")
+                continue
+            opts = {o for p in cmd.params for o in (*getattr(p, "opts", []), *getattr(p, "secondary_opts", []))}
+            for tok in argv[len(command_path(argv)):]:
+                if tok.startswith("-") and tok != "-":
+                    flag = tok.split("=", 1)[0]
+                    if flag.startswith("-") and not flag.startswith("--") and len(flag) > 2:
+                        flag = flag[:2]  # -Cbox
+                    if flag not in opts:
+                        problems.append(f"{where}: `cloudgpu {' '.join(command_path(argv))}` has no option {flag}")
+        elif step.kind == "remote":
+            proc = subprocess.run(["bash", "-n", "-c", REMOTE_PRELUDE + (step.remote or "")], capture_output=True,
+                                  text=True)
+            if proc.returncode != 0:
+                problems.append(f"{where}: remote script has a syntax error: {proc.stderr.strip()}")
+    total = sum(s.timeout for s in session.steps if s.kind != "manual")
+    echo(f"Session '{session.name}' on config '{session.config}' ({len(session.steps)} steps), dry run:")
+    for n, step in enumerate(session.steps, 1):
+        what = {"local": lambda: "cloudgpu " + shlex.join(step.local or []),
+                "remote": lambda: (step.remote or "").strip().splitlines()[0][:80],
+                "manual": lambda: f"by hand: {step.manual}"}[step.kind]()
+        echo(f"  {n:2d}. {step.id:<16} {step.kind:<6} timeout {step.timeout / 60:.0f}m  {what}")
+    echo(f"  then teardown: cloudgpu down -C {session.config} -y --skip-sync"
+         + (" --delete-filesystem" if session.delete_filesystem else ""))
+    echo(f"Estimated duration: at most {total / 60:.0f} min (sum of step timeouts); "
+         f"cost at most {total / 3600:.2f} h x the hourly price of the type `up` picks.")
+    for p in problems:
+        echo(f"PROBLEM: {p}", err=True)
+    echo("Nothing was launched." + (f" {len(problems)} problem(s) found." if problems else " No problems found."))
+    return 1 if problems else 0
+
+
+def main(session_file: str, *, dry: bool, out: str | None) -> int:
+    try:
+        session = load_session(session_file)
+    except SessionError as e:
+        click.echo(f"Refused: {e}. Nothing was launched.", err=True)
+        return 2
+    if dry:
+        return dry_run(session)
+    out_dir = Path(out) if out else default_out_dir(session)
+    return run(session, out_dir)

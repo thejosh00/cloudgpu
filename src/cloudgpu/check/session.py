@@ -1,0 +1,229 @@
+"""The session file: TOML, parsed and validated before anything runs.
+
+Local steps are argv lists after `cloudgpu`, never passed through a shell, and must be on the
+allowlist. `down` is never a step: the runner owns teardown. `-C`/`--config` may only name the
+session's own config; the runner adds it where the command takes one.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10
+    import tomli as tomllib  # type: ignore[no-redef]
+
+# Subcommand paths a local step may run (M1). Everything else is refused at parse time.
+ALLOWED_LOCAL = {
+    ("up",), ("status",), ("autoterminate",), ("install",), ("recover",), ("provision",),
+    ("capacity", "report"),
+    ("lambda", "instances"), ("lambda", "filesystems"), ("lambda", "instance-types"),
+}
+# Refused with a specific reason (they are also simply not on the allowlist).
+NEVER_LOCAL = {
+    ("down",): "teardown is owned by the runner; `down` is never a step",
+    ("lambda", "terminate"): "never allowed in a session",
+    ("lambda", "delete-filesystem"): "never allowed in a session",
+    ("lambda", "launch"): "never allowed in a session",
+    ("lambda", "create-filesystem"): "never allowed in a session",
+    ("setup",): "never allowed in a session",
+    ("init",): "never allowed in a session",
+}
+STEP_KINDS = ("local", "remote", "manual")
+WANT_KEYS = {"exit", "output", "absent"}
+STEP_KEYS = {"id", "want", "timeout", "stop_on_fail", *STEP_KINDS}
+TOP_KEYS = {"name", "config", "profiles", "teardown", "vars", "step"}
+DEFAULT_TIMEOUT = 600.0
+_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_VAR = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_DURATION = re.compile(r"^(\d+(?:\.\d+)?)\s*(s|m|h)?$")
+
+
+class SessionError(ValueError):
+    """The session file is malformed or asks for something not allowed."""
+
+
+@dataclass
+class Want:
+    exit: int | str = 0  # a code, or "nonzero"
+    output: list[str] = field(default_factory=list)
+    absent: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Step:
+    id: str
+    kind: str  # local | remote | manual
+    local: list[str] | None = None
+    remote: str | None = None
+    manual: str | None = None
+    want: Want = field(default_factory=Want)
+    timeout: float = DEFAULT_TIMEOUT
+    stop_on_fail: bool = False
+
+
+@dataclass
+class Session:
+    name: str
+    config: str
+    path: Path
+    sha256: str
+    steps: list[Step]
+    profiles: list[str] = field(default_factory=list)
+    delete_filesystem: bool = False
+    vars: dict[str, str] = field(default_factory=dict)
+
+
+def parse_duration(value: Any, where: str) -> float:
+    """'40m', '30s', '1h', '90' (seconds) or a number of seconds -> seconds."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        return float(value)
+    m = _DURATION.match(str(value).strip()) if isinstance(value, str) else None
+    if not m or float(m.group(1)) <= 0:
+        raise SessionError(f"{where}: timeout {value!r} isn't a duration like '30s', '40m' or '1h'")
+    return float(m.group(1)) * {"s": 1, "m": 60, "h": 3600, None: 1}[m.group(2)]
+
+
+def config_flag_value(argv: list[str]) -> list[str]:
+    """Every value given to -C/--config in argv."""
+    found = []
+    for i, tok in enumerate(argv):
+        if tok in ("-C", "--config"):
+            found.append(argv[i + 1] if i + 1 < len(argv) else "")
+        elif tok.startswith("--config="):
+            found.append(tok.split("=", 1)[1])
+        elif tok.startswith("-C") and len(tok) > 2:
+            found.append(tok[2:])
+    return found
+
+
+def command_path(argv: list[str]) -> tuple[str, ...]:
+    """The subcommand path of a local step: one word, or two for the groups."""
+    if argv and argv[0] in ("lambda", "capacity", "pin", "lock") and len(argv) > 1:
+        return (argv[0], argv[1])
+    return (argv[0],) if argv else ()
+
+
+def check_local(argv: list[str], config_name: str, where: str) -> None:
+    """Refuse a local step that isn't allowlisted or names another config."""
+    if not argv or not all(isinstance(a, str) for a in argv):
+        raise SessionError(f"{where}: `local` must be a non-empty list of strings (argv after `cloudgpu`)")
+    path = command_path(argv)
+    if path in NEVER_LOCAL:
+        raise SessionError(f"{where}: `cloudgpu {' '.join(path)}` refused: {NEVER_LOCAL[path]}")
+    if path not in ALLOWED_LOCAL:
+        allowed = ", ".join(" ".join(p) for p in sorted(ALLOWED_LOCAL))
+        raise SessionError(f"{where}: `cloudgpu {' '.join(path)}` is not on the allowlist ({allowed})")
+    for value in config_flag_value(argv):
+        if value != config_name:
+            raise SessionError(
+                f"{where}: `-C {value}` refused: a session only runs against its own config '{config_name}'"
+            )
+
+
+def _strings(value: Any, where: str) -> list[str]:
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise SessionError(f"{where} must be a regex or a list of regexes")
+    for pattern in value:
+        try:
+            re.compile(pattern, re.MULTILINE)
+        except re.error as e:
+            raise SessionError(f"{where}: bad regex {pattern!r}: {e}") from e
+    return value
+
+
+def _want(raw: Any, where: str) -> Want:
+    if raw is None:
+        return Want()
+    if not isinstance(raw, dict):
+        raise SessionError(f"{where}.want must be a table")
+    unknown = set(raw) - WANT_KEYS
+    if unknown:
+        raise SessionError(f"{where}.want: unknown keys {sorted(unknown)} (M1 supports exit, output, absent)")
+    exit_ = raw.get("exit", 0)
+    if not (exit_ == "nonzero" or (isinstance(exit_, int) and not isinstance(exit_, bool))):
+        raise SessionError(f"{where}.want.exit must be an exit code or \"nonzero\"")
+    return Want(exit=exit_, output=_strings(raw.get("output", []), f"{where}.want.output"),
+                absent=_strings(raw.get("absent", []), f"{where}.want.absent"))
+
+
+def _step(raw: Any, n: int, config_name: str) -> Step:
+    where = f"step {n}"
+    if not isinstance(raw, dict):
+        raise SessionError(f"{where} must be a table")
+    sid = raw.get("id")
+    if not isinstance(sid, str) or not _ID.match(sid):
+        raise SessionError(f"{where}: needs an `id` of letters, digits, '.', '_' or '-'")
+    where = f"step {n} ({sid})"
+    unknown = set(raw) - STEP_KEYS
+    if unknown:
+        raise SessionError(f"{where}: unknown keys {sorted(unknown)} (M1 step kinds: {', '.join(STEP_KINDS)})")
+    kinds = [k for k in STEP_KINDS if k in raw]
+    if len(kinds) != 1:
+        raise SessionError(f"{where}: needs exactly one of {', '.join(STEP_KINDS)}")
+    kind = kinds[0]
+    step = Step(id=sid, kind=kind, want=_want(raw.get("want"), where),
+                timeout=parse_duration(raw.get("timeout", DEFAULT_TIMEOUT), where),
+                stop_on_fail=bool(raw.get("stop_on_fail", False)))
+    if kind == "local":
+        check_local(raw["local"], config_name, where)
+        step.local = list(raw["local"])
+    elif kind == "remote":
+        if not isinstance(raw["remote"], str) or not raw["remote"].strip():
+            raise SessionError(f"{where}: `remote` must be a non-empty shell script")
+        step.remote = raw["remote"]
+    else:
+        if not isinstance(raw["manual"], str):
+            raise SessionError(f"{where}: `manual` must be the text of what to check by hand")
+        step.manual = raw["manual"]
+    return step
+
+
+def load(path: str | Path) -> Session:
+    """Parse and validate a session file. Raises SessionError before anything can run."""
+    path = Path(path)
+    try:
+        data_bytes = path.read_bytes()
+    except OSError as e:
+        raise SessionError(f"Can't read session file {path}: {e}") from e
+    try:
+        data = tomllib.loads(data_bytes.decode())
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        raise SessionError(f"{path} isn't valid TOML: {e}") from e
+    unknown = set(data) - TOP_KEYS
+    if unknown:
+        raise SessionError(f"{path}: unknown top-level keys {sorted(unknown)}")
+    name, config_name = data.get("name"), data.get("config")
+    if not isinstance(name, str) or not _ID.match(name):
+        raise SessionError(f"{path}: needs a `name` of letters, digits, '.', '_' or '-'")
+    if not isinstance(config_name, str) or not config_name:
+        raise SessionError(f"{path}: needs a `config` (configs/<config>.toml)")
+    profiles = data.get("profiles", [])
+    if not isinstance(profiles, list) or not all(isinstance(p, str) for p in profiles):
+        raise SessionError(f"{path}: `profiles` must be a list of profile names")
+    teardown = data.get("teardown", {})
+    if not isinstance(teardown, dict) or set(teardown) - {"delete_filesystem"}:
+        raise SessionError(f"{path}: `teardown` may only set delete_filesystem")
+    vars_ = data.get("vars", {})
+    if not isinstance(vars_, dict) or not all(_VAR.match(k) and isinstance(v, (str, int, float))
+                                              for k, v in vars_.items()):
+        raise SessionError(f"{path}: `[vars]` must map shell variable names to strings")
+    raw_steps = data.get("step", [])
+    if not isinstance(raw_steps, list) or not raw_steps:
+        raise SessionError(f"{path}: needs at least one [[step]]")
+    steps = [_step(raw, n, config_name) for n, raw in enumerate(raw_steps, 1)]
+    seen: set[str] = set()
+    for s in steps:
+        if s.id in seen:
+            raise SessionError(f"{path}: step id '{s.id}' is used twice")
+        seen.add(s.id)
+    return Session(name=name, config=config_name, path=path, sha256=hashlib.sha256(data_bytes).hexdigest(),
+                   steps=steps, profiles=profiles, delete_filesystem=bool(teardown.get("delete_filesystem")),
+                   vars={k: str(v) for k, v in vars_.items()})

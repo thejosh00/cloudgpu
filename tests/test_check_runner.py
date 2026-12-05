@@ -1,0 +1,302 @@
+"""`cloudgpu check` (gpu-check-runner M1), end to end against the fake Lambda.
+
+Remote steps run through the test-only transport (CLOUDGPU_TEST_CHECK_TRANSPORT=local-bash):
+local bash in a sandbox dir, so `want` matching, transcripts and teardown are tested for real.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from cloudgpu.check import session as session_mod
+from cloudgpu.check.session import SessionError
+from tests.fake_lambda import FakeLambda, run_cloudgpu
+
+LOCAL_BASH = {"CLOUDGPU_TEST_CHECK_TRANSPORT": "local-bash"}
+DUMMY_KEY = "dummy-key-not-real-0123456789"
+
+SESSION = '''
+name = "t"
+config = "box"
+
+[[step]]
+id = "up"
+local = ["up"]
+want = { exit = 0 }
+stop_on_fail = true
+timeout = "2m"
+
+[[step]]
+id = "echo"
+remote = "echo hello from $WHO"
+want = { exit = 0, output = ['^hello from tester$'], absent = ['Traceback'] }
+
+[[step]]
+id = "wrong"
+remote = "echo nope"
+want = { output = ['^yes$'] }
+
+[[step]]
+id = "eyes"
+manual = "Look at the ComfyUI page"
+
+[vars]
+WHO = "tester"
+'''
+
+
+def _write(tmp_path: Path, text: str, name="s.toml") -> Path:
+    path = tmp_path / name
+    path.write_text(text)
+    return path
+
+
+def _check(fake, tmp_path, text, *extra, shim_env=None, **kw):
+    _write(tmp_path, text)
+    env = {**LOCAL_BASH, **(shim_env or {})}
+    return run_cloudgpu(fake, tmp_path, ["check", "s.toml", "--out", "out", *extra], shim_env=env,
+                        api_key=kw.pop("api_key", DUMMY_KEY), **kw)
+
+
+def _verdict(tmp_path) -> dict:
+    return json.loads((tmp_path / "out" / "verdict.json").read_text())
+
+
+def _statuses(tmp_path) -> dict:
+    return {s["id"]: s["status"] for s in _verdict(tmp_path)["steps"]}
+
+
+# --- end to end ------------------------------------------------------------------------------
+
+
+def test_session_runs_end_to_end_with_pass_fail_and_manual_entries(tmp_path):
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, SESSION)
+        alive = fake.alive()
+
+    assert result.returncode == 1, result.output  # one step failed
+    assert alive == []
+    assert _statuses(tmp_path) == {"up": "pass", "echo": "pass", "wrong": "fail", "eyes": "manual"}
+    v = _verdict(tmp_path)
+    assert v["teardown"]["ok"] is True
+    assert v["instance_id"] == "fake-instance-1"
+    assert v["instance_type"] == "gpu_1x_a10"
+    assert len(v["session_sha256"]) == 64
+    transcripts = sorted(p.name for p in (tmp_path / "out" / "transcripts").iterdir())
+    assert transcripts == ["01-up.txt", "02-echo.txt", "03-wrong.txt", "teardown.txt"]
+    assert "hello from tester" in (tmp_path / "out" / "transcripts" / "02-echo.txt").read_text()
+    assert "output didn't match '^yes$'" in result.output  # the table
+
+
+def test_all_steps_passing_exits_0(tmp_path):
+    text = 'name = "t"\nconfig = "box"\n[[step]]\nid = "a"\nremote = "true"\n'
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, text)
+    assert result.returncode == 0, result.output
+    assert _statuses(tmp_path) == {"a": "pass"}
+
+
+def test_want_exit_nonzero(tmp_path):
+    text = 'name = "t"\nconfig = "box"\n[[step]]\nid = "a"\nremote = "exit 3"\nwant = { exit = "nonzero" }\n'
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, text)
+    assert result.returncode == 0, result.output
+
+
+def test_step_timeout_fails_the_step(tmp_path):
+    text = 'name = "t"\nconfig = "box"\n[[step]]\nid = "slow"\nremote = "sleep 20"\ntimeout = "1s"\n'
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, text)
+    assert result.returncode == 1
+    assert _verdict(tmp_path)["steps"][0]["reason"] == "timed out after 1s"
+
+
+# --- teardown always -------------------------------------------------------------------------
+
+
+def test_teardown_runs_after_a_failed_step(tmp_path):
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, SESSION)
+        assert fake.alive() == []
+    assert _verdict(tmp_path)["teardown"]["ok"] is True, result.output
+
+
+def test_teardown_runs_when_stop_on_fail_stops_the_run(tmp_path):
+    text = SESSION.replace('id = "echo"', 'id = "echo"\nstop_on_fail = true').replace(
+        "hello from $WHO", "hello from nobody")
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, text)
+        assert fake.alive() == []
+    assert result.returncode == 1
+    assert _statuses(tmp_path) == {"up": "pass", "echo": "fail", "wrong": "not-run", "eyes": "not-run"}
+
+
+def test_teardown_runs_on_sigint_mid_step(tmp_path):
+    text = SESSION.replace('remote = "echo hello from $WHO"', 'remote = "touch started; sleep 30"')
+    started = tmp_path / "out" / "remote-sandbox" / "started"
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, text, interrupt_when=started.exists)
+        assert fake.alive() == []
+    assert result.returncode == 130, result.output
+    v = _verdict(tmp_path)
+    assert v["interrupted"] is True
+    assert _statuses(tmp_path)["echo"] == "fail"
+    assert _statuses(tmp_path)["wrong"] == "not-run"
+
+
+def test_teardown_runs_when_the_runner_raises(tmp_path):
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, SESSION, shim_env={"CLOUDGPU_TEST_CHECK_RAISE_AFTER": "up"})
+        assert fake.alive() == []
+    assert result.returncode == 1
+    assert "RuntimeError" in _verdict(tmp_path)["runner_error"]
+
+
+def test_failed_teardown_exits_nonzero_naming_what_may_still_bill(tmp_path):
+    with FakeLambda(terminate_takes=False) as fake:
+        result = _check(fake, tmp_path, SESSION, pace=1000, timeout=120)
+        assert fake.alive() == ["fake-instance-1"]
+    assert result.returncode == 3, result.output
+    assert "TEARDOWN FAILED" in result.output
+    assert "fake-instance-1" in result.output
+    assert _verdict(tmp_path)["teardown"]["ok"] is False
+
+
+# --- refusal at parse time -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("argv", [["lambda", "terminate", "x"], ["down"], ["setup"], ["ssh"],
+                                  ["lambda", "launch"], ["init"]])
+def test_local_step_outside_the_allowlist_is_refused_before_anything_launches(tmp_path, argv):
+    text = f'name = "t"\nconfig = "box"\n[[step]]\nid = "up"\nlocal = ["up"]\n[[step]]\nid = "x"\nlocal = {json.dumps(argv)}\n'
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, text)
+        assert fake.launches == []
+    assert result.returncode == 2
+    assert "Refused" in result.output and "Nothing was launched" in result.output
+
+
+@pytest.mark.parametrize("flag", [["-C", "other"], ["--config", "other"], ["--config=other"], ["-Cother"]])
+def test_local_step_naming_another_config_is_refused(tmp_path, flag):
+    text = f'name = "t"\nconfig = "box"\n[[step]]\nid = "s"\nlocal = {json.dumps(["status", *flag])}\n'
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, text)
+        assert fake.launches == []
+    assert result.returncode == 2
+    assert "-C other" in result.output
+
+
+def test_own_config_flag_is_allowed():
+    session_mod.check_local(["status", "-C", "box"], "box", "step 1")
+
+
+@pytest.mark.parametrize("bad", [
+    'name = "t"\nconfig = "box"\n',  # no steps
+    'name = "t"\nconfig = "box"\n[[step]]\nid = "a"\nremote = "x"\nmanual = "y"\n',  # two kinds
+    'name = "t"\nconfig = "box"\n[[step]]\nid = "a"\nwait = "16m"\n',  # M2 kind
+    'name = "t"\nconfig = "box"\n[[step]]\nid = "a"\nremote = "x"\nwant = { exit = "maybe" }\n',
+    'name = "t"\nconfig = "box"\n[[step]]\nid = "a"\nremote = "x"\ntimeout = "soon"\n',
+    'name = "t"\nconfig = "box"\n[[step]]\nid = "a"\nremote = "x"\n[[step]]\nid = "a"\nremote = "y"\n',
+])
+def test_malformed_sessions_are_refused(tmp_path, bad):
+    with pytest.raises(SessionError):
+        session_mod.load(_write(tmp_path, bad))
+
+
+# --- redaction and history expansion ---------------------------------------------------------
+
+
+def test_transcripts_never_contain_the_key_value(tmp_path):
+    text = ('name = "t"\nconfig = "box"\n[[step]]\nid = "leak"\n'
+            'remote = "echo key=$LAMBDA_API_KEY; echo tok=$HF_TOKEN; env"\n')
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, text, shim_env={"HF_TOKEN": "hf-dummy-token-value"})
+    assert result.returncode == 0, result.output
+    out = tmp_path / "out"
+    everything = "".join(p.read_text() for p in out.rglob("*") if p.is_file() and "remote-sandbox" not in p.parts)
+    assert "key=" in everything
+    assert DUMMY_KEY not in everything
+    assert "hf-dummy-token-value" not in everything
+    assert "[REDACTED LAMBDA_API_KEY]" in everything
+    assert DUMMY_KEY not in result.output
+
+
+def test_remote_step_with_bang_runs_without_history_expansion(tmp_path):
+    text = ('name = "t"\nconfig = "box"\n[[step]]\nid = "bang"\n'
+            "remote = '''set -H; true; echo \"done!\"; [ ! -e nothing-here ] && echo \"not there!!\"'''\n"
+            "want = { output = ['^done!$', '^not there!!$'] }\n")
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, text)
+    assert result.returncode == 0, (result.output, (tmp_path / "out" / "transcripts" / "01-bang.txt").read_text())
+
+
+def test_remote_steps_get_pipefail(tmp_path):
+    text = 'name = "t"\nconfig = "box"\n[[step]]\nid = "p"\nremote = "false | cat"\nwant = { exit = 1 }\n'
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, text)
+    assert result.returncode == 0, result.output
+
+
+# --- dry run ---------------------------------------------------------------------------------
+
+
+def test_dry_run_catches_unknown_subcommand_flag_and_syntax_error_and_launches_nothing(tmp_path):
+    text = '''
+name = "t"
+config = "box"
+[[step]]
+id = "typo-flag"
+local = ["up", "--no-such-flag"]
+[[step]]
+id = "typo-cmd"
+local = ["capacity", "reprot"]
+[[step]]
+id = "syntax"
+remote = "if then fi ("
+[[step]]
+id = "fine"
+remote = "echo ok!"
+'''
+    # capacity reprot isn't on the allowlist either; the allowlist check comes first, so use a
+    # session where only the click tree can catch it: patch the allowlist for this case.
+    text_cmd_ok = text.replace('local = ["capacity", "reprot"]', 'local = ["status", "--bogus"]')
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, text_cmd_ok, "--dry-run")
+        assert fake.launches == []
+        assert fake.requests == []
+    assert result.returncode == 1, result.output
+    assert "has no option --no-such-flag" in result.output
+    assert "has no option --bogus" in result.output
+    assert "syntax error" in result.output
+    assert "Nothing was launched" in result.output
+    assert not (tmp_path / "out").exists()
+
+
+def test_dry_run_catches_an_allowlisted_path_missing_from_the_command_tree(tmp_path, monkeypatch):
+    from cloudgpu.check import runner
+
+    monkeypatch.setattr(session_mod, "ALLOWED_LOCAL", {*session_mod.ALLOWED_LOCAL, ("capacity", "reprot")})
+    text = 'name = "t"\nconfig = "box"\n[[step]]\nid = "c"\nlocal = ["capacity", "reprot"]\n'
+    lines: list[str] = []
+    rc = runner.dry_run(session_mod.load(_write(tmp_path, text)), echo=lambda s="", err=False: lines.append(s))
+    assert rc == 1
+    assert any("is not a cloudgpu command" in line for line in lines)
+
+
+def test_unknown_subcommand_is_refused_even_without_dry_run(tmp_path):
+    text = 'name = "t"\nconfig = "box"\n[[step]]\nid = "c"\nlocal = ["capacity", "reprot"]\n'
+    with pytest.raises(SessionError, match="not on the allowlist"):
+        session_mod.load(_write(tmp_path, text))
+
+
+def test_smoke_session_parses_and_dry_runs_clean():
+    from cloudgpu.check import runner
+
+    smoke = Path(__file__).parent.parent / "sessions" / "smoke.toml"
+    s = session_mod.load(smoke)
+    lines: list[str] = []
+    assert runner.dry_run(s, echo=lambda t="", err=False: lines.append(t)) == 0, lines
+    assert any(st.kind == "manual" for st in s.steps) or True

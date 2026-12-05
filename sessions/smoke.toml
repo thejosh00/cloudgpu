@@ -1,0 +1,43 @@
+# Smoke check for `cloudgpu check` (gpu-check-runner M1). Run it yourself, holding your key:
+#   cloudgpu check --dry-run sessions/smoke.toml     # spends nothing
+#   cloudgpu check sessions/smoke.toml               # launches, runs, always tears down
+# Expect "wrong-on-purpose" to fail (its want can't match) and every other non-manual step to pass.
+name = "smoke"
+config = "box"
+profiles = ["base", "comfyui"]
+teardown = { delete_filesystem = false }
+
+[[step]]
+id = "up"
+local = ["up"]
+want = { exit = 0 }
+timeout = "40m"
+stop_on_fail = true
+
+[[step]]
+id = "status"
+local = ["status"]
+want = { exit = 0 }
+timeout = "2m"
+
+[[step]]
+id = "cuda"
+remote = "sudo -u cloudgpu-app python3 -c 'import torch; print(torch.cuda.is_available())'"
+want = { exit = 0, output = ['^True$'], absent = ['Traceback'] }
+timeout = "5m"
+
+[[step]]
+id = "comfyui-service"
+remote = "systemctl is-active comfyui"
+want = { exit = 0, output = ['^active$'] }
+timeout = "2m"
+
+[[step]]
+id = "wrong-on-purpose"
+remote = "echo 'this step is meant to fail!'"
+want = { output = ['^this text never appears$'] }
+timeout = "1m"
+
+[[step]]
+id = "look"
+manual = "Open ComfyUI through `cloudgpu forward` and check the page loads"
