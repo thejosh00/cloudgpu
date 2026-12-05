@@ -251,8 +251,8 @@ config = "box"
 id = "typo-flag"
 local = ["up", "--no-such-flag"]
 [[step]]
-id = "typo-cmd"
-local = ["capacity", "reprot"]
+id = "typo-flag-2"
+local = ["status", "--bogus"]
 [[step]]
 id = "syntax"
 remote = "if then fi ("
@@ -260,11 +260,10 @@ remote = "if then fi ("
 id = "fine"
 remote = "echo ok!"
 '''
-    # capacity reprot isn't on the allowlist either; the allowlist check comes first, so use a
-    # session where only the click tree can catch it: patch the allowlist for this case.
-    text_cmd_ok = text.replace('local = ["capacity", "reprot"]', 'local = ["status", "--bogus"]')
+    # An unknown subcommand is refused by the allowlist before this; the click-tree check for it
+    # is in the next test.
     with FakeLambda() as fake:
-        result = _check(fake, tmp_path, text_cmd_ok, "--dry-run")
+        result = _check(fake, tmp_path, text, "--dry-run")
         assert fake.launches == []
         assert fake.requests == []
     assert result.returncode == 1, result.output
@@ -299,4 +298,16 @@ def test_smoke_session_parses_and_dry_runs_clean():
     s = session_mod.load(smoke)
     lines: list[str] = []
     assert runner.dry_run(s, echo=lambda t="", err=False: lines.append(t)) == 0, lines
-    assert any(st.kind == "manual" for st in s.steps) or True
+    assert [st.id for st in s.steps if st.kind == "manual"] == ["look"]
+
+
+def test_local_bash_transport_needs_the_fake_lambda(tmp_path, monkeypatch):
+    import click
+
+    from cloudgpu.check import runner
+
+    monkeypatch.setenv(runner.TRANSPORT_ENV, "local-bash")
+    monkeypatch.delenv("CLOUDGPU_TEST_LAMBDA_API_BASE", raising=False)
+    s = session_mod.load(_write(tmp_path, 'name = "t"\nconfig = "box"\n[[step]]\nid = "a"\nremote = "true"\n'))
+    with pytest.raises(click.UsageError):
+        runner.make_transport(s, tmp_path)

@@ -1,6 +1,6 @@
 # cloudgpu — architecture
 
-Last checked against: `80ce085` on 2026-12-01
+Last checked against: `9ab20e3` on 2026-12-05 (gpu-check-runner M1 added `check`)
 
 ## Purpose and boundaries
 
@@ -30,6 +30,7 @@ flowchart LR
 | Component | Where | Does |
 |---|---|---|
 | CLI | `src/cloudgpu/cli.py` | Click commands: `up`, `down`, `provision`, `install`, `recover`, `status`, `ssh`, `forward`, `autoterminate`, `pin show` / `pin upgrade <app>` (`local/pins.py`: print the app pins, or move one to upstream's head with `git ls-remote` only and rewrite that commit in `remote/pins.json`; `status` shows pinned vs installed), `capacity`, `lambda`, `setup` (one existing host: detect its filesystem, save it as the default host), `init` (scaffold a config or a profile) |
+| Check runner | `src/cloudgpu/check/` (`session.py`, `runner.py`, `transcript.py`), `check` in `src/cloudgpu/cli.py` (registration only), `sessions/*.toml` | `cloudgpu check <session.toml>`: parses a TOML session (steps `local`, `remote`, `manual`; `want` exit/output/absent; timeout; stop_on_fail) and refuses, before anything runs, a local step off the allowlist (`session.ALLOWED_LOCAL`; never `down`, `setup`, `init`, `lambda launch/terminate/create-filesystem/delete-filesystem`) or one whose `-C` names another config. Local steps run the real CLI as a subprocess from an argv list (never a shell) with `-C <session config>` added; remote steps go through `ssh.ssh_run` as `bash -c` with `set +H; set -o pipefail` and `[vars]` exported. Teardown (`down -C <config> -y --skip-sync [--delete-filesystem]`, then `liveness.read_instance`/`find_mounting` to confirm) runs in a `finally`, with SIGINT ignored while it runs; a failed teardown exits 3 naming what may still bill. Writes `check-runs/<name>-<UTC>/` (gitignored) or `--out`: `transcripts/<nn>-<id>.txt`, `teardown.txt` and `verdict.json`, with values of LAMBDA_API_KEY and any env/var name ending KEY, TOKEN or SECRET redacted. `--dry-run` checks against the click tree and `bash -n` and launches nothing. Tests only: CLOUDGPU_TEST_CHECK_TRANSPORT=local-bash runs remote steps in local bash in a sandbox dir; CLOUDGPU_TEST_CHECK_RAISE_AFTER makes the runner raise after a step |
 | Lambda client | `src/cloudgpu/local/lambda_api.py` | stdlib urllib; key from LAMBDA_API_KEY; test-only loopback override |
 | Launch and liveness | `src/cloudgpu/local/orchestration.py`, `src/cloudgpu/local/liveness.py` | Poll capacity in the filesystem's region, classify launch outcomes, gone/alive/unknown |
 | Configs and profiles | `src/cloudgpu/local/configs.py`, `src/cloudgpu/local/profiles.py` | configs/<name>.toml (hardware, owns the instance, and may list `profiles` that every `up` provisions, before any `-P` ones) and profiles/<name>/ folders |
@@ -79,7 +80,7 @@ never read as "no instance": every command that reads it stops and names the fil
 | App code, custom nodes (`cloudgpu-app`) | systemd service, or `src/cloudgpu/remote/run_as_app.py` | Write its own app dirs, its HOME and /tmp; read and run (not write) the sealed app venvs | Read the root-only Lambda key, see /home, write the OS, get tokens it wasn't named |
 | Autoterminate timer (root) | systemd timer | Terminate this instance via the API | — |
 | Sync run (`cloudgpu-sync`) | systemd timer; the bucket key handed to each run by systemd `LoadCredential=` (systemd 247 or newer) | Read what the `cloudgpu-app` group can read; upload to the bucket; write /var/lib/cloudgpu-sync | Write anything on the persistent filesystem or the OS, use sudo, log in. `cloudgpu-app` can't read the key or /var/lib/cloudgpu-sync, or change rclone, the runner or its spec (all root-owned on the instance disk) |
-| Tests | CLOUDGPU_TEST_LAMBDA_API_BASE | Point the client at a fake | Point it anywhere but a loopback IP |
+| Tests | CLOUDGPU_TEST_LAMBDA_API_BASE (and CLOUDGPU_TEST_CHECK_TRANSPORT for `check`) | Point the client at a fake | Point it anywhere but a loopback IP |
 
 Secrets on disk: provisioning tokens in ~/.config/cloudgpu/secrets.env (the README asks for mode
 600; nothing checks it). It is copied to the instance as content, sourced, and deleted before
@@ -130,6 +131,8 @@ whatever happens; other remotes in the file stay behind.
 | I29 | After a failed restore the sync timer and its service are stopped, whether or not the timer was running before, and `up` says so; only a restore that succeeds and is recorded puts a running timer back | `tests/test_restore_fail_timer_off_3_11.py`: "test_a_running_timer_is_left_stopped_after_a_failed_restore", "test_a_timer_that_was_off_stays_off_after_a_failed_restore", "test_up_on_a_running_instance_says_the_timer_is_off_when_the_restore_fails" |
 | I30 | Each architecture has its own app venvs (`venvs/<arch>/<app>`); a flat `venvs/<app>` is moved by a rename under the architecture its own binaries (ELF machine of its extension modules) name, or left and reported when they can't tell; moving between architectures rebuilds no venv that exists for the instance's | `tests/test_per_arch_venvs_4_1.py`: "test_b_flat_arm64_venv_moves_in_place_on_arm64_with_no_rebuild", "test_d_back_on_arm64_with_both_venvs_rebuilds_nothing", "test_g_an_undeterminable_flat_venv_is_reported_and_left" |
 | I31 | A lock made for other pins, or for the other architecture, is never installed into a venv nor used as a custom node's constraint | `tests/test_package_locks_4_3.py` (criteria c, d), `tests/test_node_locks_4_3.py`: "test_stale_lock_is_never_a_constraint_and_says_so", "test_other_arch_lock_is_never_a_constraint" |
+| I32 | `cloudgpu check` always tears down (step failure, stop_on_fail, Ctrl-C, runner crash), and exits non-zero naming what may still bill when the teardown can't be confirmed | `tests/test_check_runner.py`: "test_teardown_runs_after_a_failed_step", "test_teardown_runs_when_stop_on_fail_stops_the_run", "test_teardown_runs_on_sigint_mid_step", "test_teardown_runs_when_the_runner_raises", "test_failed_teardown_exits_nonzero_naming_what_may_still_bill" |
+| I33 | A session's local step off the allowlist, or naming another config, is refused at parse time before any Lambda call; no check transcript or verdict holds a secret's value | `tests/test_check_runner.py`: "test_local_step_outside_the_allowlist_is_refused_before_anything_launches", "test_local_step_naming_another_config_is_refused", "test_transcripts_never_contain_the_key_value" |
 
 ## Decisions
 

@@ -113,6 +113,11 @@ class LocalBashTransport:
 
 def make_transport(session: Session, out_dir: Path):
     if os.environ.get(TRANSPORT_ENV) == "local-bash":
+        # Only beside the fake Lambda: never run "remote" scripts on this machine against a real instance.
+        from cloudgpu.local import lambda_api
+
+        if not os.environ.get(lambda_api.API_BASE_ENV):
+            raise click.UsageError(f"{TRANSPORT_ENV} is for tests and needs {lambda_api.API_BASE_ENV} (the fake Lambda)")
         return LocalBashTransport(out_dir / "remote-sandbox")
     return SshTransport(session.config)
 
