@@ -108,11 +108,19 @@ def test_a_percentage_just_under_the_threshold_does_not_round_up_to_it():
     assert capacity.percent(5, 5) == "100.0%"
 
 
+def _without_test_paths(output, env):
+    """The report's own words: the test's temp folder (e.g. pytest-1251/, or a --basetemp holding "25")
+    is replaced, so a "25" can only come from the report itself, not from where pytest put HOME."""
+    for path in sorted({str(env), str(env.resolve())}, key=len, reverse=True):
+        output = output.replace(path, "<tmp>")
+    return output
+
+
 def test_the_report_gives_no_verdict(env, monkeypatch):
     _config(env)
     _log(env, FOUR_BUCKETS)
     _filesystems(monkeypatch)
-    output = _report().output.lower()
+    output = _without_test_paths(_report().output, env).lower()
     assert "go/no-go reads this" in output
     assert "25" not in output
     for verdict in ("result: go", "no-go:", "verdict", "build failover"):
