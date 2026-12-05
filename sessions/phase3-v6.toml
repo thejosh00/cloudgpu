@@ -129,8 +129,9 @@ wait = "16m"
 
 [[step]]
 id = "s4-status-old"
+# status says the age as `cli._overdue_for` writes it: "16m ago", or "1h 02m ago" past the hour.
 local = ["status"]
-want = { output = ['The sync timer is not active, so nothing more is uploaded; the last successful\s+sync was (1[5-9]|[2-9]\d) min'], absent = ['Traceback'] }
+want = { output = ['The sync timer is not active, so nothing more is uploaded; the last successful\s+sync was ((1[5-9]|[2-9]\d)m|\d+h \d\dm) ago'], absent = ['Traceback'] }
 timeout = "3m"
 
 # --- 5. A restore from a prefix that holds files (3.13) ---------------------------------------------
