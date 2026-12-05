@@ -384,6 +384,15 @@ class UpResult:
     state_bytes: bytes | None = None  # the state file exactly as it was left; None if none
 
 
+def _kill_group(proc: subprocess.Popen) -> None:
+    """SIGKILL the command's process group: the command, and anything it left running."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    proc.poll()
+
+
 def run_up(fake: FakeLambda, workdir: Path, **kwargs) -> UpResult:
     """Run the real `cloudgpu up` in a subprocess against the fake. See run_cloudgpu."""
     return run_cloudgpu(fake, workdir, ["up", "--config", "box"], **kwargs)
@@ -392,7 +401,7 @@ def run_up(fake: FakeLambda, workdir: Path, **kwargs) -> UpResult:
 def run_cloudgpu(
     fake: FakeLambda, workdir: Path, args: list[str], *,
     poll_seconds=0, max_hours=1.0, timeout=60, base_url=None, state=None, api_key="dummy-key-not-real", pace=None,
-    config_extra="", shim_env=None, interrupt_when=None,
+    config_extra="", shim_env=None, interrupt_when=None, interrupt_group=False,
 ) -> UpResult:
     """Run a real `cloudgpu` command in a subprocess against the fake, with ssh and rsync shimmed.
 
@@ -400,6 +409,11 @@ def run_cloudgpu(
     `config_extra` is appended to the config's TOML; `shim_env` adds FAKE_SHIM_* settings
     for the ssh shim (FAKE_SHIM_APPS, FAKE_SHIM_RECOVER_EXIT). `interrupt_when`, if given, is
     checked every few milliseconds; once it's true the command gets a SIGINT, as from a Ctrl-C.
+    `interrupt_group=True` sends that SIGINT to the command's whole process group, as a terminal's
+    Ctrl-C does, so its children (an `ssh -N` tunnel) get it too.
+
+    The command runs in a session of its own. On a timeout the whole group is killed, so a child
+    left holding the output pipe (a shimmed tunnel) can never hang the test run.
 
     The environment is built from nothing, with a throwaway HOME, so no real key, ~/.ssh or
     secrets file is in reach. The proxy variables point at a closed port: if the override
@@ -435,6 +449,7 @@ def run_cloudgpu(
     proc = subprocess.Popen(
         [sys.executable, "-c", "from cloudgpu.cli import cli; cli()", *args],
         cwd=workdir, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,
     )
     try:
         if interrupt_when is not None:
@@ -444,12 +459,16 @@ def run_cloudgpu(
                     raise subprocess.TimeoutExpired(args, timeout)
                 time.sleep(0.01)
             if proc.poll() is None:
-                proc.send_signal(signal.SIGINT)
+                if interrupt_group:
+                    os.killpg(proc.pid, signal.SIGINT)
+                else:
+                    proc.send_signal(signal.SIGINT)
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        _kill_group(proc)
         proc.communicate()
         raise
+    _kill_group(proc)  # nothing the command started outlives the test
     return UpResult(
         returncode=proc.returncode,
         output=stdout + stderr,

@@ -631,18 +631,31 @@ def test_interrupt_steps_are_held_to_the_allowlist(tmp_path, bad):
 FORWARD_STATE = {"instance_id": "fake-instance-1", "host": "ubuntu@192.0.2.1", "persistent_dir": "/lambda/nfs/box-fs"}
 
 
+def _free_port() -> int:
+    """A port nothing on this machine is listening on, so a test never takes ComfyUI's 8188."""
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def test_ssh_shim_parses_forwards_L_spec_N_host(tmp_path):
     """Catches: the shim skipping `-L spec -N host` two at a time, so it loses the host (plan §3)."""
     log = tmp_path / "shim-calls.jsonl"
+    port = str(_free_port())
     with FakeLambda() as fake:
-        result = run_cloudgpu(fake, tmp_path, ["forward", "-C", "box", "-p", "8188"], state=FORWARD_STATE,
-                              timeout=30, interrupt_when=lambda: log.exists() and log.read_text().strip() != "")
+        # The Ctrl-C goes to the whole group, as a terminal's does: the shimmed `ssh -N` holds the
+        # tunnel until it gets one, and would otherwise hold the output pipe open forever.
+        result = run_cloudgpu(fake, tmp_path, ["forward", "-C", "box", "-p", port], state=FORWARD_STATE,
+                              timeout=30, interrupt_group=True,
+                              interrupt_when=lambda: log.exists() and log.read_text().strip() != "")
     assert "Traceback" not in result.output, result.output
     assert result.shim_calls, result.output
     call = result.shim_calls[0]
     assert call["host"] == "ubuntu@192.0.2.1", call
     assert call["command"] == ""
-    assert call["forwards"] == ["8188:localhost:8188"]
+    assert call["forwards"] == [f"{port}:localhost:{port}"]
 
 
 class _App:
