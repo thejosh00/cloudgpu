@@ -1,28 +1,43 @@
-"""Self-terminating lifetime cap. Stdlib-only; runs on the instance.
+"""Self-terminating billing guard: idle window and lifetime cap. Stdlib-only; runs on the instance.
 
 ``cloudgpu up`` arms this when the profile sets ``auto_terminate_hours``: the module
 copies itself to /etc/cloudgpu/autoterminate.py, writes a root-only config (Lambda API
-key, instance id, deadline), and installs a systemd timer that re-runs the check every
-few minutes. Past the deadline the instance terminates itself via the Lambda API, so a
-forgotten ``cloudgpu down`` stops billing even with no machine watching. Each ``up``
-re-arms, so the deadline is always ``auto_terminate_hours`` after the latest ``up``.
+key, instance id, deadline, idle window), and installs a systemd timer that re-runs the
+check every few minutes. The instance terminates itself via the Lambda API when either
+rule fires, so a forgotten ``cloudgpu down`` stops billing even with no machine watching:
+
+- the hard ceiling: the deadline (``auto_terminate_hours`` after the latest ``up``) has
+  passed, whatever the activity reads; or
+- idleness, when ``idle_terminate_minutes`` is set (> 0): this run reads idle and no
+  active reading has been seen for that many minutes.
+
+Each ``up`` re-arms, so the deadline and the idle clock both start again at the latest
+``up``. When the window is 0 or absent (a config from before idle termination included)
+only the ceiling applies, and no idle state is read or written.
 
 Before the request, when the bucket sync is installed, the guard runs one final sync
 (``final_sync``) with the same rules as ``cloudgpu down``'s (``datasync_setup.final``):
 timer stopped, a run in progress waited for, one fresh run of the existing unit that must
 succeed and record a success at or after its start. It is limited to
 ``FINAL_LIMIT_SECONDS`` in total; stopping the bill wins, so past the limit or after a
-failure the guard requests termination anyway. The attempt is recorded once per deadline
-(root-only, beside the config) so a retried request does not sync again, and one line per
-guard termination is appended to ``<persistent dir>/cloudgpu/guard.log``, the only thing
+failure the guard requests termination anyway. The attempt, and which rule fired, is
+recorded once per arming (root-only, beside the config, keyed by the deadline): a retried
+request does not sync again, and a retry after an idle termination keeps terminating even
+if activity reads differently by then (the sync timer is already stopped). One line per
+guard termination, naming the rule, is appended to ``<persistent dir>/cloudgpu/guard.log``, the only thing
 the guard writes off the instance's own disk; a failure to write either never blocks
 termination.
 
-Each ``--check`` also logs one line reading the instance's activity (``read_activity``):
-GPU utilisation from nvidia-smi, ComfyUI's /queue on loopback, and running jobs in
+Each ``--check`` logs one line reading the instance's activity (``read_activity``): GPU
+utilisation from nvidia-smi, ComfyUI's /queue on loopback, and running jobs in
 ai-toolkit's SQLite database (opened read-only). Each source is active, idle (including
-an app that isn't installed or running) or unknown (it couldn't be read); the reading is
-logged only and does not change when the guard terminates.
+an app that isn't installed or running) or unknown (it couldn't be read); combined, any
+active source makes the instance active, else any unknown one makes it unknown. With an
+idle window, an active reading moves the last-active time kept in root-only state beside
+the config (``IDLE_STATE_PATH``; ``arm`` starts it at the arming time). An unknown reading
+means "can't tell": it neither counts as idle nor resets the clock, so while readings are
+unknown only the ceiling can terminate. A missing or unreadable idle state never
+terminates for idleness: that run starts the clock again from now.
 
 Everything else lives on the instance-local disk (root-owned; the config is mode 600) and
 dies with the instance. This file must
@@ -55,6 +70,8 @@ API_BASE = "https://cloud.lambda.ai/api/v1"
 USER_AGENT = "cloudgpu/0.1.0"
 # Where the final sync's outcome for the current deadline is recorded (root-only).
 FINAL_RECORD_PATH = f"{ETC_DIR}/autoterminate-final.json"
+# When the instance was last seen active, for the idle window (root-only).
+IDLE_STATE_PATH = f"{ETC_DIR}/autoterminate-idle.json"
 # The whole final sync, from deciding to sync to sending the request (plan v2, Phase 3).
 FINAL_LIMIT_SECONDS = 10 * 60
 FINAL_POLL_SECONDS = 5
@@ -140,8 +157,12 @@ def parse_key_file(text: str) -> str:
     raise ValueError("key file has no LAMBDA_API_KEY=... line")
 
 
-def arm(hours: float, instance_id: str, key_file: str, persistent_dir: str | None = None) -> int:
-    """Install the root-only config + self-copy + systemd timer. Returns the deadline epoch."""
+def arm(hours: float, instance_id: str, key_file: str, persistent_dir: str | None = None,
+        idle_minutes: float = 0) -> int:
+    """Install the root-only config + self-copy + systemd timer. Returns the deadline epoch.
+
+    ``idle_minutes`` > 0 also terminates after that long with no activity; the idle clock
+    starts now, so a fresh arming gets a full window. 0 turns idle termination off."""
     try:
         with open(key_file) as f:
             api_key = parse_key_file(f.read())
@@ -159,9 +180,14 @@ def arm(hours: float, instance_id: str, key_file: str, persistent_dir: str | Non
         "armed_at": now,
         "hours": hours,
         "persistent_dir": persistent_dir,
+        "idle_terminate_minutes": idle_minutes if idle_minutes > 0 else 0,
     }
     _sudo("install", "-d", "-o", "root", "-g", "root", "-m", "755", ETC_DIR)
     _sudo_install(json.dumps(conf, indent=2) + "\n", CONF_PATH, "600")
+    if idle_minutes > 0:
+        _sudo_install(json.dumps(_idle_record(conf, now)) + "\n", IDLE_STATE_PATH, "600")
+    else:
+        _sudo("rm", "-f", IDLE_STATE_PATH)
     with open(os.path.abspath(__file__)) as f:
         _sudo_install(f.read(), SCRIPT_PATH, "644")
     service, timer = unit_texts()
@@ -172,7 +198,9 @@ def arm(hours: float, instance_id: str, key_file: str, persistent_dir: str | Non
     log(
         f"Auto-terminate armed: instance {instance_id} terminates at "
         f"{time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(deadline))} "
-        f"({hours:g}h from now). Re-run 'cloudgpu up' to extend."
+        f"({hours:g}h from now)"
+        + (f", or after {idle_minutes:g} minutes idle" if idle_minutes > 0 else "")
+        + ". Re-run 'cloudgpu up' to extend."
     )
     return deadline
 
@@ -186,7 +214,7 @@ def disarm() -> None:
         ["sudo", "systemctl", "disable", "--now", f"{UNIT_NAME}.timer"],
         check=False, timeout=60,
     )
-    _sudo("rm", "-f", CONF_PATH, SCRIPT_PATH, FINAL_RECORD_PATH,
+    _sudo("rm", "-f", CONF_PATH, SCRIPT_PATH, FINAL_RECORD_PATH, IDLE_STATE_PATH,
           f"/etc/systemd/system/{UNIT_NAME}.service", timer_unit)
     _sudo("systemctl", "daemon-reload")
     log("Auto-terminate disarmed.")
@@ -304,29 +332,32 @@ def final_sync(limit: float = FINAL_LIMIT_SECONDS - GUARD_LOG_WAIT_SECONDS) -> s
         return failed(str(e))
 
 
-def _attempted(conf: dict) -> str | None:
-    """The recorded outcome of this deadline's final sync, or None if not attempted."""
+def _attempted(conf: dict) -> tuple[str, str] | None:
+    """(rule, outcome) of this arming's final sync, or None if not attempted.
+
+    Keyed by the deadline, which every arming sets afresh; a record from before the idle
+    rule has no rule and was the ceiling's."""
     try:
         with open(FINAL_RECORD_PATH) as f:
             record = json.load(f)
         if record.get("deadline_epoch") == conf["deadline_epoch"]:
-            return str(record.get("outcome"))
+            return str(record.get("rule") or CEILING_RULE), str(record.get("outcome"))
     except (OSError, ValueError, AttributeError):
         pass
     return None
 
 
-def _record_attempt(conf: dict, outcome: str, now: float) -> None:
+def _record_attempt(conf: dict, rule: str, outcome: str, now: float) -> None:
     try:
         fd = os.open(FINAL_RECORD_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
-            json.dump({"deadline_epoch": conf["deadline_epoch"], "outcome": outcome,
-                       "at": _stamp(now)}, f)
+            json.dump({"deadline_epoch": conf["deadline_epoch"], "rule": rule,
+                       "outcome": outcome, "at": _stamp(now)}, f)
     except OSError as e:
         log(f"could not record the final sync attempt ({e}); a retry will sync again")
 
 
-def append_guard_log(conf: dict, outcome: str, now: float) -> None:
+def append_guard_log(conf: dict, outcome: str, now: float, rule: str = "") -> None:
     """One line on the persistent filesystem that outlives the instance. Never raises.
 
     That filesystem is writable by the app user, so as root: no symlink is followed (for
@@ -338,7 +369,7 @@ def append_guard_log(conf: dict, outcome: str, now: float) -> None:
         log("not writing the guard log: the persistent filesystem was not given when armed")
         return
     line = (f"{_stamp(now)} guard terminating instance {conf['instance_id']}: "
-            f"final sync {outcome}\n")
+            + (f"{rule}; " if rule else "") + f"final sync {outcome}\n")
     directory = os.path.join(persistent_dir, "cloudgpu")
     try:
         dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -497,13 +528,80 @@ def read_activity(conf: dict) -> Reading:
     return combine(readings)
 
 
-def _log_activity(conf: dict) -> None:
-    """The one activity line of a ``--check`` run. Never raises; changes nothing else."""
+def _read_logged(conf: dict) -> Reading:
+    """This ``--check``'s one activity reading, logged. Never raises: a failure is unknown."""
     try:
         reading = read_activity(conf)
-        log(f"activity: {reading.state} ({reading.reason})")
     except Exception as e:
-        log(f"activity: unknown (could not be read: {e!r})")
+        reading = Reading(UNKNOWN, f"could not be read: {e!r}")
+    log(f"activity: {reading.state} ({reading.reason})")
+    return reading
+
+
+def idle_window_minutes(conf: dict) -> float:
+    """The conf's idle window; 0 (off) when absent, 0, negative or unreadable."""
+    try:
+        minutes = float(conf.get("idle_terminate_minutes") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return minutes if minutes > 0 else 0.0
+
+
+def _idle_record(conf: dict, last_active: float) -> dict:
+    # Keyed by the deadline so state left by an earlier arming is never taken for this one.
+    return {"deadline_epoch": conf["deadline_epoch"], "last_active": last_active}
+
+
+def _load_last_active(conf: dict) -> float | None:
+    """When this arming was last seen active, or None if the state is missing or bad."""
+    try:
+        with open(IDLE_STATE_PATH) as f:
+            record = json.load(f)
+        if record.get("deadline_epoch") != conf["deadline_epoch"]:
+            return None
+        last = record.get("last_active")
+        if isinstance(last, bool) or not isinstance(last, (int, float)):
+            return None
+        return float(last)
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _save_last_active(conf: dict, when: float) -> None:
+    try:
+        fd = os.open(IDLE_STATE_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(_idle_record(conf, when), f)
+    except OSError as e:
+        log(f"could not record the idle clock ({e}); idleness can't terminate until it can")
+
+
+def idle_rule(conf: dict, reading: Reading, now: float) -> str | None:
+    """Advance the idle clock with this reading; the rule's name if idleness is due.
+
+    Off (None, nothing read or written) without a window. Active resets the clock to now;
+    unknown leaves it as it is; only an idle reading with no active one for the whole
+    window is due. A missing or unreadable clock is started again from now and never due.
+    """
+    window = idle_window_minutes(conf)
+    if not window:
+        return None
+    last = _load_last_active(conf)
+    if last is None:
+        log("idle clock missing or unreadable; starting it again from now")
+        _save_last_active(conf, now)
+        return None
+    if reading.state == ACTIVE:
+        _save_last_active(conf, now)
+        return None
+    quiet = (now - last) / 60
+    if reading.state == IDLE and quiet >= window:
+        return f"idle for {quiet:.0f} minutes (window {window:g})"
+    log(f"last active {quiet:.0f} minutes ago (idle window {window:g} minutes)")
+    return None
+
+
+CEILING_RULE = "hard ceiling reached"
 
 
 def check() -> int:
@@ -514,23 +612,30 @@ def check() -> int:
     except (OSError, ValueError) as e:
         log(f"no valid config at {CONF_PATH}: {e}")
         return 1
-    # Logged only (item 6.1); deciding on it is item 6.2's.
-    _log_activity(conf)
+    reading = _read_logged(conf)
     now = time.time()
-    if not due(conf, now):
-        log(f"deadline in {(float(conf['deadline_epoch']) - now) / 3600:.1f}h; nothing to do")
-        return 0
     earlier = _attempted(conf)
     if earlier is not None:
-        log(f"deadline passed; the final sync was already attempted ({earlier})")
+        # Decided on an earlier run (the sync timer is stopped): only the request is retried.
+        rule, outcome = earlier
+        log(f"terminating: {rule}; the final sync was already attempted ({outcome})")
     else:
-        log(f"deadline passed; final sync first (at most {FINAL_LIMIT_SECONDS / 60:g} minutes)")
+        idle = idle_rule(conf, reading, now)
+        if due(conf, now):
+            rule = CEILING_RULE
+        elif idle is not None:
+            rule = idle
+        else:
+            log(f"deadline in {(float(conf['deadline_epoch']) - now) / 3600:.1f}h; nothing to do")
+            return 0
+        log(f"terminating: {rule}; final sync first "
+            f"(at most {FINAL_LIMIT_SECONDS / 60:g} minutes)")
         outcome = final_sync()
         log(f"final sync: {outcome}")
-        _record_attempt(conf, outcome, time.time())
+        _record_attempt(conf, rule, outcome, time.time())
         # In a thread with a bound, so a hung network filesystem can't hold termination up.
-        writer = threading.Thread(target=append_guard_log, args=(conf, outcome, time.time()),
-                                  daemon=True)
+        writer = threading.Thread(target=append_guard_log,
+                                  args=(conf, outcome, time.time(), rule), daemon=True)
         writer.start()
         writer.join(GUARD_LOG_WAIT_SECONDS)
         if writer.is_alive():

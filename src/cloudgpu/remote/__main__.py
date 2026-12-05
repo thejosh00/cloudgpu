@@ -68,7 +68,8 @@ def cmd_autoterminate(state: State, args: argparse.Namespace) -> None:
         if not args.instance_id or not args.key_file:
             print("--instance-id and --key-file are required to arm", file=sys.stderr)
             sys.exit(2)
-        autoterminate.arm(args.hours, args.instance_id, args.key_file, state.persistent_dir)
+        autoterminate.arm(args.hours, args.instance_id, args.key_file, state.persistent_dir,
+                          idle_minutes=args.idle_minutes)
     else:
         autoterminate.disarm()
 
@@ -151,6 +152,8 @@ def main() -> None:
     at_parser.add_argument("--instance-id", default=None, help="This instance's Lambda id")
     at_parser.add_argument("--key-file", default=None,
                            help="File with a LAMBDA_API_KEY=... line (deleted after reading)")
+    at_parser.add_argument("--idle-minutes", type=float, default=0,
+                           help="Also terminate after this long with no activity; 0 (default) is off")
 
     ds_parser = subparsers.add_parser("datasync", help="Set up, start, restore from or remove the bucket sync")
     ds_parser.add_argument("action", choices=["setup", "start", "restore", "final", "remove"])

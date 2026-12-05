@@ -41,6 +41,7 @@ _DEFAULTS: dict[str, Any] = {
     "poll_seconds": 20,
     "max_hours": 12,
     "auto_terminate_hours": 0,  # > 0: instance self-terminates this long after each `up`
+    "idle_terminate_minutes": 0,  # > 0: ...or after this long with no activity (needs the above)
     "profiles": [],  # profile names or paths (as -P takes them) that every `up` provisions
     "sync": None,  # no [sync] table: sync is off
 }
@@ -121,6 +122,20 @@ def load_config(name_or_path: str | Path) -> dict[str, Any]:
         raise config.ConfigError(
             f"{path}: 'auto_terminate_hours' must be a number (hours; 0 disables)."
         ) from None
+    idle = cfg.get("idle_terminate_minutes") or 0
+    try:
+        if isinstance(idle, bool):
+            raise TypeError
+        cfg["idle_terminate_minutes"] = float(idle)
+    except (TypeError, ValueError):
+        raise config.ConfigError(
+            f"{path}: 'idle_terminate_minutes' must be a number (minutes; 0 disables)."
+        ) from None
+    if cfg["idle_terminate_minutes"] > 0 and cfg["auto_terminate_hours"] <= 0:
+        raise config.ConfigError(
+            f"{path}: 'idle_terminate_minutes' needs 'auto_terminate_hours' too: the hard "
+            "ceiling always applies, idle termination only comes before it."
+        )
 
     # Only the shape: whether each profile exists is `up`'s to check, so `down`, `status` and
     # the rest keep working on a config that names a missing one.
@@ -329,6 +344,7 @@ def _toml_template(name: str, *, filesystem: str | None, gpu: list[str], ssh_key
         "max_hours = 12                   # give up after this long",
         '# profiles = ["qwen-image"]      # profiles every \'up\' provisions (names or paths, as -P takes them)',
         "# auto_terminate_hours = 8       # billing cap: instance self-terminates this long after the last 'up'",
+        "# idle_terminate_minutes = 30    # ...or sooner, after this long with no GPU, ComfyUI or ai-toolkit activity",
         "",
         "# Sync outputs, datasets and saved workflows to your own bucket. Keep this table last:",
         "# every key below [sync] belongs to it.",

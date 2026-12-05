@@ -827,11 +827,14 @@ def _configure_auto_terminate(cfg: dict, host: str, instance_id: str | None, per
     With hours > 0 the instance gets a root-only systemd timer that terminates it via
     the Lambda API once the deadline passes — a billing cap that holds even if this
     machine never runs 'cloudgpu down'. Each 'up' re-arms, so the deadline is always
-    auto_terminate_hours after the latest 'up'; hours <= 0 disarms. Returns the deadline
+    auto_terminate_hours after the latest 'up'; hours <= 0 disarms. idle_terminate_minutes
+    > 0 also terminates it after that long with no activity (re-arming without it turns
+    that off; the hours stay a hard ceiling either way). Returns the deadline
     epoch when armed, else None. A failure fails 'up' loudly: a cap the user asked for
     must never be silently absent.
     """
     hours = float(cfg.get("auto_terminate_hours") or 0)
+    idle = float(cfg.get("idle_terminate_minutes") or 0)
     try:
         if hours <= 0:
             _remote_run(host, persistent_dir, "autoterminate", ["--hours 0"])
@@ -858,11 +861,13 @@ def _configure_auto_terminate(cfg: dict, host: str, instance_id: str | None, per
             sync.copy_file(tmp, host, ".cloudgpu-lambda.env")
         finally:
             os.remove(tmp)
-        display.info(f"Arming auto-terminate ({hours:g}h)...")
+        idle_note = f", or after {idle:g} minutes idle" if idle > 0 else ""
+        display.info(f"Arming auto-terminate ({hours:g}h{idle_note})...")
         _remote_run(
             host, persistent_dir, "autoterminate",
             [f"--hours {hours:g}", f"--instance-id {instance_id}",
-             "--key-file .cloudgpu-lambda.env"],
+             "--key-file .cloudgpu-lambda.env"]
+            + ([f"--idle-minutes {idle:g}"] if idle > 0 else []),
         )
         return int(time.time() + hours * 3600)
     except ssh.SSHError as e:

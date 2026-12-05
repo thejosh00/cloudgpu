@@ -189,7 +189,7 @@ def test_no_sync_installed_terminates_as_before_and_says_so(tmp_path, monkeypatc
     assert g.calls == []
     assert g.terminated_at() == [START]
     assert g.guard_log() == [f"{stamp(START)} guard terminating instance i-abc: "
-                             "final sync no sync installed"]
+                             "hard ceiling reached; final sync no sync installed"]
     assert "no sync installed" in capsys.readouterr().err
 
 
@@ -210,7 +210,8 @@ def test_a_good_final_sync_runs_before_the_request_and_leaves_the_timer_stopped(
     assert [name for name, _ in guard.events] == ["stop-timer", "start-sync", "terminate"]
     synced = guard.last
     assert guard.guard_log() == [
-        f"{stamp(guard.clock.now)} guard terminating instance i-abc: final sync synced at {synced}"]
+        f"{stamp(guard.clock.now)} guard terminating instance i-abc: hard ceiling reached; "
+        f"final sync synced at {synced}"]
 
 
 # --- (4): a run in progress ----------------------------------------------------------
@@ -371,9 +372,10 @@ def test_neither_key_appears_in_a_command_environment_or_log(guard, capsys):
 def test_the_remote_tool_arms_with_the_persistent_dir(tmp_path, monkeypatch):
     # Catches: the guard never learning where the persistent log goes.
     seen = {}
-    monkeypatch.setattr(at, "arm", lambda *a: seen.setdefault("args", a))
+    monkeypatch.setattr(at, "arm", lambda *a, **k: seen.setdefault("args", a))
     state = remote_main.State(str(tmp_path))
-    args = remote_main.argparse.Namespace(hours=2.0, instance_id="i-abc", key_file="k.env")
+    args = remote_main.argparse.Namespace(hours=2.0, instance_id="i-abc", key_file="k.env",
+                                          idle_minutes=0)
     remote_main.cmd_autoterminate(state, args)
     assert seen["args"] == (2.0, "i-abc", "k.env", str(tmp_path))
 
