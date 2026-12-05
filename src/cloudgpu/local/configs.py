@@ -46,6 +46,10 @@ _DEFAULTS: dict[str, Any] = {
     "sync": None,  # no [sync] table: sync is off
 }
 
+# The billing cap `cloudgpu init --config` writes into a new config. Only new configs
+# get it: a config that omits auto_terminate_hours still loads with 0 (_DEFAULTS).
+DEFAULT_AUTO_TERMINATE_HOURS = 8
+
 SYNC_INTERVAL_MINUTES = 5
 _SYNC_KEYS = ("remote", "interval_minutes", "extra_paths")
 
@@ -343,7 +347,9 @@ def _toml_template(name: str, *, filesystem: str | None, gpu: list[str], ssh_key
         "poll_seconds = 20                # capacity poll interval",
         "max_hours = 12                   # give up after this long",
         '# profiles = ["qwen-image"]      # profiles every \'up\' provisions (names or paths, as -P takes them)',
-        "# auto_terminate_hours = 8       # billing cap: instance self-terminates this long after the last 'up'",
+        "# Billing cap: the instance self-terminates this many hours after the latest 'up'.",
+        "# 0 turns it off; 'cloudgpu autoterminate HOURS -C <config>' extends a running instance.",
+        f"auto_terminate_hours = {DEFAULT_AUTO_TERMINATE_HOURS:g}         # billing cap (hours; 0 = off)",
         "# idle_terminate_minutes = 30    # ...or sooner, after this long with no GPU, ComfyUI or ai-toolkit activity",
         "",
         "# Sync outputs, datasets and saved workflows to your own bucket. Keep this table last:",

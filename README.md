@@ -191,16 +191,18 @@ value.
 ### Auto-terminate (billing safety cap)
 
 Instances bill per hour until terminated — a forgotten `cloudgpu down` is the most
-expensive mistake this tool can make. Set `auto_terminate_hours` in `cloudgpu.toml` and
-the instance caps itself: on every `up`, cloudgpu installs a root-only systemd timer on
+expensive mistake this tool can make. Set `auto_terminate_hours` in the config and
+the instance caps itself. A config written by `cloudgpu init --config` starts with
+`auto_terminate_hours = 8`, and `init` says so; a config without the key has no cap.
+With it set, on every `up`, cloudgpu installs a root-only systemd timer on
 the instance that terminates it via the Lambda API once the deadline passes. The guard
 runs *on the instance*, so it holds even if your laptop is off. Since data lives on the
 persistent filesystem, an auto-terminated instance is routine — the next `cloudgpu up`
 brings everything back.
 
 Each `up` re-arms the timer, so the deadline is always `auto_terminate_hours` after the
-latest `up` (re-run `up` to extend a session). Setting it to `0` (or removing it)
-disarms on the next `up`. The API key is transferred as file content (never on a
+latest `up` (re-run `up`, or `cloudgpu autoterminate HOURS -C <config>`, to extend a
+session). Setting it to `0` (or removing it) disarms on the next `up`. The API key is transferred as file content (never on a
 command line) and stored root-only on the instance's ephemeral disk, not the shared
 filesystem.
 
@@ -219,7 +221,7 @@ ssh_key = "my-key"            # required: Lambda SSH key name (matching key in ~
 # filesystem = "my-box"       # optional; defaults to the config name, auto-created on first up
 poll_seconds = 20             # capacity poll interval
 max_hours = 12                # give up after this long
-# auto_terminate_hours = 8    # optional billing cap: self-terminate this long after the last 'up'
+auto_terminate_hours = 8      # billing cap: self-terminate this long after the last 'up' (0 = off)
 ```
 
 A **profile** (`profiles/<name>/cloudgpu.toml`) is the provisioning:

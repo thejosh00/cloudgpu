@@ -1907,6 +1907,10 @@ def init(name: str, as_config: bool, ssh_key: str | None, gpu: str, filesystem: 
         except config.ConfigError as e:
             raise click.UsageError(str(e)) from e
         display.success(f"Initialized cloudgpu config: {toml_path}")
+        display.info(
+            f"Billing cap: instances self-terminate {configs.DEFAULT_AUTO_TERMINATE_HOURS:g}h "
+            "after each 'up' (auto_terminate_hours; 0 turns it off)"
+        )
         display.info(f"Next: cloudgpu up --config {name} --profile <profile>")
         return
 
