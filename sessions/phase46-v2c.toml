@@ -1,0 +1,68 @@
+# Phase 4/6 session v2 (see phase46-v2a.toml's top comment for cost, capacity and what to prepare).
+# Part c of e: version 1 sections 8-10, the hard ceiling (~45 min A100). Needs: parts a and b run (p46 kept,
+# venvs and the model in place), no instance up, region set in p46-ceiling.toml (an A100 config with
+# auto_terminate_hours = 0.5 and idle_terminate_minutes = 20; if no A100 comes, set gpu = ["gh200"] in it).
+# THE GUARD TERMINATES THIS INSTANCE ON PURPOSE (s10): don't run up/autoterminate/down while it runs.
+# Teardown: `down -y --skip-sync` on an instance the guard already terminated; it proves nothing is left
+# billing after the guard's own termination (the runner confirms through Lambda), p46 kept.
+#   cloudgpu check --dry-run sessions/phase46-v2c.toml; cloudgpu check sessions/phase46-v2c.toml
+name = "phase46-v2c"
+config = "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-cfg/p46-ceiling.toml"
+profiles = ["/Users/joshuahill/.otto/runs/16/artifacts/v2-probe46", "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk"]
+teardown = { delete_filesystem = false }
+
+# --- 8. A 30-minute ceiling with a 20-minute idle window, the GPU kept busy (6.2 (a), (c)) ----------------
+# Version 1 re-armed with `autoterminate` after swapping the config; here `up` on the ceiling config arms it.
+
+[[step]]
+id = "s8-up-arms-ceiling"
+# 6.2 "with `idle_terminate_minutes` set (e.g. 20) and `auto_terminate_hours` set"
+local = ["up"]
+want = { exit = 0, output = ['Arming auto-terminate \(0\.5h, or after 20 minutes idle\)'], absent = ['Traceback'] }
+timeout = "45m"
+stop_on_fail = true
+
+[[step]]
+id = "s8-flood"
+# 6.2 "(c) with constant activity" (80 prompts, well over the 30-minute ceiling of work)
+remote = '''
+printf '%s' "$P46_PROMPT" > /tmp/p.json
+for s in $(seq 2 81); do sed "s/\"seed\": 1,/\"seed\": $s,/" /tmp/p.json | curl -s -o /dev/null -X POST -H 'Content-Type: application/json' --data @- http://127.0.0.1:8188/prompt; done
+curl -s http://127.0.0.1:8188/queue | python3 -c 'import json,sys; q=json.load(sys.stdin); print("queued", len(q["queue_running"]) + len(q["queue_pending"]))'
+'''
+want = { exit = 0, output = ['^queued ([6-9]\d|\d{3,})$'] }
+timeout = "5m"
+stop_on_fail = true
+
+# --- 9. 25 minutes after arming: past the idle window, still up ------------------------------------------
+
+[[step]]
+id = "s9-past-idle-window"
+wait = "24m"
+
+[[step]]
+id = "s9-active-readings"
+# 6.2 "(a) a ComfyUI prompt ... running past the idle window keeps the instance up (guard.log shows active readings, no termination)"
+remote = "sudo journalctl -u cloudgpu-autoterminate --no-pager | grep '>>>' | tail -8"
+want = { exit = 0, output = ['>>> activity: active', 'deadline in 0\.[01]h; nothing to do'], absent = ['activity: idle', 'terminating'] }
+timeout = "3m"
+
+# --- 10. The ceiling fires during activity (the guard terminates the instance) ------------------------------
+
+[[step]]
+id = "s10-ceiling-fires"
+# 6.2 "(c) with constant activity, the hard ceiling still terminates it, guard.log naming the ceiling"
+# Follows the guard's journal and guard.log until the guard's termination drops the connection.
+remote = "sudo journalctl -u cloudgpu-autoterminate -f -n 0 & tail -n 0 -F {persistent_dir}/cloudgpu/guard.log"
+want = { exit = "nonzero", output = ['activity: active', 'terminating: hard ceiling reached; final sync first', 'final sync: no sync installed', 'guard terminating instance .*: hard ceiling reached; final sync no sync installed', 'termination requested'] }
+timeout = "20m"
+
+[[step]]
+id = "s10-gone"
+# 6.2 "(c) ... the hard ceiling still terminates it" (Lambda no longer lists it running)
+poll = { local = ["lambda", "instances"], every = "2m", until = { absent = ['{instance_id}\W+(booting|active|unhealthy)'] }, within = "20m" }
+timeout = "3m"
+
+[vars]
+# Version 1 step 3's prompt (four 512px images, 300 steps: about a minute of GPU work per prompt).
+P46_PROMPT = '{"prompt": {"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "v1-5-pruned-emaonly-fp16.safetensors"}}, "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "a red bicycle leaning on a brick wall", "clip": ["1", 1]}}, "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["1", 1]}}, "4": {"class_type": "EmptyLatentImage", "inputs": {"width": 512, "height": 512, "batch_size": 4}}, "5": {"class_type": "KSampler", "inputs": {"seed": 1, "steps": 300, "cfg": 7.0, "sampler_name": "euler", "scheduler": "normal", "denoise": 1.0, "model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0], "latent_image": ["4", 0]}}, "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["1", 2]}}, "7": {"class_type": "SaveImage", "inputs": {"images": ["6", 0], "filename_prefix": "p46"}}}}'

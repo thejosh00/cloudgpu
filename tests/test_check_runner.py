@@ -901,3 +901,124 @@ def test_phase3_v6_runs_against_the_fake(tmp_path, monkeypatch):
     assert verdict["teardown"]["ok"] is True, verdict["teardown"]
     calls = [json.loads(line)["command"] for line in (tmp_path / "shim-calls.jsonl").read_text().splitlines()]
     assert any(" datasync restore" in c for c in calls) and any("--hours 0.1 " in c for c in calls)
+
+
+# --- phase46-v2 (a-e): Phase 4 and Phase 6 on an instance, as five sessions ---------------------------
+#
+# Each real sessions/phase46-v2<x>.toml is dry-run, then run in-process against FakeLambda (FakeClock: its
+# waits and polls take no time), config and profiles swapped for the fake's `box`. Remote steps run in the
+# local-bash sandbox (stop_on_fail cleared, so every step runs) with every instance tool they name stubbed to print-and-exit-0 (nothing runs as root,
+# touches this Mac's services, or reaches a local ComfyUI on 8188). The fake can't show what only a real
+# instance prints (migration, sealing, locks, guard readings, a guard terminating the instance), so those
+# steps fail on their `want` here; the expected pass/fail lists below pin which, so a step that stops
+# parsing, loses its placeholder, or a teardown that deletes the wrong filesystem shows up.
+
+PHASE46 = ["a", "b", "c", "d", "e"]
+
+PHASE46_STUBS = ("sudo", "systemctl", "journalctl", "tail", "curl", "git", "uname")
+
+# Steps the fake runs to a pass (everything not listed and not manual fails on its want).
+PHASE46_FAKE_PASSES = {
+    "a": {"s3-probe-comfyui", "s3-probe-ai-toolkit", "s4-hands"},
+    "b": {"s6-hands", "s6-probe-comfyui", "s6-probe-ai-toolkit", "s7-hands", "s7-hands-stop"},
+    "c": {"s9-past-idle-window"},
+    "d": set(),
+    "e": set(),
+}
+
+
+@pytest.mark.parametrize("part", PHASE46)
+def test_phase46_v2_session_parses_and_dry_runs_clean(part):
+    from click.testing import CliRunner
+
+    from cloudgpu.cli import cli
+
+    path = Path(__file__).parent.parent / "sessions" / f"phase46-v2{part}.toml"
+    result = CliRunner().invoke(cli, ["check", "--dry-run", str(path)])
+    assert result.exit_code == 0, result.output
+    assert "No problems found." in result.output
+    s = session_mod.load(path)
+    assert s.delete_filesystem is (part == "e")  # only the last part deletes p46
+    text = path.read_text()
+    body = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    assert "p46" in s.config and not any(w in body for w in ("small\"", "small/", "/lora", "\"lora"))
+    # Every non-wait step says which instance-checks line(s) it proves, in the comment above it or
+    # (manual steps) in its text.
+    blocks = text.split("[[step]]")[1:]
+    for block in blocks:
+        sid = block.split('id = "')[1].split('"')[0]
+        kind = next(k for k in session_mod.STEP_KINDS if f"\n{k} = " in block)
+        if kind != "wait":
+            assert '# 4.' in block or '# 6.' in block, f"{part}/{sid} names no instance-checks line"
+
+
+def _phase46_run(tmp_path, monkeypatch, part, *, session_path=None):
+    import dataclasses
+    import os
+
+    from cloudgpu.check import runner
+    from cloudgpu.local import lambda_api
+
+    stub_bin = tmp_path / "stub-bin"
+    stub_bin.mkdir()
+    for name in PHASE46_STUBS:
+        (stub_bin / name).write_text(f'#!/bin/bash\necho "stub {name}: $*"\n')
+        (stub_bin / name).chmod(0o755)
+    out = tmp_path / "out"
+    s = session_mod.load(session_path or Path(__file__).parent.parent / "sessions" / f"phase46-v2{part}.toml")
+    # The fake has no user profiles: a step's own -P (part d's krea2/qwen-image up) becomes a plain `up`.
+    s = dataclasses.replace(s, config="box", profiles=[], steps=[
+        dataclasses.replace(st, stop_on_fail=False, **({"local": ["up"]} if st.local and st.local[0] == "up" else {}))
+        for st in s.steps])
+    clock = FakeClock()
+    with FakeLambda() as fake:
+        from tests.test_datasync_up_3_2 import _shim_env
+
+        run_cloudgpu(fake, tmp_path, ["--help"])
+        shim_env = _shim_env(tmp_path)
+        monkeypatch.chdir(tmp_path)
+        for k, v in {
+            **shim_env, "PATH": os.pathsep.join([str(stub_bin), shim_env["PATH"]]),
+            "HOME": str(tmp_path / "home"), "COLUMNS": "200", lambda_api.API_BASE_ENV: fake.base_url,
+            "http_proxy": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9",
+            "FAKE_SHIM_LOG": str(tmp_path / "shim-calls.jsonl"), "FAKE_SHIM_FILESYSTEM": fake.filesystems[0],
+            "LAMBDA_API_KEY": DUMMY_KEY, **LOCAL_BASH,
+        }.items():
+            monkeypatch.setenv(k, v)
+        lines: list[str] = []
+        with _App() as comfy, _App() as toolkit:
+            moved = {8188: comfy.port, 8675: toolkit.port}
+            s = dataclasses.replace(s, steps=[
+                dataclasses.replace(st, probe={**st.probe, "port": moved[st.probe["port"]]}) if st.probe else st
+                for st in s.steps])
+            rc = runner.run(s, out, echo=lambda t="", err=False: lines.append(t), clock=clock)
+        alive = fake.alive()
+        filesystems = list(fake.filesystems)
+    verdict = json.loads((out / "verdict.json").read_text())
+    for st in verdict["steps"]:
+        print(f"{st['status']:8} {st['id']}  {st.get('reason', '')}")
+    print("teardown:", verdict["teardown"])
+    return s, rc, verdict, alive, filesystems
+
+
+@pytest.mark.parametrize("part", PHASE46)
+def test_phase46_v2_runs_against_the_fake(tmp_path, monkeypatch, part):
+    s, rc, verdict, alive, filesystems = _phase46_run(tmp_path, monkeypatch, part)
+    by_status: dict[str, set[str]] = {}
+    for st in verdict["steps"]:
+        by_status.setdefault(st["status"], set()).add(st["id"])
+    manual = {st.id for st in s.steps if st.kind == "manual"}
+    assert by_status.get("manual", set()) == manual
+    assert by_status.get("pass", set()) == PHASE46_FAKE_PASSES[part], by_status
+    # stop_on_fail is cleared above: the `up`s provision on the fake but fail their want (it prints no
+    # migration, no arming line), and every later step must still run.
+    assert "not-run" not in by_status, by_status
+    reasons = [st.get("reason", "") for st in verdict["steps"] if st["status"] == "fail"]
+    assert not any("raised" in r or "placeholder" in r.lower() for r in reasons), reasons
+    assert rc == 1
+    assert verdict["teardown"]["ok"] is True, verdict["teardown"]
+    assert not alive  # nothing left billing
+    if part == "e":
+        assert not filesystems  # the teardown deleted the session's own filesystem (p46 on a real run)
+    else:
+        assert filesystems  # parts a-d keep it

@@ -1,0 +1,50 @@
+# Phase 4/6 session v2 (see phase46-v2a.toml's top comment for cost, capacity and what to prepare).
+# Part e of e: version 1 sections 13-15, idle termination, then p46 deleted (~50-60 min GH200). Needs: part d
+# run (p46 kept), no instance up, and by hand first: the init config with its idle line turned on,
+#   A=~/.otto/runs/16/artifacts
+#   sed 's/^# idle_terminate_minutes = 30.*/idle_terminate_minutes = 20/' $A/configs/p46init.toml > $A/v2-probe-cfg/p46-idle.toml
+#   grep -n idle $A/v2-probe-cfg/p46-idle.toml          # want: idle_terminate_minutes = 20
+# THE GUARD TERMINATES THIS INSTANCE ON PURPOSE (s14): use nothing on it (no forward, no browser), and don't
+# run up/autoterminate/down while it runs.
+# Teardown is version 1 section 15's tidy-up: `down -y --skip-sync --delete-filesystem` on the config's
+# filesystem, p46 (never small, lora or v2sync5). Its transcript proves p46 is deleted and nothing is left
+# billing after the guard's own idle termination. Leave the pulled lock files uncommitted.
+#   cloudgpu check --dry-run sessions/phase46-v2e.toml; cloudgpu check sessions/phase46-v2e.toml
+name = "phase46-v2e"
+config = "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-cfg/p46-idle.toml"
+profiles = ["/Users/joshuahill/.otto/runs/16/artifacts/v2-probe46", "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk", "qwen-image", "krea2"]
+teardown = { delete_filesystem = true }
+
+# --- 13. The 20-minute idle window armed (6.2, 4.2) -----------------------------------------------------
+
+[[step]]
+id = "s13-up-arms-idle"
+# 6.2 "with `idle_terminate_minutes` set (e.g. 20) and `auto_terminate_hours` set"
+# 4.2 "Profiles' custom nodes: with no rev= they stay where they are and log the rev= to pin"
+local = ["up"]
+want = { exit = 0, output = ['Arming auto-terminate \(8h, or after 20 minutes idle\)', 'unpinned: left at [0-9a-f]{7,}, not updated'], absent = ['Traceback'] }
+timeout = "45m"
+stop_on_fail = true
+
+# --- 14. Idle termination (the guard terminates the instance) --------------------------------------------
+
+[[step]]
+id = "s14-idle-fires"
+# 6.2 "(b) with nothing running, the instance terminates after the window, guard.log naming the idle rule, final sync done once"
+# Follows the guard's journal and guard.log until the guard's termination drops the connection.
+remote = "sudo journalctl -u cloudgpu-autoterminate -f & tail -n 0 -F {persistent_dir}/cloudgpu/guard.log"
+want = { exit = "nonzero", output = ['activity: idle \(', 'last active \d+ minutes? ago \(idle window 20 minutes\)', 'terminating: idle for 2\d minutes \(window 20\); final sync first', 'final sync: no sync installed', ': idle for 2\d minutes \(window 20\); final sync no sync installed', 'termination requested'], absent = ['(?s)final sync first.*final sync first', 'hard ceiling reached; final sync first'] }
+timeout = "40m"
+
+[[step]]
+id = "s14-gone"
+# 6.2 "(b) ... the instance terminates after the window" (Lambda no longer lists it running)
+poll = { local = ["lambda", "instances"], every = "2m", until = { absent = ['{instance_id}\W+(booting|active|unhealthy)'] }, within = "20m" }
+timeout = "3m"
+
+# --- 15. Pin upgrade (local, no instance; `pin` isn't on the allowlist), then the teardown deletes p46 ----
+
+[[step]]
+id = "s15-pin-upgrade"
+# 4.2 "`cloudgpu pin upgrade comfyui` (local, no instance) resolves GitHub's head and rewrites only that pin"
+manual = "In ~/workspace/cloudgpu: `cloudgpu pin upgrade comfyui; git diff --stat; git diff src/cloudgpu/remote/pins.json` - want GitHub's current head for comfyui and a diff changing only comfyui's `commit` line. Then `git checkout src/cloudgpu/remote/pins.json` (undo it) and `rm -rf /tmp/cg-old`."

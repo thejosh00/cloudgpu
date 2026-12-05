@@ -1,0 +1,139 @@
+# Phase 4/6 session v2 (see phase46-v2a.toml's top comment for cost, capacity and what to prepare).
+# Part b of e: version 1 sections 6-7, the A100 boot (~60-75 min A100). Needs: part a run (p46 kept, with
+# arm64 venvs and locks), no instance up, region set in p46-a100.toml. Teardown: `down -y --skip-sync`, p46 kept.
+#   cloudgpu check --dry-run sessions/phase46-v2b.toml; cloudgpu check sessions/phase46-v2b.toml
+name = "phase46-v2b"
+config = "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-cfg/p46-a100.toml"
+profiles = ["/Users/joshuahill/.otto/runs/16/artifacts/v2-probe46", "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk"]
+teardown = { delete_filesystem = false }
+
+# --- 6. A100: its own x64 venvs, arm64 left alone (4.1, 4.3) ------------------------------------------
+
+[[step]]
+id = "s6-up"
+# 4.1 "Then `up` on an A100 builds venvs/x64/<app>"
+# 4.3 "on an A100 an x64 one"; 4.3 "the custom-node constraint file is accepted by real pip (local versions like +cu124, markers)"
+local = ["up"]
+want = { exit = 0, output = ['Creating venv\S* \S*x64/comfyui|Creating venv.*comfyui', 'Recorded package lock \S*/cloudgpu/locks/x64/comfyui\.txt', 'Recorded package lock \S*/cloudgpu/locks/x64/ai-toolkit\.txt', 'custom node requirements constrained by the comfyui package lock'], absent = ['Traceback'] }
+timeout = "60m"
+stop_on_fail = true
+
+[[step]]
+id = "s6-x64-beside-arm64"
+# 4.1 "builds venvs/x64/<app> and leaves the arm64 ones"; 4.3 "each headed with the current pins"
+remote = "D={persistent_dir}; uname -m; ls $D/venvs/arm64 $D/venvs/x64; head -2 $D/cloudgpu/locks/x64/*.txt"
+want = { exit = 0, output = ['^x86_64$', 'venvs/arm64:\n(.*\n)*.*comfyui', 'venvs/x64:\n(.*\n)*.*comfyui', '^# cloudgpu-lock pins: ', '^# arch: x64'] }
+timeout = "2m"
+
+[[step]]
+id = "s6-freeze-then-delete"
+# 4.3 "delete a venv" (the freeze is kept on p46, so it outlives this instance's home dir)
+remote = "D={persistent_dir}; $D/venvs/x64/comfyui/bin/pip freeze | sudo tee $D/p46-freeze-before.txt | wc -l; grep '^torch' $D/p46-freeze-before.txt; sudo rm -rf $D/venvs/x64/comfyui"
+want = { exit = 0, output = ['^torch==\S+\+cu1\d+'], file_absent = ['{persistent_dir}/venvs/x64/comfyui'] }
+timeout = "5m"
+
+[[step]]
+id = "s6-lock-pull"
+# 4.3 "`cloudgpu lock pull <config> comfyui` copies it into the repo (real ssh/rsync) and `lock show` says current" (`lock` isn't on the allowlist)
+manual = "HANDS, during s6-hands (5 min): `cloudgpu lock pull <p46-a100.toml> comfyui; cloudgpu lock pull <p46-a100.toml> ai-toolkit; cloudgpu lock show` - want `current` for all four locks (arm64 and x64). s6-up-from-lock fails if the x64 comfyui lock isn't in the repo by then."
+
+[[step]]
+id = "s6-hands"
+wait = "5m"
+
+[[step]]
+id = "s6-up-from-lock"
+# 4.3 "`up` again: the rebuilt venv installs the lock (torch trio from the CUDA index...)"
+local = ["up"]
+want = { exit = 0, output = ['Installing comfyui from its package lock \S*/cloudgpu/remote/locks/x64/comfyui\.txt'], absent = ['Traceback'] }
+timeout = "60m"
+stop_on_fail = true
+
+[[step]]
+id = "s6-freeze-identical"
+# 4.3 "`pip freeze` is identical to before"; 4.3 "torch trio from the CUDA index, CUDA check passes"
+remote = '''
+D={persistent_dir}; V=$D/venvs/x64/comfyui
+$V/bin/pip freeze | diff $D/p46-freeze-before.txt - && echo "freeze IDENTICAL"; grep '^torch' $D/p46-freeze-before.txt
+sudo -u cloudgpu-app $V/bin/python -c 'import torch; print("cuda", torch.__version__, torch.cuda.is_available())'
+'''
+want = { output = ['^freeze IDENTICAL$', '^torch==\S+\+cu1\d+', '^torchvision==\S+\+cu1\d+', '^torchaudio==\S+\+cu1\d+', '^cuda \S+ True$'] }
+timeout = "5m"
+
+[[step]]
+id = "s6-app-reads-locks"
+# 4.3 "cloudgpu-app can read both lock locations"
+remote = "D={persistent_dir}; sudo -u cloudgpu-app head -2 $D/cloudgpu/locks/x64/comfyui.txt $D/cloudgpu/remote/locks/x64/comfyui.txt"
+want = { exit = 0, output = ['locks/x64/comfyui\.txt <==\n# cloudgpu-lock', 'remote/locks/x64/comfyui\.txt <==\n# cloudgpu-lock'], absent = ['Permission denied'] }
+timeout = "2m"
+
+[[step]]
+id = "s6-probe-comfyui"
+# 4.3 "the apps start and run a workflow from it" (start; s7-comfyui-active runs the workflow)
+probe = { port = 8188, path = "/", status = 200 }
+timeout = "3m"
+
+[[step]]
+id = "s6-probe-ai-toolkit"
+# 4.3 "the apps start"
+probe = { port = 8675, path = "/", status = 200 }
+timeout = "3m"
+
+# --- 7. The guard reads activity: ComfyUI, ai-toolkit, nothing (6.1) ----------------------------------
+
+[[step]]
+id = "s7-comfyui-active"
+# 6.1 "with a ComfyUI prompt running ... logs `>>> activity:` active (naming comfyui / ai-toolkit / gpu)"
+# 6.1 "Confirms real nvidia-smi output parses, ComfyUI /queue reads"; 4.3 "run a workflow from it"
+remote = '''
+printf '%s' "$P46_PROMPT" > /tmp/p.json
+curl -s -X POST -H 'Content-Type: application/json' --data @/tmp/p.json http://127.0.0.1:8188/prompt; echo; sleep 10
+sudo python3 /etc/cloudgpu/autoterminate.py --check 2>&1 | grep activity
+'''
+want = { output = ['"prompt_id"', '>>> activity: active \(gpu: utilisation .*comfyui: queue 1 running'] }
+timeout = "3m"
+
+[[step]]
+id = "s7-images"
+# 4.3 "the apps start and run a workflow from it" (the rebuilt venv generates)
+poll = { remote = "ls {persistent_dir}/apps/comfyui/output/ | grep -c '^p46_.*\\.png$'", every = "30s", until = { output = ['^([8-9]|\d\d+)$'] }, within = "6m" }
+timeout = "2m"
+
+[[step]]
+id = "s7-aitk-job"
+# 6.1 "then an ai-toolkit job running" (a person starts it); 4.3/4.4 ai-toolkit "run a workflow"
+manual = "HANDS, during s7-hands (10 min): `cloudgpu forward -C <p46-a100.toml>`; in ai-toolkit upload a few images as a dataset, create a job with the smallest model that needs no Hugging Face login, and START it. It must show running (downloading counts) before s7-hands ends. If it fails before running, say so (s7-aitk-active will fail and list what the database holds)."
+
+[[step]]
+id = "s7-hands"
+wait = "10m"
+
+[[step]]
+id = "s7-aitk-active"
+# 6.1 "logs `>>> activity:` active (naming ... ai-toolkit ...)"; 6.1 "ai-toolkit's db path/schema (apps/ai-toolkit/aitk_db.db, Job.status='running' ...) are right"
+remote = '''
+sudo python3 /etc/cloudgpu/autoterminate.py --check 2>&1 | grep activity
+sudo -u cloudgpu-app python3 -c "import sqlite3; print(sqlite3.connect('file:{persistent_dir}/apps/ai-toolkit/aitk_db.db?mode=ro', uri=True).execute('select name, status from Job').fetchall())"
+'''
+want = { output = ['>>> activity: active \(.*ai-toolkit: 1 job running', "'running'\\)"] }
+timeout = "3m"
+
+[[step]]
+id = "s7-aitk-stop"
+# 6.1 "then nothing" (a person stops the job)
+manual = "HANDS, during s7-hands-stop (3 min): STOP the ai-toolkit job in the browser, then close the browser tabs and the forward."
+
+[[step]]
+id = "s7-hands-stop"
+wait = "3m"
+
+[[step]]
+id = "s7-idle"
+# 6.1 "and idle when nothing runs"
+remote = "sudo python3 /etc/cloudgpu/autoterminate.py --check 2>&1 | grep activity"
+want = { output = ['>>> activity: idle \(gpu: utilisation 0%.*comfyui: queue empty.*ai-toolkit: no job running'] }
+timeout = "3m"
+
+[vars]
+# Version 1 step 3's prompt (four 512px images, 300 steps: about a minute of GPU work per prompt).
+P46_PROMPT = '{"prompt": {"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "v1-5-pruned-emaonly-fp16.safetensors"}}, "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "a red bicycle leaning on a brick wall", "clip": ["1", 1]}}, "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["1", 1]}}, "4": {"class_type": "EmptyLatentImage", "inputs": {"width": 512, "height": 512, "batch_size": 4}}, "5": {"class_type": "KSampler", "inputs": {"seed": 1, "steps": 300, "cfg": 7.0, "sampler_name": "euler", "scheduler": "normal", "denoise": 1.0, "model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0], "latent_image": ["4", 0]}}, "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["1", 2]}}, "7": {"class_type": "SaveImage", "inputs": {"images": ["6", 0], "filename_prefix": "p46"}}}}'

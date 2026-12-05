@@ -1,0 +1,188 @@
+# Phase 4 and Phase 6 on a real instance, session v2, part a of e (run a, b, c, d, e in that order):
+# version 1 (~/.otto/runs/16/artifacts/phase46-session.md) sections 1-5, the GH200 boot. Step ids carry
+# version 1's section numbers (s1-, s2-, ...).
+#   cloudgpu check --dry-run sessions/phase46-v2a.toml   # spends nothing; READ its plan: the `manual`
+#                                                         # steps before a `wait` are your hands-on windows
+#   cloudgpu check sessions/phase46-v2a.toml             # ~60-75 min GH200
+#
+# The whole of v2 (a-e): about 4.5 instance-hours, roughly $6.50-$8 (GH200 ~2.8 h at $1.50-$2/h, A100
+# ~1.7 h at ~$1.30/h; part d's krea2/qwen-image up is ~$1-1.50 of that). It needs GH200 AND A100 capacity
+# in ONE region. Only filesystem `p46` is used; nothing here creates or deletes `small` or `lora` (part e's
+# teardown deletes `p46`, and only it). The guard terminates the instance ON PURPOSE in part c (ceiling)
+# and part e (idle): don't run up/autoterminate/down by hand during those parts.
+#
+# Before running (by hand, version 1 section 0):
+#   - In ~/.otto/runs/16/artifacts/v2-probe-cfg/ set `region` in p46-gh200.toml, p46-a100.toml and
+#     p46-ceiling.toml (written with region = "SET-ME") to a region listing both gpu_1x_gh200 and gpu_1x_a100.
+#   - `cloudgpu lambda instances; cloudgpu lambda filesystems`: no instance, no p46.
+#   - The flat venvs (4.1's starting point) come from cloudgpu as it was before 4.1, which a session can't run:
+#       A=~/.otto/runs/16/artifacts; cp -R $A/v2-probe $A/v2-probe46
+#       mkdir /tmp/cg-old && git archive 7422b84 | tar -x -C /tmp/cg-old
+#       uv run --frozen --project /tmp/cg-old cloudgpu up -C $A/v2-probe-cfg/p46-gh200.toml -P $A/v2-probe46,$A/v2-probe-aitk
+#     and LEAVE THAT INSTANCE UP: s1 checks its flat venvs, s2's `up` (today's cloudgpu) migrates them.
+#   - cp src/cloudgpu/templates/comfyui/comfylib.py ~/.otto/runs/16/artifacts/v2-probe46/   (today's comfylib)
+# Teardown is version 1 section 5: `down -y --skip-sync`, the instance terminated, p46 KEPT for part b.
+name = "phase46-v2a"
+config = "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-cfg/p46-gh200.toml"
+profiles = ["/Users/joshuahill/.otto/runs/16/artifacts/v2-probe46", "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk"]
+teardown = { delete_filesystem = false }
+
+# --- 1. The old-style install with flat venvs (made by hand, above) ----------------------------------
+
+[[step]]
+id = "s1-flat-venvs"
+# 4.1 "on the existing filesystem with flat venvs": the starting point is real flat venvs on a GH200.
+remote = "ls -la {persistent_dir}/venvs; uname -m"
+want = { exit = 0, output = ['\scomfyui$', '\sai-toolkit$', '^aarch64$'], absent = ['\sarm64$', 'No such file'] }
+timeout = "2m"
+stop_on_fail = true
+
+# --- 2. Today's cloudgpu on the same instance: migration, pins, sealed venvs (4.1, 4.2, 4.3, 4.4) -------
+
+[[step]]
+id = "s2-up"
+# 4.1 "on the existing filesystem with flat venvs, `up` on a GH200 migrates venvs/comfyui and venvs/ai-toolkit to venvs/arm64/<app>"
+# 4.4 "venvs left by earlier versions ... are rebuilt on the next `up`" (so 4.1's "no rebuild" can't show here)
+# 4.2 "`up` moves ComfyUI, ComfyUI-Manager and ai-toolkit to the commits ... with no `git pull` in the log"
+# 4.2 "Profiles' custom nodes: with no rev= they stay where they are and log the rev= to pin"
+# 4.3 "a fresh install on a GH200 writes <fs>/cloudgpu/locks/arm64/<app>.txt"
+local = ["up"]
+want = { exit = 0, output = ['Moved \S*venvs/comfyui to \S*venvs/arm64/comfyui \(built on arm64\)', 'Moved \S*venvs/ai-toolkit to \S*venvs/arm64/ai-toolkit \(built on arm64\)', 'Linked \S*venvs/comfyui ', 'Linked \S*venvs/ai-toolkit ', "comfyui isn't sealed against cloudgpu-app", "ai-toolkit isn't sealed against cloudgpu-app", 'Recorded package lock \S*/cloudgpu/locks/arm64/comfyui\.txt', 'Recorded package lock \S*/cloudgpu/locks/arm64/ai-toolkit\.txt', 'unpinned: left at [0-9a-f]{7,}'], absent = ['git pull', 'Traceback'] }
+timeout = "60m"
+stop_on_fail = true
+
+[[step]]
+id = "s2-status-pins"
+# 4.2 "`status` shows \"Pinned commits\" with pinned = installed"
+local = ["status"]
+want = { exit = 0, output = ['Pinned commits', '\bmatch\b'], absent = ['mismatch', 'differs', 'Traceback'] }
+timeout = "3m"
+
+[[step]]
+id = "s2-pin-show"
+# 4.2 "the commits `cloudgpu pin show` lists" (`pin` isn't on the check allowlist)
+manual = "Run `cloudgpu pin show` on the Mac. Its commits must be the ones s2-status-pins' table lists and the three HEADs s3-heads printed."
+
+# --- 3. Sealed venvs and the apps on the instance (4.4, 4.2, 4.3) -------------------------------------
+
+[[step]]
+id = "s3-symlinks-sealed-locks"
+# 4.1 "pip and console scripts still work through the flat-path symlink" (the symlinks; s3-dry-run-* runs pip through them)
+# 4.3 "each headed with the current pins"
+remote = "D={persistent_dir}; ls -la $D/venvs $D/venvs/arm64; ls $D/venvs/arm64/*/.cloudgpu-sealed; head -2 $D/cloudgpu/locks/arm64/*.txt"
+want = { exit = 0, output = ['comfyui -> \S*arm64/comfyui', 'ai-toolkit -> \S*arm64/ai-toolkit', 'arm64/comfyui/\.cloudgpu-sealed', 'arm64/ai-toolkit/\.cloudgpu-sealed', '^# cloudgpu-lock pins: ', '^# arch: arm64'] }
+timeout = "2m"
+
+[[step]]
+id = "s3-touch-refused-comfyui"
+# 4.4 "`sudo -u cloudgpu-app touch <venv>/lib/python3*/site-packages/x.pth` refused on both venvs"
+remote = "sudo -u cloudgpu-app touch {persistent_dir}/venvs/arm64/comfyui/lib/python3*/site-packages/x.pth"
+want = { exit = "nonzero", output = ['Permission denied'] }
+timeout = "2m"
+
+[[step]]
+id = "s3-touch-refused-ai-toolkit"
+# 4.4 "`sudo -u cloudgpu-app touch <venv>/lib/python3*/site-packages/x.pth` refused on both venvs"
+remote = "sudo -u cloudgpu-app touch {persistent_dir}/venvs/arm64/ai-toolkit/lib/python3*/site-packages/x.pth"
+want = { exit = "nonzero", output = ['Permission denied'] }
+timeout = "2m"
+
+[[step]]
+id = "s3-dry-run-comfyui"
+# 4.4 "the venv's upgraded pip has `--dry-run --report`"; 4.1 "pip ... still work through the flat-path symlink"
+remote = "rm -f /tmp/r-comfyui.json; sudo -u cloudgpu-app {persistent_dir}/venvs/comfyui/bin/pip install -q --dry-run --report /tmp/r-comfyui.json six && test -s /tmp/r-comfyui.json && echo report written"
+want = { exit = 0, output = ['^report written$'] }
+timeout = "5m"
+
+[[step]]
+id = "s3-dry-run-ai-toolkit"
+# 4.4 "the venv's upgraded pip has `--dry-run --report`"; 4.1 "pip ... still work through the flat-path symlink"
+remote = "rm -f /tmp/r-ai-toolkit.json; sudo -u cloudgpu-app {persistent_dir}/venvs/ai-toolkit/bin/pip install -q --dry-run --report /tmp/r-ai-toolkit.json six && test -s /tmp/r-ai-toolkit.json && echo report written"
+want = { exit = 0, output = ['^report written$'] }
+timeout = "5m"
+
+[[step]]
+id = "s3-install-refused-comfyui"
+# 4.4 (the pip guard): a real install as cloudgpu-app is refused with the provisioning message
+remote = "sudo -u cloudgpu-app {persistent_dir}/venvs/arm64/comfyui/bin/pip install six"
+want = { exit = 1, output = ['cloudgpu: this venv is read-only to cloudgpu-app'] }
+timeout = "5m"
+
+[[step]]
+id = "s3-install-refused-ai-toolkit"
+# 4.4 (the pip guard): a real install as cloudgpu-app is refused with the provisioning message
+remote = "sudo -u cloudgpu-app {persistent_dir}/venvs/arm64/ai-toolkit/bin/pip install six"
+want = { exit = 1, output = ['cloudgpu: this venv is read-only to cloudgpu-app'] }
+timeout = "5m"
+
+[[step]]
+id = "s3-services-python"
+# 4.1 "both apps start"; 4.4 "ComfyUI now runs with PYTHONNOUSERSITE=1"; 4.4 "under the instance's Python 3.10"
+remote = "systemctl is-active comfyui ai-toolkit; systemctl show comfyui -p Environment; python3 --version"
+want = { exit = 0, output = ['\A\s*active\s+active\s*$', 'PYTHONNOUSERSITE=1', '^Python 3\.10\.'], absent = ['inactive', 'failed'] }
+timeout = "2m"
+
+[[step]]
+id = "s3-probe-comfyui"
+# 4.1 "both apps start" (ComfyUI answers)
+probe = { port = 8188, path = "/", status = 200 }
+timeout = "3m"
+
+[[step]]
+id = "s3-probe-ai-toolkit"
+# 4.1 "both apps start" (ai-toolkit answers)
+probe = { port = 8675, path = "/", status = 200 }
+timeout = "3m"
+
+[[step]]
+id = "s3-heads"
+# 4.2 "moves ComfyUI, ComfyUI-Manager and ai-toolkit to the commits `cloudgpu pin show` lists" (compared by hand at s2-pin-show)
+remote = "for r in comfyui comfyui/custom_nodes/ComfyUI-Manager ai-toolkit; do sudo -u cloudgpu-app git -C {persistent_dir}/apps/$r rev-parse HEAD; done"
+want = { exit = 0, output = ['\A[0-9a-f]{40}\n[0-9a-f]{40}\n[0-9a-f]{40}\s*\Z'] }
+timeout = "2m"
+
+[[step]]
+id = "s3-generate"
+# 4.2 "the apps start and run a workflow"; 4.4 "ComfyUI and ai-toolkit start and run a workflow"
+remote = '''
+printf '%s' "$P46_PROMPT" > /tmp/p.json
+curl -s -X POST -H 'Content-Type: application/json' --data @/tmp/p.json http://127.0.0.1:8188/prompt; echo
+'''
+want = { exit = 0, output = ['"prompt_id"'], absent = ['"error"'] }
+timeout = "2m"
+
+[[step]]
+id = "s3-images"
+# 4.2 "the apps start and run a workflow" (four images saved)
+poll = { remote = "ls {persistent_dir}/apps/comfyui/output/ | grep -c '^p46_.*\\.png$'", every = "30s", until = { output = ['^[4-9]$|^\d\d+$'] }, within = "6m" }
+timeout = "2m"
+
+# --- 4. Manager's UI install refused, then the arm64 locks pulled (4.4, 4.3) ---------------------------
+
+[[step]]
+id = "s4-manager-ui"
+# 4.4 "installing a node's packages from ComfyUI-Manager's UI is refused with the provisioning message"
+# 4.4 "ComfyUI and ai-toolkit start" (ai-toolkit's UI loads)
+manual = "HANDS, during s4-hands (10 min): `cloudgpu forward -C <p46-gh200.toml>` in its own terminal; in ComfyUI open Manager > Custom Nodes Manager and install a node with a requirements file (e.g. ComfyUI-Impact-Pack). Write down what Manager's UI showed (if it refused before pip ran, its security level, say so). Open ai-toolkit once: it loads. Then in another terminal: `cloudgpu lock pull <p46-gh200.toml> comfyui; cloudgpu lock pull <p46-gh200.toml> ai-toolkit; cloudgpu lock show` - want src/cloudgpu/remote/locks/arm64/{comfyui,ai-toolkit}.txt written and `current` for both; leave them uncommitted."
+
+[[step]]
+id = "s4-hands"
+wait = "10m"
+
+[[step]]
+id = "s4-manager-log"
+# 4.4 "refused with the provisioning message in the service log"
+remote = "sudo journalctl -u comfyui --no-pager | grep -n 'read-only to cloudgpu-app\\|Errno 13' | tail -5"
+want = { output = ['read-only to cloudgpu-app'] }
+timeout = "2m"
+
+[[step]]
+id = "s4-lock-pull"
+# 4.3 "`cloudgpu lock pull <config> comfyui` copies it into the repo (real ssh/rsync) and `lock show` says current" (`lock` isn't on the allowlist)
+manual = "Confirm the lock pull in s4-manager-ui ran: `git status --short` in ~/workspace/cloudgpu lists src/cloudgpu/remote/locks/arm64/comfyui.txt and ai-toolkit.txt, and `cloudgpu lock show` says current for both."
+
+# --- 5. End the GH200 boot: the runner's teardown, `down -y --skip-sync`, p46 kept.
+
+[vars]
+# Version 1 step 3's prompt (four 512px images, 300 steps: about a minute of GPU work per prompt).
+P46_PROMPT = '{"prompt": {"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "v1-5-pruned-emaonly-fp16.safetensors"}}, "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "a red bicycle leaning on a brick wall", "clip": ["1", 1]}}, "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["1", 1]}}, "4": {"class_type": "EmptyLatentImage", "inputs": {"width": 512, "height": 512, "batch_size": 4}}, "5": {"class_type": "KSampler", "inputs": {"seed": 1, "steps": 300, "cfg": 7.0, "sampler_name": "euler", "scheduler": "normal", "denoise": 1.0, "model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0], "latent_image": ["4", 0]}}, "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["1", 2]}}, "7": {"class_type": "SaveImage", "inputs": {"images": ["6", 0], "filename_prefix": "p46"}}}}'

@@ -1,0 +1,72 @@
+# Phase 4/6 session v2 (see phase46-v2a.toml's top comment for cost, capacity and what to prepare).
+# Part d of e: version 1 sections 11-12, GH200 from a fresh `init` config (~60-75 min GH200, ~30-45 min
+# of it s12's model downloads, ~$1-1.50). Needs: part c run (its guard terminated the instance; p46 kept,
+# its guard.log holding the ceiling line), no instance up, and by hand first (`init` is never a session step):
+#   cd ~/.otto/runs/16/artifacts && cloudgpu init --config p46init --ssh-key mini --gpu gh200 --filesystem p46
+#   grep -n "auto_terminate_hours\|idle_terminate" configs/p46init.toml
+# want: init says "Billing cap: instances self-terminate 8h...", the file has `auto_terminate_hours = 8`
+# uncommented and `# idle_terminate_minutes = 30` commented (6.3; recorded by s11-init-config below).
+# Teardown: `down -y --skip-sync`, p46 kept for part e.
+#   cloudgpu check --dry-run sessions/phase46-v2d.toml; cloudgpu check sessions/phase46-v2d.toml
+name = "phase46-v2d"
+config = "/Users/joshuahill/.otto/runs/16/artifacts/configs/p46init.toml"
+profiles = ["/Users/joshuahill/.otto/runs/16/artifacts/v2-probe46", "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk"]
+teardown = { delete_filesystem = false }
+
+# --- 11. GH200 again from a fresh `init` config: 8h cap, nothing rebuilt (6.3, 4.1, 4.2) -----------------
+
+[[step]]
+id = "s11-init-config"
+# 6.3 "a config freshly made by `cloudgpu init --config <name> --ssh-key <key>` has `auto_terminate_hours = 8`" (`init` is never a session step)
+manual = "Before the session (top comment): `init` printed \"Billing cap: instances self-terminate 8h...\", and configs/p46init.toml has `auto_terminate_hours = 8` uncommented and `# idle_terminate_minutes = 30` commented. Send the grep output."
+
+[[step]]
+id = "s11-up"
+# 6.3 "its `up` arms the guard with the 8h cap"
+# 4.1 "Then back on a GH200, `up` rebuilds nothing"
+local = ["up"]
+want = { exit = 0, output = ['Arming auto-terminate \(8h\)', 'Venv already exists.*comfyui|comfyui.*Venv already exists', 'Venv already exists.*ai-toolkit|ai-toolkit.*Venv already exists'], absent = ['Creating venv', 'sealed', 'Moved ', 'from its package lock', 'Traceback'] }
+timeout = "45m"
+stop_on_fail = true
+
+[[step]]
+id = "s11-status-pins"
+# 4.2 "a second `up` changes no commit" (pinned = installed, the same commits as part a's s2-status-pins)
+local = ["status"]
+want = { exit = 0, output = ['Pinned commits', '\bmatch\b'], absent = ['mismatch', 'differs', 'Traceback'] }
+timeout = "3m"
+
+[[step]]
+id = "s11-guard-state"
+# 6.3 "its `up` arms the guard with the 8h cap"; 6.2 "(c) ... guard.log naming the ceiling" (part c's line kept on p46)
+# 4.1 "Then back on a GH200" (aarch64)
+remote = '''
+sudo python3 -c "import json; c=json.load(open('/etc/cloudgpu/autoterminate.json')); print('hours', c['hours'], 'idle', c['idle_terminate_minutes'])"
+cat {persistent_dir}/cloudgpu/guard.log; uname -m
+'''
+want = { output = ['^hours 8(\.0)? idle 0(\.0)?$', 'hard ceiling reached; final sync no sync installed', '^aarch64$'] }
+timeout = "2m"
+
+# --- 12. The user's profiles' custom nodes (4.4, 4.2) ----------------------------------------------------
+
+[[step]]
+id = "s12-up-profiles"
+# 4.4 "krea2 and qwen-image provision their custom nodes and they load (your nodes still work)"
+# 4.2 "the profiles' vendored comfylib copies are older ... watch for node requirements skipped or \"dubious ownership\" there, and for a large node's full clone finishing in time"
+# 4.3 "Note: profiles krea2/qwen-image vendor an older comfylib, so their nodes get no constraint."
+local = ["up", "-P", "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe46,/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk,qwen-image,krea2"]
+want = { exit = 0, output = ['comfyui-krea2edit', 'ComfyUI_QwenVL_PromptCaption'], absent = ['dubious ownership', 'Traceback'] }
+timeout = "75m"
+stop_on_fail = true
+
+[[step]]
+id = "s12-nodes-load"
+# 4.4 "krea2 and qwen-image provision their custom nodes and they load"
+remote = "sudo journalctl -u comfyui --no-pager | grep -i -A30 'import times for custom nodes' | tail -30; sudo journalctl -u comfyui --no-pager | grep -i 'import failed' || true"
+want = { output = ['comfyui-krea2edit', 'ComfyUI_QwenVL_PromptCaption'], absent = ['(?i)IMPORT FAILED'] }
+timeout = "3m"
+
+[[step]]
+id = "s12-requirements"
+# 4.2 "watch for node requirements skipped" (whether they installed or were skipped is for a person to read)
+manual = "Read s12-up-profiles' transcript: say whether comfyui-krea2edit's and ComfyUI_QwenVL_PromptCaption's requirements installed or were skipped (their vendored comfylib gives no lock constraint)."
