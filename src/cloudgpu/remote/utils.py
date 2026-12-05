@@ -72,6 +72,9 @@ def run(
 # cloudgpu-app can't plant one: it can't write a sealed venv, and one it can write isn't sealed.
 SEALED_MARKER = ".cloudgpu-sealed"
 LEGACY_SHARED_MARKER = ".cloudgpu-app-shared"  # what earlier versions left on a shared venv
+# The pip guard seal_venv puts in each site-packages (4.4 part 3, see pip_guard.py).
+PIP_GUARD_MODULE = "_cloudgpu_pip_guard.py"
+PIP_GUARD_PTH = "cloudgpu-pip-guard.pth"
 
 
 class UnsafePipInput(RuntimeError):
@@ -96,8 +99,8 @@ def _owned_not_shared(path: str, *, directory: bool) -> bool:
 
 def is_sealed(venv_dir: str) -> bool:
     """Whether ``venv_dir`` is sealed: an installer-owned marker in an installer-owned venv whose
-    top, bin and site-packages dirs nobody else can write, and no marker of an earlier shared
-    venv. A few lstats, so a quick `up` (3.9) keeps a sealed venv without walking it."""
+    top, bin and site-packages dirs nobody else can write, the installer's pip guard and its
+    .pth in each site-packages, and no marker of an earlier shared venv. A few lstats, so a quick `up` (3.9) keeps a sealed venv without walking it."""
     if os.path.lexists(os.path.join(venv_dir, LEGACY_SHARED_MARKER)):
         return False
     if not _owned_not_shared(os.path.join(venv_dir, SEALED_MARKER), directory=False):
@@ -110,8 +113,14 @@ def is_sealed(venv_dir: str) -> bool:
             dirs.append(os.path.join(lib, name, "site-packages"))
     except OSError:
         pass
-    return all(_owned_not_shared(d, directory=True) for d in dirs if os.path.lexists(d)
-               or d in (venv_dir,))
+    if not all(_owned_not_shared(d, directory=True) for d in dirs if os.path.lexists(d)
+               or d in (venv_dir,)):
+        return False
+    # Sealed before part 3 (no pip guard), or a guard that isn't the installer's: not sealed,
+    # so it is rebuilt and ComfyUI-Manager's installs there get the provisioning message.
+    return all(_owned_not_shared(os.path.join(d, name), directory=False)
+               for d in dirs if d.endswith("site-packages") and os.path.lexists(d)
+               for name in (PIP_GUARD_MODULE, PIP_GUARD_PTH))
 
 
 _FILE_OPTIONS = ("-r", "--requirement", "-c", "--constraint")

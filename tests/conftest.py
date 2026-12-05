@@ -99,6 +99,21 @@ def seal_test_venv(venv):
         os.chmod(root, 0o755)
     Path(venv, SEALED_MARKER).write_text("")
     os.chmod(os.path.join(venv, SEALED_MARKER), 0o644)
+    write_test_pip_guard(venv)
+
+
+def write_test_pip_guard(venv):
+    """Put the pip guard and its .pth (4.4 part 3) in each site-packages of a fixture venv, 0644,
+    as seal_venv does; a venv without them isn't sealed."""
+    import glob
+    import os
+    from pathlib import Path
+    from cloudgpu.remote.utils import PIP_GUARD_MODULE, PIP_GUARD_PTH
+    for site in glob.glob(os.path.join(str(venv), "lib", "python*", "site-packages")):
+        for name, text in ((PIP_GUARD_MODULE, "# test pip guard\n"),
+                           (PIP_GUARD_PTH, "import _cloudgpu_pip_guard\n")):
+            Path(site, name).write_text(text)
+            os.chmod(os.path.join(site, name), 0o644)
 
 
 @pytest.fixture

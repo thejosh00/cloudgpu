@@ -78,6 +78,8 @@ def _seal(venv):
         os.chmod(root, 0o755)
     Path(venv, SEALED_MARKER).write_text("")
     os.chmod(os.path.join(venv, SEALED_MARKER), 0o644)
+    from tests.conftest import write_test_pip_guard
+    write_test_pip_guard(venv)
 
 
 def _mark(*trees):

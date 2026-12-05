@@ -23,15 +23,19 @@ finished) gives the group read/write on the app's dirs, with setgid dirs so new 
 
 from __future__ import annotations
 
+import glob
 import os
 import pwd
 import stat
+import tempfile
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 from .frozen import resolve_as_app, write_frozen
 from .run_as_app import app_step
-from .utils import (APP_USER, LEGACY_SHARED_MARKER, SEALED_MARKER, is_sealed, log, pip_install,
+from .utils import (APP_USER, LEGACY_SHARED_MARKER, PIP_GUARD_MODULE, PIP_GUARD_PTH,
+                    SEALED_MARKER, is_sealed, log, pip_install,
                     run, torch_index_url)
 
 
@@ -57,6 +61,7 @@ User={APP_USER}
 Group={APP_USER}
 UMask=0002
 Environment=HOME={APP_HOME}
+Environment=PYTHONNOUSERSITE=1
 WorkingDirectory={spec['workdir']}
 ExecStart={spec['exec_start']}
 Restart=always
@@ -160,8 +165,35 @@ def seal_venv(venv_dir: str, *, run: Callable[..., Any] | None = None) -> None:
     run(["sudo", "chmod", "-R", "go-w,a+rX", venv_dir])
     run(["sudo", "find", venv_dir, "-type", "d", "-exec", "chmod", "g-s", "{}", "+"])
     run(["sudo", "rm", "-f", os.path.join(venv_dir, SHARED_MARKER)])
+    install_pip_guard(venv_dir, owner=user.pw_name, group=group, run=run)
     run(["sudo", "install", "-m", "644", "-o", user.pw_name, "-g", group, "/dev/null",
          os.path.join(venv_dir, SEALED_MARKER)])
+
+
+def install_pip_guard(venv_dir: str, *, owner: str, group: str,
+                      run: Callable[..., Any]) -> None:
+    """Put the pip guard (pip_guard.py) and its .pth in each site-packages of ``venv_dir``, owned
+    by the installer, 0644 (4.4 part 3).
+
+    In the sealed venv a `pip install` by cloudgpu-app (ComfyUI-Manager installing a node's
+    requirements) then stops with a message pointing at provisioning, rather than failing on a
+    permission error or falling back to ``--user``. Written from private temp files by
+    ``install``, which replaces a symlink rather than following it.
+    """
+    sources = {
+        PIP_GUARD_MODULE: Path(__file__).with_name("pip_guard.py").read_text(),
+        PIP_GUARD_PTH: "import _cloudgpu_pip_guard\n",
+    }
+    for site in sorted(glob.glob(os.path.join(venv_dir, "lib", "python*", "site-packages"))):
+        for name, text in sources.items():
+            fd, tmp = tempfile.mkstemp(prefix="cloudgpu-pip-guard.")
+            try:
+                with os.fdopen(fd, "w") as f:
+                    f.write(text)
+                run(["sudo", "install", "-m", "644", "-o", owner, "-g", group, tmp,
+                     os.path.join(site, name)])
+            finally:
+                os.unlink(tmp)
 
 
 def discard_unsealed_venv(venv_dir: str, *, wipe: Callable[[str], None] | None = None) -> bool:

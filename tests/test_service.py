@@ -113,7 +113,10 @@ class TestSandboxedAppUnit:
 
     def test_home_is_owned_app_dir_not_ubuntu(self, tmp_path):
         _, unit = self._comfyui_unit(tmp_path)
-        assert self._directive(unit, "Environment") == f"HOME={service.APP_HOME}"
+        env = [line.split("=", 1)[1] for line in unit.splitlines()
+               if line.startswith("Environment=")]
+        # 4.4 part 3 adds PYTHONNOUSERSITE=1; HOME is still set exactly once.
+        assert [e for e in env if e.startswith("HOME=")] == [f"HOME={service.APP_HOME}"]
 
     def test_every_installed_app_gets_the_sandbox(self, tmp_path):
         from cloudgpu.remote.apps.aitoolkit import AIToolkitInstaller

@@ -74,7 +74,16 @@ sealed, owned by `ubuntu` and read-only to `cloudgpu-app` (a `.cloudgpu-sealed` 
 `ubuntu` in a venv only `ubuntu` can write, marks one done); a venv an earlier version shared is
 rebuilt on the next `up`. Packages go into a venv as `ubuntu`, only from the package lock or from
 a `name==version` list `cloudgpu-app` resolved from a requirements file without installing
-(so ComfyUI-Manager can't install packages at runtime). cloudgpu's own
+(so ComfyUI-Manager can't install packages at runtime). When it tries, it fails clearly: a pip
+guard sealed into the venv (`_cloudgpu_pip_guard.py` + `cloudgpu-pip-guard.pth`) stops any
+`pip install` by a user who can't write the venv, `--user`/`--target`/`--prefix` included, with
+"cloudgpu: this venv is read-only to cloudgpu-app. Packages go in through provisioning: add
+custom_node(...) to your profile and run `cloudgpu up`." (`--dry-run` and `pip freeze` still
+work), and the services run with `PYTHONNOUSERSITE=1`, so nothing installed with `--user` is ever
+imported. Known limit: Manager clones a node into `custom_nodes` before installing its
+requirements and leaves it there when they're refused; a node with no new requirements still
+installs through Manager (Manager's `security_level=strong` would block that too, and model
+installs, without naming provisioning, so it isn't used). cloudgpu's own
 checks of an app venv (`status`, install, recover) run its Python as `cloudgpu-app` too, never
 as `ubuntu`. Before install or recovery has created that user, `status` shows the app as
 `unverified` rather than running anything.

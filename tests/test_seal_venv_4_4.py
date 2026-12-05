@@ -23,6 +23,7 @@ import pytest
 
 from cloudgpu.remote import locks, service, utils
 from cloudgpu.remote.run_as_app import APP_USER
+from tests.conftest import write_test_pip_guard
 
 
 def sealed_venv(root: Path) -> Path:
@@ -35,6 +36,7 @@ def sealed_venv(root: Path) -> Path:
               venv / "lib" / "python3.10" / "site-packages"):
         os.chmod(p, 0o755)
     os.chmod(venv / utils.SEALED_MARKER, 0o644)
+    write_test_pip_guard(venv)  # part 3: no guard, no seal
     return venv
 
 
