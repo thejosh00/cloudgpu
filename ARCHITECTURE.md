@@ -1,6 +1,6 @@
 # cloudgpu — architecture
 
-Last checked against: `3db8bad` on 2026-12-05 (gpu-check-runner M2 added wait/poll/interrupt/probe steps; branch not yet landed)
+Last checked against: `ac72145` on 2026-12-05 (gpu-check-runner M2 added wait/poll/interrupt/probe steps and the phase3-v6 fake run; branch not yet landed)
 
 ## Purpose and boundaries
 
@@ -165,7 +165,7 @@ Rung 2 on the verifiability ladder (~/workspace/architect/VISION.md), for the lo
 with `ssh`/`rsync` shims, and drives the real `cloudgpu up` in a subprocess. The one-command
 scripted run below drives `up` and then `down`, and reports that the fake has no live instance
 left. The fake can also accept a terminate and keep the instance (`terminate_takes=False`), which
-is how I27 is tested. The ssh shim parses ssh's options properly (it used to skip two words at a time and lose the host after `-L spec -N`) and serves each `-L lport:localhost:rport` as a forward to this machine's rport, so `forward` and the check runner's `probe` run against a local HTTP server. Nothing runs the remote half against a real instance,
+is how I27 is tested. The ssh shim parses ssh's options properly (it used to skip two words at a time and lose the host after `-L spec -N`) and serves each `-L lport:localhost:rport` as a forward to this machine's rport, so `forward` and the check runner's `probe` run against a local HTTP server. `tests/test_check_runner.py::test_phase3_v6_runs_against_the_fake` runs the real `sessions/phase3-v6.toml` this way, in-process on a fake clock, with test-only stand-ins for `sudo`/`systemctl`/`journalctl`/`ls` first on PATH (the `sudo` stub runs nothing that names a path outside the sandbox). Nothing runs the remote half against a real instance,
 and there's no evidence script (rung 3).
 
 ```bash
