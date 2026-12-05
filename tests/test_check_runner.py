@@ -869,7 +869,13 @@ def test_phase3_v6_runs_against_the_fake(tmp_path, monkeypatch):
         }.items():
             monkeypatch.setenv(k, v)
         lines: list[str] = []
-        with _App(8188), _App(8675):  # the apps, on their own ports (the shim forwards to this machine)
+        # The apps, on free ports rather than the session's 8188/8675 (the shim forwards to this
+        # machine, where a dev box may be running ComfyUI): each probe is pointed at its stand-in.
+        with _App() as comfy, _App() as toolkit:
+            moved = {8188: comfy.port, 8675: toolkit.port}
+            s = dataclasses.replace(s, steps=[
+                dataclasses.replace(st, probe={**st.probe, "port": moved[st.probe["port"]]}) if st.probe else st
+                for st in s.steps])
             rc = runner.run(s, out, echo=lambda t="", err=False: lines.append(t), clock=clock)
     verdict = json.loads((out / "verdict.json").read_text())
     print("\n".join(lines))
