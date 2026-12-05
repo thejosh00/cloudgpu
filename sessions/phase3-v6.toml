@@ -1,0 +1,212 @@
+# Phase 3 on a real instance, session v6: v5 (~/.otto/runs/16/artifacts/phase3-session.md) as a
+# `cloudgpu check` session (gpu-check-runner M2). Step ids carry v5's section numbers (s1-, s2-, ...).
+#   cloudgpu check --dry-run sessions/phase3-v6.toml   # spends nothing
+#   cloudgpu check sessions/phase3-v6.toml             # ~2 h, mostly waiting; ~$4-6; always tears down
+# Teardown is v5's step 9: `down -y --skip-sync --delete-filesystem` (3.12), so its transcript is that check.
+#
+# Before running (by hand, as v5's step 0 did; the runner never deletes a filesystem as a step):
+#   - `sync-v6.toml` beside v5's configs: a copy of sync-v5.toml on a NEW filesystem and a NEW, empty prefix
+#     (v5 used v2sync5 / v2probe-v5, which now hold v5's files, so "0 restored" can't show there again).
+#   - No leftover v2sync* filesystem billing (`cloudgpu lambda filesystems`; delete it by hand if so).
+# Browser and B2-console checks are `manual`: the verdict lists them as not run, with what to look at.
+name = "phase3-v6"
+config = "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-cfg/sync-v6.toml"
+profiles = ["/Users/joshuahill/.otto/runs/16/artifacts/v2-probe", "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk"]
+teardown = { delete_filesystem = true }
+
+# --- 0. Before anything launches -----------------------------------------------------------------
+
+[[step]]
+id = "s0-filesystems"
+local = ["lambda", "filesystems"]
+want = { exit = 0 }
+timeout = "2m"
+
+[[step]]
+id = "s0-no-instance"
+local = ["status"]
+want = { absent = ['Traceback'] }
+timeout = "2m"
+
+[[step]]
+id = "s0-b2-empty-prefix"
+manual = "B2 console: the bucket has no folder for sync-v6's prefix; v2probe-v4/ still holds p3-probe.txt files. Note B2's class C transaction count and the time (s6 needs it)."
+
+# --- 1. A fresh filesystem, an empty prefix, both apps (3.13) -------------------------------------
+
+[[step]]
+id = "s1-up"
+local = ["up"]
+want = { exit = 0, output = ['Setting up sync to ', '0 restored, 5 with nothing in the bucket', 'Sync timer running\.'], absent = ['Traceback'] }
+timeout = "60m"
+stop_on_fail = true
+
+[[step]]
+id = "s1-probe-comfyui"
+probe = { port = 8188, path = "/", status = 200 }
+timeout = "3m"
+
+[[step]]
+id = "s1-probe-ai-toolkit"
+probe = { port = 8675, path = "/", status = 200 }
+timeout = "3m"
+
+[[step]]
+id = "s1-browser-use"
+manual = "Browser (cloudgpu forward -C <config>): in ComfyUI generate one image and save a workflow; in ai-toolkit upload a small dataset. Then rerun s1-restore-entry..s1-markers' commands by hand if the survey should include them (the runner runs them right after the probes, before any browser use)."
+
+[[step]]
+id = "s1-restore-entry"
+remote = "sudo grep -A3 restore {persistent_dir}/cloudgpu/state.json"
+want = { exit = 0, output = ['restore'] }
+timeout = "2m"
+
+[[step]]
+id = "s1-path-survey"
+remote = '''
+D={persistent_dir}
+find $D/apps -newer $D/cloudgpu/state.json -type f -not -path '*/venv*' -not -path '*/custom_nodes/*' -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/__pycache__/*' 2>/dev/null | sed "s#^$D/##" | sort > /tmp/new.txt
+wc -l < /tmp/new.txt; awk -F/ '{print $1"/"$2"/"$3}' /tmp/new.txt | sort | uniq -c
+grep -v -e '^apps/comfyui/user/default/ComfyUI-Manager' /tmp/new.txt | head -80 || true
+'''
+want = { exit = 0 }
+timeout = "5m"
+
+[[step]]
+id = "s1-markers"
+remote = "D={persistent_dir}; ls -la $D/apps/*/.cloudgpu-app-shared $D/apps/*/venv/.cloudgpu-app-shared $D/venvs/*/.cloudgpu-app-shared 2>&1"
+want = { output = ['root\s+root\s.*apps/comfyui/', 'venvs/comfyui/\.cloudgpu-app-shared'], absent = ['No such file'] }
+timeout = "2m"
+
+# --- 2. Files reach the bucket, deletions don't, a file symlink isn't followed ----------------------
+
+[[step]]
+id = "s2-plant-and-sync"
+remote = '''
+D={persistent_dir}
+for p in apps/comfyui/output apps/comfyui/input apps/comfyui/user apps/ai-toolkit/datasets apps/ai-toolkit/output; do
+  sudo -u cloudgpu-app mkdir -p $D/$p; echo "$p $(date)" | sudo -u cloudgpu-app tee $D/$p/p5-probe.txt; done
+sudo -u cloudgpu-app ln -s /etc/hostname $D/apps/comfyui/output/link
+sudo systemctl start cloudgpu-datasync.service; sudo journalctl -u cloudgpu-datasync --no-pager | grep -i 'sync ok\|skip\|fail' | tail -5
+'''
+want = { output = ['(?i)sync ok'] }
+timeout = "15m"
+
+[[step]]
+id = "s2-b2-probes-no-link"
+manual = "B2 console: p5-probe.txt in all five paths under the v6 prefix, and no `link` (nor a file holding the hostname) under apps/comfyui/output/."
+
+[[step]]
+id = "s2-delete-and-sync"
+remote = "D={persistent_dir}; sudo rm $D/apps/*/*/p5-probe.txt $D/apps/comfyui/output/link; sudo systemctl start cloudgpu-datasync.service"
+want = { exit = 0, file_absent = ['{persistent_dir}/apps/comfyui/output/link'] }
+timeout = "15m"
+
+[[step]]
+id = "s2-b2-deletions-kept"
+manual = "B2 console, refreshed: all five p5-probe.txt are still in the bucket (deletions don't propagate)."
+
+# --- 3. The stale-sync warning starts ------------------------------------------------------------
+
+[[step]]
+id = "s3-stop-timer"
+remote = "sudo systemctl stop cloudgpu-datasync.timer; date"
+want = { exit = 0 }
+timeout = "2m"
+
+[[step]]
+id = "s3-status-inactive"
+local = ["status"]
+want = { output = ['The sync timer is not active'], absent = ['Traceback'] }
+timeout = "3m"
+
+# --- 4. Wait 16 minutes (nothing touches the instance) ---------------------------------------------
+
+[[step]]
+id = "s4-quiet"
+wait = "16m"
+
+[[step]]
+id = "s4-status-old"
+local = ["status"]
+want = { output = ['The sync timer is not active, so nothing more is uploaded; the last successful\s+sync was (1[5-9]|[2-9]\d) min'], absent = ['Traceback'] }
+timeout = "3m"
+
+# --- 5. A restore from a prefix that holds files (3.13) ---------------------------------------------
+
+[[step]]
+id = "s5-restore-from-v4-prefix"
+manual = "NOT EXPRESSIBLE in one session: v5 switches the config to sync-from4 (`use from4`) for this `up`, and a session runs against one config only (I33). Run by hand, or as its own session on a from4 config: up wants 'Restoring from ...v2probe-v4' with some paths restored; p3-probe.txt files present; timer active."
+
+[[step]]
+id = "s5-up-again"
+local = ["up"]
+want = { exit = 0, output = ['already restored', 'nothing downloaded'], absent = ['Traceback'] }
+timeout = "30m"
+
+[[step]]
+id = "s5-timer-active"
+remote = "systemctl is-active cloudgpu-datasync.timer"
+want = { output = ['^active$'] }
+timeout = "2m"
+
+# --- 6. Listing calls after an hour (B2 console) ----------------------------------------------------
+
+[[step]]
+id = "s6-b2-class-c"
+manual = "B2 console, about an hour after s0-b2-empty-prefix's reading: class C count and time. Send both readings and both times (estimate ~240/h at the 5-minute interval)."
+
+# --- 7. The guard with a broken key (~10 minutes waiting) ---------------------------------------------
+
+[[step]]
+id = "s7-guard-file"
+remote = "echo \"guard $(date)\" | sudo -u cloudgpu-app tee {persistent_dir}/apps/comfyui/output/guard.txt"
+want = { exit = 0 }
+timeout = "2m"
+
+[[step]]
+id = "s7-break-key"
+remote = "sudo mv /etc/cloudgpu/rclone.conf /etc/cloudgpu/rclone.conf.off"
+want = { exit = 0, file_absent = ['/etc/cloudgpu/rclone.conf'] }
+timeout = "2m"
+
+[[step]]
+id = "s7-arm"
+local = ["autoterminate", "0.1"]
+want = { exit = 0 }
+timeout = "3m"
+
+[[step]]
+id = "s7-gone"
+# Lambda may list a terminated instance for a while: "gone" is "no longer booting/active".
+poll = { local = ["lambda", "instances"], every = "2m", until = { absent = ['{instance_id}\W+(booting|active|unhealthy)'] }, within = "20m" }
+timeout = "3m"
+
+# --- 8. `status` against the gone host, then boot again (3.8, 3.5) ------------------------------------
+
+[[step]]
+id = "s8-status-gone-host"
+local = ["status"]
+want = { exit = "nonzero", output = ['may be gone'], absent = ['Traceback'] }
+timeout = "3m"
+
+[[step]]
+id = "s8-up-again"
+local = ["up"]
+want = { exit = 0, output = ['already restored', 'nothing downloaded', 'Sync timer running\.'], absent = ['Traceback'] }
+timeout = "60m"
+stop_on_fail = true
+
+[[step]]
+id = "s8-guard-log"
+remote = "cat {persistent_dir}/cloudgpu/guard.log; ls -la {persistent_dir}/cloudgpu/guard.log"
+want = { output = ['failed: ', 'root\s+root\s.*guard\.log'] }
+timeout = "2m"
+
+# --- 9. Deleting the filesystem in one go (3.12): the runner's teardown, `down -y --skip-sync --delete-filesystem`.
+
+# --- 10. Tidy up ------------------------------------------------------------------------------------
+
+[[step]]
+id = "s10-b2-tidy"
+manual = "B2 console: delete the test prefixes (v2probe*), or the bucket and key, if you don't want to keep them."

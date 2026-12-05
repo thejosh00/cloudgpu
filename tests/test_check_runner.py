@@ -709,3 +709,15 @@ def test_probe_fails_on_the_wrong_status_and_still_kills_the_tunnel(tmp_path):
     assert result.returncode == 1
     assert st["status"] == "fail" and st["reason"] == "got HTTP 404, wanted 200", st  # retried until the timeout
     assert pidfile.exists() and not _tunnel_alive(pidfile)
+
+
+def test_phase3_v6_session_parses_and_dry_runs_clean():
+    from cloudgpu.check import runner
+
+    path = Path(__file__).parent.parent / "sessions" / "phase3-v6.toml"
+    s = session_mod.load(path)
+    lines: list[str] = []
+    assert runner.dry_run(s, echo=lambda t="", err=False: lines.append(t)) == 0, lines
+    kinds = {st.kind for st in s.steps}
+    assert {"local", "remote", "manual", "wait", "poll", "probe"} <= kinds
+    assert s.delete_filesystem is True  # v5's step 9 (3.12) is the teardown
