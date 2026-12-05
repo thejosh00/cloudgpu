@@ -222,8 +222,8 @@ them into one session, so the person pays for as few instances as possible. Hand
   passes if the line holds. A step ends when its `want` is decided; `wait`, `poll`, `interrupt` and `probe`
   cover the timed and HTTP checks.
 - A comment above each step naming the line(s) it proves, by item number and the line's opening words
-  (`# 3.8 "status -C $C against a recorded host that is gone"`). That comment is how you tick from the
-  verdict later, so a step without one proves nothing.
+  (`# 3.8 "status -C $C against a recorded host that is gone"`), and one at the top for what the teardown
+  proves. Those comments are how you tick from the verdict later, so a step without one proves nothing.
 - Only what needs a person's eyes (a browser, a provider's console) is a `manual` step, saying exactly what
   to look at.
 - The comment block at the top says what to prepare by hand first (a new filesystem, a config), how long it
@@ -252,12 +252,15 @@ and for each `manual` step, what they saw. Nothing else to type or paste.
 2. `teardown.ok` is true. If it is false, before anything else, tell them at a gate what may still bill
    (`teardown.still_billing`) and that it's theirs to stop.
 3. For each line in `instance-checks.md` a step's comment names, by the status of every step naming it:
-   - all `pass`: open each step's transcript, confirm it shows what the line says, and mark it `[x]`,
+   - all `pass`: open each step's transcript, confirm it shows everything the line says, and mark it `[x]`,
      citing the run directory and each transcript path:
-     `[x] (<date>, <run dir>: transcripts/26-s7-gone.txt) …`;
+     `[x] (<date>, <run dir>: transcripts/26-s7-gone.txt) …`. If it doesn't show all of it, leave it `[ ]`
+     saying what's missing, and cover that in the next session;
    - any `fail`: mark it `[!]` with the step, its `reason` and the transcript path;
    - any `not-run`: leave it `[ ]`, adding "NOT reached <date>, <run dir>" and the `reason`;
-   - a `manual` step: tick it only from what they told you they saw, quoted, as before.
+   - a `manual` step: tick it only from what they told you they saw, quoted, as before. A line that also
+     has a `manual` step waits for that answer, however its other steps went.
+   The teardown is a step too: a line about `down` names `teardown` and cites `transcripts/teardown.txt`.
    A line no step names stays as it is: this session didn't test it.
 
 **A failed step** is fixed in the session file, never re-explained in prose. If the transcript shows the
