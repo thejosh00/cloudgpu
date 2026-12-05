@@ -643,3 +643,69 @@ def test_ssh_shim_parses_forwards_L_spec_N_host(tmp_path):
     assert call["host"] == "ubuntu@192.0.2.1", call
     assert call["command"] == ""
     assert call["forwards"] == ["8188:localhost:8188"]
+
+
+class _App:
+    """A local HTTP server standing in for the app on the instance (the shim forwards to this machine)."""
+
+    def __enter__(self):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                code = 200 if self.path == "/" else 404
+                self.send_response(code)
+                self.end_headers()
+                self.wfile.write(b"<title>ComfyUI</title>" if code == 200 else b"nope")
+
+            def log_message(self, *a):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+
+
+def _tunnel_alive(pidfile: Path) -> bool:
+    import os
+
+    try:
+        os.kill(int(pidfile.read_text()), 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _probe_session(port, path="/", status=200, output="ComfyUI", timeout="20s"):
+    return (f'name = "t"\nconfig = "box"\n[[step]]\nid = "up"\nlocal = ["up"]\nstop_on_fail = true\ntimeout = "2m"\n'
+            f'[[step]]\nid = "app"\nprobe = {{ port = {port}, path = "{path}", status = {status} }}\n'
+            f"want = {{ output = ['{output}'] }}\ntimeout = \"{timeout}\"\n")
+
+
+def test_probe_gets_the_wanted_status_through_forward_and_kills_the_tunnel(tmp_path):
+    pidfile = tmp_path / "tunnel.pid"
+    with FakeLambda() as fake, _App() as app:
+        result = _check(fake, tmp_path, _probe_session(app.port), shim_env={"FAKE_SHIM_FORWARD_PIDFILE": str(pidfile)},
+                        timeout=120)
+    st = _verdict(tmp_path)["steps"][1]
+    assert st["status"] == "pass", (st, (tmp_path / "out" / "transcripts" / "02-app.txt").read_text())
+    assert result.returncode == 0, result.output
+    assert pidfile.exists() and not _tunnel_alive(pidfile)
+    forwards = [c for c in result.shim_calls if c.get("forwards")]
+    assert forwards and forwards[0]["forwards"][0].endswith(f":localhost:{app.port}")
+
+
+def test_probe_fails_on_the_wrong_status_and_still_kills_the_tunnel(tmp_path):
+    pidfile = tmp_path / "tunnel.pid"
+    with FakeLambda() as fake, _App() as app:
+        result = _check(fake, tmp_path, _probe_session(app.port, path="/missing", status=200, output="x", timeout="4s"),
+                        shim_env={"FAKE_SHIM_FORWARD_PIDFILE": str(pidfile)}, timeout=120)
+    st = _verdict(tmp_path)["steps"][1]
+    assert result.returncode == 1
+    assert st["status"] == "fail" and st["reason"] == "got HTTP 404, wanted 200", st  # retried until the timeout
+    assert pidfile.exists() and not _tunnel_alive(pidfile)

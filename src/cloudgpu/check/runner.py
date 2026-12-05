@@ -57,6 +57,8 @@ def _shown(step: Step) -> str:
         return "cloudgpu " + shlex.join(step.local or [])
     if step.kind == "wait":
         return f"wait {step.wait:.0f}s"
+    if step.kind == "probe" and step.probe:
+        return f"GET http://localhost{step.probe['path']} through cloudgpu forward -p {step.probe['port']}"
     if step.kind == "interrupt":
         return f"cloudgpu {shlex.join(step.local or [])}, Ctrl-C after {step.after or 0:.0f}s"
     if step.kind == "poll" and step.poll:
@@ -248,7 +250,75 @@ def run_step(step: Step, session: Session, transport, env_vars: dict[str, str],
         return Outcome("pass", "", None, started=started, ended=_now()), _shown(step), ""
     if step.kind == "poll" and step.poll:
         return _poll(step, session, transport, env_vars, clock)
+    if step.kind == "probe":
+        return _probe(step, session, clock)
     return _once(step, session, transport, env_vars, clock)
+
+
+def _free_port() -> int:
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _probe(step: Step, session: Session, clock: Clock) -> tuple[Outcome, str, str]:
+    """GET http://localhost:<local port><path> through `cloudgpu forward` single-port mode, retrying until the
+    wanted status or the step's timeout. The tunnel is always killed, whatever happens."""
+    import urllib.error
+    import urllib.request
+
+    assert step.probe is not None
+    started = clock.now()
+    port, path, want_status = step.probe["port"], step.probe["path"], step.probe["status"]
+    lport = step.probe.get("local_port") or _free_port()
+    argv = ["forward", "-C", session.config, "-p", str(port), "--local-port", str(lport)]
+    shown = f"cloudgpu {shlex.join(argv)}; GET http://localhost:{lport}{path}"
+    # Its own process group, so killing it takes its ssh child (the tunnel) too.
+    proc = subprocess.Popen(_cli_argv(argv), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            start_new_session=True)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # localhost: never via a proxy
+    status, body, last_error = None, "", ""
+    deadline = time.monotonic() + step.timeout
+    try:
+        while time.monotonic() < deadline and proc.poll() is None:
+            try:
+                with opener.open(f"http://127.0.0.1:{lport}{path}", timeout=10) as resp:
+                    status, body = resp.status, resp.read(4096).decode(errors="replace")
+            except urllib.error.HTTPError as e:
+                status, body = e.code, e.read(4096).decode(errors="replace")
+            except (urllib.error.URLError, OSError) as e:
+                last_error = str(e)
+                time.sleep(0.5)
+                continue
+            if status == want_status:
+                break
+            time.sleep(0.5)
+    finally:
+        forward_output = _kill_tunnel(proc)
+    output = (f"HTTP {status}\n{body}" if status is not None else f"no answer: {last_error}") + \
+        f"\n--- forward (killed) ---\n{forward_output}"
+    if status != want_status:
+        why = (f"got HTTP {status}, wanted {want_status}" if status is not None else
+               f"no answer from localhost:{lport} within {step.timeout:.0f}s ({last_error or 'forward exited'})")
+        return Outcome("fail", why, None, started=started, ended=clock.now()), shown, output
+    ok, why = check_want(replace(step, want=replace(step.want, exit=0)), 0, f"HTTP {status}\n{body}")
+    return Outcome("pass" if ok else "fail", why, None, started=started, ended=clock.now()), shown, output
+
+
+def _kill_tunnel(proc: subprocess.Popen) -> str:
+    """Stop `forward` and its ssh child: SIGTERM to the group, then SIGKILL. Returns what it printed."""
+    for sig, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            return proc.communicate(timeout=wait)[0] or ""
+        except subprocess.TimeoutExpired:
+            continue
+    return ""
 
 
 def _poll(step: Step, session: Session, transport, env_vars: dict[str, str], clock: Clock) -> tuple[Outcome, str, str]:
@@ -578,7 +648,8 @@ def dry_run(session: Session, echo=click.echo) -> int:
                 "manual": lambda: f"by hand: {step.manual}",
                 "wait": lambda: f"wait {(step.wait or 0) / 60:.0f}m, running nothing",
                 "poll": lambda: _shown(step)[:100],
-                "interrupt": lambda: _shown(step)}[step.kind]()
+                "interrupt": lambda: _shown(step),
+                "probe": lambda: _shown(step)}[step.kind]()
         echo(f"  {n:2d}. {step.id:<16} {step.kind:<6} timeout {step.timeout / 60:.0f}m  {what}")
     echo(f"  then teardown: cloudgpu down -C {session.config} -y --skip-sync"
          + (" --delete-filesystem" if session.delete_filesystem else ""))

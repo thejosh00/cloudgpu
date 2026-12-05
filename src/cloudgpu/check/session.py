@@ -34,7 +34,8 @@ NEVER_LOCAL = {
     ("setup",): "never allowed in a session",
     ("init",): "never allowed in a session",
 }
-STEP_KINDS = ("local", "remote", "manual", "wait", "poll", "interrupt")
+STEP_KINDS = ("local", "remote", "manual", "wait", "poll", "interrupt", "probe")
+PROBE_KEYS = {"port", "path", "status", "local_port"}
 WANT_KEYS = {"exit", "output", "absent", "file_absent"}
 POLL_KEYS = {"local", "remote", "every", "until", "within"}
 DEFAULT_EVERY = 30.0
@@ -73,6 +74,7 @@ class Step:
     every: float = DEFAULT_EVERY
     within: float | None = None
     after: float | None = None  # for kind "interrupt": SIGINT the local command after this many seconds
+    probe: dict[str, Any] | None = None  # for kind "probe": port, path, status, local_port
 
 
 @dataclass
@@ -221,6 +223,21 @@ def _step(raw: Any, n: int, config_name: str) -> Step:
         if "want" in raw:
             raise SessionError(f"{where}: a poll's want goes in poll.until")
         step.poll, step.every, step.within = _poll(raw["poll"], sid, config_name, where, step.timeout)
+    elif kind == "probe":
+        raw_p = raw["probe"]
+        if not isinstance(raw_p, dict) or set(raw_p) - PROBE_KEYS or "port" not in raw_p:
+            raise SessionError(f"{where}: `probe` must be {{ port = 8188, path = \"/\", status = 200 }}")
+        for key in ("port", "status", "local_port"):
+            if key in raw_p and not (isinstance(raw_p[key], int) and not isinstance(raw_p[key], bool)
+                                     and 0 < raw_p[key] < 65536):
+                raise SessionError(f"{where}.probe.{key} must be a number")
+        path_ = raw_p.get("path", "/")
+        if not isinstance(path_, str) or not path_.startswith("/"):
+            raise SessionError(f"{where}.probe.path must start with '/'")
+        if step.want.file_absent:
+            raise SessionError(f"{where}: want.file_absent checks remote paths, so it needs a remote step")
+        step.probe = {"port": raw_p["port"], "path": path_, "status": raw_p.get("status", 200),
+                      "local_port": raw_p.get("local_port")}
     elif kind == "interrupt":
         raw_i = raw["interrupt"]
         if not isinstance(raw_i, dict) or set(raw_i) != {"local", "after"}:
