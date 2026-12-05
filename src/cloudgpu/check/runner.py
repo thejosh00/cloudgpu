@@ -16,7 +16,7 @@ import signal
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -57,6 +57,8 @@ def _shown(step: Step) -> str:
         return "cloudgpu " + shlex.join(step.local or [])
     if step.kind == "wait":
         return f"wait {step.wait:.0f}s"
+    if step.kind == "poll" and step.poll:
+        return f"poll every {step.every:.0f}s within {step.within or 0:.0f}s: {_shown(step.poll)}"
     return step.remote or ""
 
 
@@ -143,6 +145,52 @@ def make_transport(session: Session, out_dir: Path):
     return SshTransport(session.config)
 
 
+# --- placeholders ----------------------------------------------------------------------------
+
+PLACEHOLDERS = ("instance_id", "host", "persistent_dir")
+
+
+class PlaceholderError(Exception):
+    """A step names {instance_id}/{host}/{persistent_dir} and the config's state has no value for it."""
+
+
+def refresh_placeholders(values: dict[str, str], session: Session, transport) -> None:
+    """Update values from the config's state file. A value the state no longer has keeps its last one,
+    so a poll for the instance being gone can still name it after the state forgets it."""
+    from cloudgpu.local import configs
+
+    try:
+        state = configs.load_state(session.config)
+    except Exception:  # noqa: BLE001 - an unreadable state just leaves the last values
+        state = {}
+    for name in PLACEHOLDERS:
+        if state.get(name):
+            values[name] = str(state[name])
+    if isinstance(transport, LocalBashTransport):
+        values["persistent_dir"] = transport.persistent_dir()  # tests: the sandbox stands in for the instance
+
+
+def _fill(text: str, values: dict[str, str], regex: bool) -> str:
+    for name in PLACEHOLDERS:
+        token = "{" + name + "}"
+        if token in text:
+            if not values.get(name):
+                raise PlaceholderError(f"{token} is unknown: config state has no {name} yet")
+            text = text.replace(token, re.escape(values[name]) if regex else values[name])
+    return text
+
+
+def fill_placeholders(step: Step, values: dict[str, str]) -> Step:
+    """A copy of the step with {instance_id}, {host} and {persistent_dir} filled in (escaped in regexes)."""
+    want = replace(step.want, output=[_fill(p, values, True) for p in step.want.output],
+                   absent=[_fill(p, values, True) for p in step.want.absent],
+                   file_absent=[_fill(p, values, False) for p in step.want.file_absent])
+    return replace(step, want=want,
+                   local=[_fill(a, values, False) for a in step.local] if step.local else step.local,
+                   remote=_fill(step.remote, values, False) if step.remote else step.remote,
+                   poll=fill_placeholders(step.poll, values) if step.poll else None)
+
+
 # --- steps -----------------------------------------------------------------------------------
 
 
@@ -196,6 +244,33 @@ def run_step(step: Step, session: Session, transport, env_vars: dict[str, str],
         # Runs nothing: just the time passing (e.g. the quiet minutes before autoterminate fires).
         clock.sleep(step.wait or 0)
         return Outcome("pass", "", None, started=started, ended=_now()), _shown(step), ""
+    if step.kind == "poll" and step.poll:
+        return _poll(step, session, transport, env_vars, clock)
+    return _once(step, session, transport, env_vars, clock)
+
+
+def _poll(step: Step, session: Session, transport, env_vars: dict[str, str], clock: Clock) -> tuple[Outcome, str, str]:
+    """Repeat step.poll every step.every until its want (poll.until) holds; fail at step.within with the last output."""
+    assert step.poll is not None
+    started = clock.now()
+    deadline = clock.monotonic() + (step.within or 0)
+    tries = 0
+    while True:
+        tries += 1
+        outcome, _, output = _once(step.poll, session, transport, env_vars, clock)
+        if outcome.status == "pass":
+            return (Outcome("pass", f"held on try {tries}", outcome.exit_code, started=started, ended=clock.now()),
+                    _shown(step), output)
+        if clock.monotonic() + step.every > deadline:
+            return (Outcome("fail", f"didn't hold within {step.within:.0f}s ({tries} tries); last: {outcome.reason}",
+                            outcome.exit_code, started=started, ended=clock.now()), _shown(step), output)
+        clock.sleep(step.every)
+
+
+def _once(step: Step, session: Session, transport, env_vars: dict[str, str], clock: Clock) -> tuple[Outcome, str, str]:
+    """One local or remote command, checked against its want."""
+    _now = clock.now  # noqa: N806
+    started = _now()
     if step.kind == "local":
         argv = local_argv(step, session)
         shown = "cloudgpu " + shlex.join(argv)
@@ -230,7 +305,25 @@ def run_step(step: Step, session: Session, transport, env_vars: dict[str, str],
             return Outcome("fail", f"no instance to run on: {e.format_message()}", None, started=started,
                            ended=_now()), shown, ""
     ok, why = check_want(step, code, output)
+    if ok and step.want.file_absent:
+        ok, why = _files_absent(step.want.file_absent, transport, env_vars, step.timeout)
     return Outcome("pass" if ok else "fail", why, code, started=started, ended=_now()), shown, output
+
+
+def _files_absent(paths: list[str], transport, env_vars: dict[str, str], timeout: float) -> tuple[bool, str]:
+    """want.file_absent: ask the instance which of these paths exist. Paths may use [vars] ($D)."""
+    exports = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env_vars.items())
+    checks = "".join(f'for f in {p}; do [ -e "$f" ] && echo "$f"; done\n' for p in paths)
+    try:
+        code, out = transport.run(REMOTE_PRELUDE + exports + checks + "true\n", timeout)
+    except (subprocess.TimeoutExpired, click.UsageError) as e:
+        return False, f"couldn't check file_absent: {e}"
+    found = [line for line in out.splitlines() if line.strip()]
+    if code != 0:
+        return False, f"couldn't check file_absent (exit {code})"
+    if found:
+        return False, f"file(s) that must be absent exist: {', '.join(found)}"
+    return True, ""
 
 
 # --- teardown --------------------------------------------------------------------------------
@@ -316,6 +409,7 @@ def run(session: Session, out_dir: Path, echo=click.echo, clock: Clock | None = 
     transport = make_transport(session, out_dir)
     outcomes: dict[str, Outcome] = {s.id: Outcome("not-run", "not reached") for s in session.steps}
     raise_after = os.environ.get(RAISE_AFTER_ENV)
+    placeholders: dict[str, str] = {}
     t0 = clock.monotonic()
     interrupted = False
     crashed = ""
@@ -333,7 +427,14 @@ def run(session: Session, out_dir: Path, echo=click.echo, clock: Clock | None = 
             started = _now()
             env_vars = dict(session.vars)
             try:
-                outcome, shown, output = run_step(step, session, transport, env_vars, clock)
+                refresh_placeholders(placeholders, session, transport)
+                try:
+                    filled = fill_placeholders(step, placeholders)
+                except PlaceholderError as e:
+                    filled = None
+                    outcome, shown, output = Outcome("fail", str(e), None, started=started, ended=_now()), _shown(step), ""
+                if filled is not None:
+                    outcome, shown, output = run_step(filled, session, transport, env_vars, clock)
             except KeyboardInterrupt:
                 outcome, shown, output = Outcome("fail", "interrupted (Ctrl-C)", None, started=started,
                                                  ended=_now()), _shown(step), ""
@@ -432,8 +533,9 @@ def dry_run(session: Session, echo=click.echo) -> int:
     from cloudgpu.cli import cli
 
     problems: list[str] = []
-    for n, step in enumerate(session.steps, 1):
-        where = f"step {n} ({step.id})"
+    for n, outer in enumerate(session.steps, 1):
+        where = f"step {n} ({outer.id})"
+        step = outer.poll if outer.kind == "poll" and outer.poll else outer
         if step.kind == "local":
             argv = step.local or []
             cmd = _find_command(cli, argv)
@@ -453,13 +555,15 @@ def dry_run(session: Session, echo=click.echo) -> int:
                                   text=True)
             if proc.returncode != 0:
                 problems.append(f"{where}: remote script has a syntax error: {proc.stderr.strip()}")
-    total = sum((s.wait or 0) if s.kind == "wait" else s.timeout for s in session.steps if s.kind != "manual")
+    total = sum((s.wait or 0) if s.kind == "wait" else (s.within or 0) + s.timeout if s.kind == "poll" else s.timeout
+                for s in session.steps if s.kind != "manual")
     echo(f"Session '{session.name}' on config '{session.config}' ({len(session.steps)} steps), dry run:")
     for n, step in enumerate(session.steps, 1):
         what = {"local": lambda: "cloudgpu " + shlex.join(step.local or []),
                 "remote": lambda: (step.remote or "").strip().splitlines()[0][:80],
                 "manual": lambda: f"by hand: {step.manual}",
-                "wait": lambda: f"wait {(step.wait or 0) / 60:.0f}m, running nothing"}[step.kind]()
+                "wait": lambda: f"wait {(step.wait or 0) / 60:.0f}m, running nothing",
+                "poll": lambda: _shown(step)[:100]}[step.kind]()
         echo(f"  {n:2d}. {step.id:<16} {step.kind:<6} timeout {step.timeout / 60:.0f}m  {what}")
     echo(f"  then teardown: cloudgpu down -C {session.config} -y --skip-sync"
          + (" --delete-filesystem" if session.delete_filesystem else ""))

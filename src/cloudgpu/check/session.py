@@ -34,8 +34,10 @@ NEVER_LOCAL = {
     ("setup",): "never allowed in a session",
     ("init",): "never allowed in a session",
 }
-STEP_KINDS = ("local", "remote", "manual", "wait")
-WANT_KEYS = {"exit", "output", "absent"}
+STEP_KINDS = ("local", "remote", "manual", "wait", "poll")
+WANT_KEYS = {"exit", "output", "absent", "file_absent"}
+POLL_KEYS = {"local", "remote", "every", "until", "within"}
+DEFAULT_EVERY = 30.0
 STEP_KEYS = {"id", "want", "timeout", "stop_on_fail", *STEP_KINDS}
 TOP_KEYS = {"name", "config", "profiles", "teardown", "vars", "step"}
 DEFAULT_TIMEOUT = 600.0
@@ -53,12 +55,13 @@ class Want:
     exit: int | str = 0  # a code, or "nonzero"
     output: list[str] = field(default_factory=list)
     absent: list[str] = field(default_factory=list)
+    file_absent: list[str] = field(default_factory=list)  # remote paths that must not exist
 
 
 @dataclass
 class Step:
     id: str
-    kind: str  # local | remote | manual | wait
+    kind: str  # local | remote | manual | wait | poll
     local: list[str] | None = None
     remote: str | None = None
     manual: str | None = None
@@ -66,6 +69,9 @@ class Step:
     timeout: float = DEFAULT_TIMEOUT
     stop_on_fail: bool = False
     wait: float | None = None  # seconds, for kind "wait"
+    poll: Step | None = None  # for kind "poll": the local or remote step repeated, want = poll.until
+    every: float = DEFAULT_EVERY
+    within: float | None = None
 
 
 @dataclass
@@ -147,12 +153,47 @@ def _want(raw: Any, where: str) -> Want:
         raise SessionError(f"{where}.want must be a table")
     unknown = set(raw) - WANT_KEYS
     if unknown:
-        raise SessionError(f"{where}.want: unknown keys {sorted(unknown)} (M1 supports exit, output, absent)")
+        raise SessionError(f"{where}.want: unknown keys {sorted(unknown)} (supported: {', '.join(sorted(WANT_KEYS))})")
     exit_ = raw.get("exit", 0)
     if not (exit_ == "nonzero" or (isinstance(exit_, int) and not isinstance(exit_, bool))):
         raise SessionError(f"{where}.want.exit must be an exit code or \"nonzero\"")
+    files = raw.get("file_absent", [])
+    files = [files] if isinstance(files, str) else files
+    if not isinstance(files, list) or not all(isinstance(f, str) and f.strip() for f in files):
+        raise SessionError(f"{where}.want.file_absent must be a remote path or a list of them")
     return Want(exit=exit_, output=_strings(raw.get("output", []), f"{where}.want.output"),
-                absent=_strings(raw.get("absent", []), f"{where}.want.absent"))
+                absent=_strings(raw.get("absent", []), f"{where}.want.absent"), file_absent=list(files))
+
+
+def _poll(raw: Any, sid: str, config_name: str, where: str, timeout: float) -> tuple[Step, float, float]:
+    """The repeated step of a `poll`, how often, and for how long."""
+    if not isinstance(raw, dict):
+        raise SessionError(f"{where}: `poll` must be a table with local or remote, every, until and within")
+    unknown = set(raw) - POLL_KEYS
+    if unknown:
+        raise SessionError(f"{where}.poll: unknown keys {sorted(unknown)} (supported: {', '.join(sorted(POLL_KEYS))})")
+    kinds = [k for k in ("local", "remote") if k in raw]
+    if len(kinds) != 1:
+        raise SessionError(f"{where}.poll: needs exactly one of local, remote")
+    if "within" not in raw:
+        raise SessionError(f"{where}.poll: needs `within` (when to give up)")
+    inner = Step(id=sid, kind=kinds[0], want=_want(raw.get("until"), f"{where}.poll.until"), timeout=timeout)
+    _fill_kind(inner, raw, config_name, f"{where}.poll")
+    every = parse_duration(raw.get("every", DEFAULT_EVERY), f"{where}.poll.every")
+    within = parse_duration(raw["within"], f"{where}.poll.within")
+    return inner, every, within
+
+
+def _fill_kind(step: Step, raw: dict, config_name: str, where: str) -> None:
+    if step.kind == "local":
+        check_local(raw["local"], config_name, where)
+        step.local = list(raw["local"])
+        if step.want.file_absent:
+            raise SessionError(f"{where}: want.file_absent checks remote paths, so it needs a remote step")
+    elif step.kind == "remote":
+        if not isinstance(raw["remote"], str) or not raw["remote"].strip():
+            raise SessionError(f"{where}: `remote` must be a non-empty shell script")
+        step.remote = raw["remote"]
 
 
 def _step(raw: Any, n: int, config_name: str) -> Step:
@@ -173,13 +214,12 @@ def _step(raw: Any, n: int, config_name: str) -> Step:
     step = Step(id=sid, kind=kind, want=_want(raw.get("want"), where),
                 timeout=parse_duration(raw.get("timeout", DEFAULT_TIMEOUT), where),
                 stop_on_fail=bool(raw.get("stop_on_fail", False)))
-    if kind == "local":
-        check_local(raw["local"], config_name, where)
-        step.local = list(raw["local"])
-    elif kind == "remote":
-        if not isinstance(raw["remote"], str) or not raw["remote"].strip():
-            raise SessionError(f"{where}: `remote` must be a non-empty shell script")
-        step.remote = raw["remote"]
+    if kind in ("local", "remote"):
+        _fill_kind(step, raw, config_name, where)
+    elif kind == "poll":
+        if "want" in raw:
+            raise SessionError(f"{where}: a poll's want goes in poll.until")
+        step.poll, step.every, step.within = _poll(raw["poll"], sid, config_name, where, step.timeout)
     elif kind == "wait":
         step.wait = parse_duration(raw["wait"], f"{where}.wait")
     else:

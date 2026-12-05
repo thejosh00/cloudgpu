@@ -436,3 +436,142 @@ def test_wait_dry_runs_and_counts_toward_the_estimate(tmp_path):
     lines: list[str] = []
     assert runner.dry_run(s, echo=lambda t="", err=False: lines.append(t)) == 0, lines
     assert any("wait 16m, running nothing" in line for line in lines)
+
+
+# --- M2: poll, placeholders, file_absent -----------------------------------------------------
+
+POLL_UNIT = '''
+name = "t"
+config = "box"
+[[step]]
+id = "ready"
+poll = { remote = "cat status", every = "10s", within = "35s", until = { output = ['^ready$'] } }
+'''
+
+
+def test_poll_passes_when_until_comes_true_within_within(tmp_path, monkeypatch):
+    clock = FakeClock()
+    rec = Recorder([(0, "booting"), (0, "booting"), (0, "ready")])
+    rc, rec, _ = _run_in_process(tmp_path, monkeypatch, POLL_UNIT, clock, rec)
+    assert rc == 0
+    assert len(rec.scripts) == 3
+    assert clock.sleeps == [10.0, 10.0]
+    assert _verdict(tmp_path)["steps"][0]["reason"] == "held on try 3"
+
+
+def test_poll_fails_at_within_with_the_last_output(tmp_path, monkeypatch):
+    clock = FakeClock()
+    rec = Recorder([(0, f"booting {n}") for n in range(10)])
+    rc, rec, _ = _run_in_process(tmp_path, monkeypatch, POLL_UNIT, clock, rec)
+    assert rc == 1
+    assert len(rec.scripts) == 4  # t=0, 10, 20, 30; the next would be past 35s
+    step = _verdict(tmp_path)["steps"][0]
+    assert step["status"] == "fail"
+    assert step["reason"].startswith("didn't hold within 35s (4 tries); last: output didn't match")
+    assert "booting 3" in (tmp_path / "out" / "transcripts" / "01-ready.txt").read_text()
+
+
+GONE = '''
+name = "t"
+config = "box"
+[vars]
+PY = "{py}"
+[[step]]
+id = "up"
+local = ["up"]
+stop_on_fail = true
+timeout = "2m"
+[[step]]
+id = "self-terminate"
+remote = "\\"$PY\\" -c \\"from cloudgpu.local import lambda_api; lambda_api.terminate_instances(['{{instance_id}}'])\\""
+[[step]]
+id = "gone"
+# The fake (like Lambda for a while) still lists a terminated instance, so "gone" is "not running".
+poll = {{ local = ["lambda", "instances"], every = "1s", until = {{ absent = ['{{instance_id}}\\W+(booting|active|unhealthy)'] }}, within = "4s" }}
+'''
+
+
+def test_poll_until_the_instance_is_gone_against_the_fake(tmp_path):
+    import sys
+
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, GONE.format(py=sys.executable))
+    assert result.returncode == 0, (result.output, _verdict(tmp_path))
+    assert _statuses(tmp_path) == {"up": "pass", "self-terminate": "pass", "gone": "pass"}
+
+
+def test_poll_until_gone_fails_with_last_output_when_terminate_doesnt_take(tmp_path):
+    import sys
+
+    with FakeLambda(terminate_takes=False) as fake:
+        result = _check(fake, tmp_path, GONE.format(py=sys.executable), pace=1000, timeout=120)
+    assert result.returncode == 3, result.output  # and teardown can't confirm either
+    step = _verdict(tmp_path)["steps"][2]
+    assert step["status"] == "fail"
+    assert step["reason"].startswith("didn't hold within 4s")
+    assert "fake\\\\-instance\\\\-1" in step["reason"]  # the regex, filled with the (escaped) id
+    assert "fake-instance-1" in (tmp_path / "out" / "transcripts" / "03-gone.txt").read_text()
+
+
+def test_placeholders_fill_from_the_config_state_and_fail_the_step_when_unknown(tmp_path):
+    text = '''
+name = "t"
+config = "box"
+[[step]]
+id = "early"
+remote = "echo {instance_id}"
+[[step]]
+id = "up"
+local = ["up"]
+timeout = "2m"
+[[step]]
+id = "ids"
+remote = "echo id={instance_id} host={host} pd={persistent_dir}"
+want = { output = ['^id={instance_id} host={host} pd=.+remote-sandbox$'] }
+'''
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, text)
+    st = _verdict(tmp_path)["steps"]
+    assert result.returncode == 1, result.output
+    assert st[0]["status"] == "fail" and "{instance_id} is unknown" in st[0]["reason"]
+    assert st[2]["status"] == "pass", st[2]
+    assert "id=fake-instance-1 host=" in (tmp_path / "out" / "transcripts" / "03-ids.txt").read_text()
+
+
+def test_file_absent_checks_remote_paths(tmp_path):
+    text = '''
+name = "t"
+config = "box"
+[vars]
+D = "data dir"
+[[step]]
+id = "make"
+remote = "mkdir -p \\"$D\\" && touch \\"$D/lock\\""
+[[step]]
+id = "absent-ok"
+remote = "true"
+want = { file_absent = ['"$D/nothing"', '/no/such/path'] }
+[[step]]
+id = "absent-bad"
+remote = "true"
+want = { file_absent = ['"$D"/lo*'] }
+'''
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, text)
+    st = {s["id"]: s for s in _verdict(tmp_path)["steps"]}
+    assert result.returncode == 1, result.output
+    assert st["absent-ok"]["status"] == "pass", st["absent-ok"]
+    assert st["absent-bad"]["status"] == "fail"
+    assert "data dir/lock" in st["absent-bad"]["reason"]
+
+
+@pytest.mark.parametrize("bad", [
+    '[[step]]\nid = "p"\npoll = { remote = "x", until = { exit = 0 } }\n',  # no within
+    '[[step]]\nid = "p"\npoll = { remote = "x", local = ["status"], within = "1m" }\n',
+    '[[step]]\nid = "p"\npoll = { local = ["lambda", "terminate", "x"], within = "1m" }\n',
+    '[[step]]\nid = "p"\npoll = { remote = "x", within = "1m" }\nwant = { exit = 0 }\n',
+    '[[step]]\nid = "p"\nlocal = ["status"]\nwant = { file_absent = ["/x"] }\n',
+])
+def test_malformed_m2_steps_are_refused(tmp_path, bad):
+    with pytest.raises(SessionError):
+        session_mod.load(_write(tmp_path, 'name = "t"\nconfig = "box"\n' + bad))
