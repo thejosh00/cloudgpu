@@ -34,7 +34,7 @@ NEVER_LOCAL = {
     ("setup",): "never allowed in a session",
     ("init",): "never allowed in a session",
 }
-STEP_KINDS = ("local", "remote", "manual")
+STEP_KINDS = ("local", "remote", "manual", "wait")
 WANT_KEYS = {"exit", "output", "absent"}
 STEP_KEYS = {"id", "want", "timeout", "stop_on_fail", *STEP_KINDS}
 TOP_KEYS = {"name", "config", "profiles", "teardown", "vars", "step"}
@@ -58,13 +58,14 @@ class Want:
 @dataclass
 class Step:
     id: str
-    kind: str  # local | remote | manual
+    kind: str  # local | remote | manual | wait
     local: list[str] | None = None
     remote: str | None = None
     manual: str | None = None
     want: Want = field(default_factory=Want)
     timeout: float = DEFAULT_TIMEOUT
     stop_on_fail: bool = False
+    wait: float | None = None  # seconds, for kind "wait"
 
 
 @dataclass
@@ -179,6 +180,8 @@ def _step(raw: Any, n: int, config_name: str) -> Step:
         if not isinstance(raw["remote"], str) or not raw["remote"].strip():
             raise SessionError(f"{where}: `remote` must be a non-empty shell script")
         step.remote = raw["remote"]
+    elif kind == "wait":
+        step.wait = parse_duration(raw["wait"], f"{where}.wait")
     else:
         if not isinstance(raw["manual"], str):
             raise SessionError(f"{where}: `manual` must be the text of what to check by hand")

@@ -39,6 +39,27 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+class Clock:
+    """Wall time, monotonic time and sleeping, in one place so tests can inject a fake."""
+
+    def now(self) -> str:
+        return _now()
+
+    def monotonic(self) -> float:
+        return time.monotonic()
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+
+def _shown(step: Step) -> str:
+    if step.kind == "local":
+        return "cloudgpu " + shlex.join(step.local or [])
+    if step.kind == "wait":
+        return f"wait {step.wait:.0f}s"
+    return step.remote or ""
+
+
 def _cli_argv(args: list[str]) -> list[str]:
     return [sys.executable, "-c", "from cloudgpu.cli import cli; cli()", *args]
 
@@ -165,9 +186,16 @@ def _find_command(group, argv: list[str]):
     return cmd
 
 
-def run_step(step: Step, session: Session, transport, env_vars: dict[str, str]) -> tuple[Outcome, str, str]:
+def run_step(step: Step, session: Session, transport, env_vars: dict[str, str],
+             clock: Clock | None = None) -> tuple[Outcome, str, str]:
     """Run one step. Returns its outcome, the command as shown, and its output."""
+    clock = clock or Clock()
+    _now = clock.now  # noqa: N806 - every timestamp below comes from the (injectable) clock
     started = _now()
+    if step.kind == "wait":
+        # Runs nothing: just the time passing (e.g. the quiet minutes before autoterminate fires).
+        clock.sleep(step.wait or 0)
+        return Outcome("pass", "", None, started=started, ended=_now()), _shown(step), ""
     if step.kind == "local":
         argv = local_argv(step, session)
         shown = "cloudgpu " + shlex.join(argv)
@@ -279,14 +307,16 @@ def default_out_dir(session: Session) -> Path:
     return Path("check-runs") / f"{session.name}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
 
 
-def run(session: Session, out_dir: Path, echo=click.echo) -> int:
+def run(session: Session, out_dir: Path, echo=click.echo, clock: Clock | None = None) -> int:
     """Run every step, then always tear down. Returns the exit code."""
+    clock = clock or Clock()
+    _now = clock.now  # noqa: N806
     out_dir.mkdir(parents=True, exist_ok=True)
     redact = transcript.Redactor(transcript.secret_values(dict(os.environ), session.vars))
     transport = make_transport(session, out_dir)
     outcomes: dict[str, Outcome] = {s.id: Outcome("not-run", "not reached") for s in session.steps}
     raise_after = os.environ.get(RAISE_AFTER_ENV)
-    t0 = time.monotonic()
+    t0 = clock.monotonic()
     interrupted = False
     crashed = ""
     td = Teardown()
@@ -303,10 +333,10 @@ def run(session: Session, out_dir: Path, echo=click.echo) -> int:
             started = _now()
             env_vars = dict(session.vars)
             try:
-                outcome, shown, output = run_step(step, session, transport, env_vars)
+                outcome, shown, output = run_step(step, session, transport, env_vars, clock)
             except KeyboardInterrupt:
                 outcome, shown, output = Outcome("fail", "interrupted (Ctrl-C)", None, started=started,
-                                                 ended=_now()), step.local and shlex.join(step.local) or step.remote or "", ""
+                                                 ended=_now()), _shown(step), ""
                 tpath = out_dir / "transcripts" / f"{n:02d}-{step.id}.txt"
                 transcript.write(tpath, redact, command=shown, started=started, ended=_now(), exit_code=None,
                                  output=output, note=outcome.reason)
@@ -343,7 +373,7 @@ def run(session: Session, out_dir: Path, echo=click.echo) -> int:
             o.reason = "run interrupted"
         elif crashed and o.status == "not-run" and o.reason == "not reached":
             o.reason = f"runner raised: {crashed}"
-    minutes = (time.monotonic() - t0) / 60
+    minutes = (clock.monotonic() - t0) / 60
     cost = round(minutes / 60 * td.price_cents_per_hour / 100, 4) if td.price_cents_per_hour else None
     verdict = {
         "session": session.name,
@@ -423,12 +453,13 @@ def dry_run(session: Session, echo=click.echo) -> int:
                                   text=True)
             if proc.returncode != 0:
                 problems.append(f"{where}: remote script has a syntax error: {proc.stderr.strip()}")
-    total = sum(s.timeout for s in session.steps if s.kind != "manual")
+    total = sum((s.wait or 0) if s.kind == "wait" else s.timeout for s in session.steps if s.kind != "manual")
     echo(f"Session '{session.name}' on config '{session.config}' ({len(session.steps)} steps), dry run:")
     for n, step in enumerate(session.steps, 1):
         what = {"local": lambda: "cloudgpu " + shlex.join(step.local or []),
                 "remote": lambda: (step.remote or "").strip().splitlines()[0][:80],
-                "manual": lambda: f"by hand: {step.manual}"}[step.kind]()
+                "manual": lambda: f"by hand: {step.manual}",
+                "wait": lambda: f"wait {(step.wait or 0) / 60:.0f}m, running nothing"}[step.kind]()
         echo(f"  {n:2d}. {step.id:<16} {step.kind:<6} timeout {step.timeout / 60:.0f}m  {what}")
     echo(f"  then teardown: cloudgpu down -C {session.config} -y --skip-sync"
          + (" --delete-filesystem" if session.delete_filesystem else ""))

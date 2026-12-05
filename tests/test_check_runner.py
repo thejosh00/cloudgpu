@@ -196,7 +196,8 @@ def test_own_config_flag_is_allowed():
 @pytest.mark.parametrize("bad", [
     'name = "t"\nconfig = "box"\n',  # no steps
     'name = "t"\nconfig = "box"\n[[step]]\nid = "a"\nremote = "x"\nmanual = "y"\n',  # two kinds
-    'name = "t"\nconfig = "box"\n[[step]]\nid = "a"\nwait = "16m"\n',  # M2 kind
+    'name = "t"\nconfig = "box"\n[[step]]\nid = "a"\nsoak = "16m"\n',  # not a step kind (was `wait`, M2 made it one)
+    'name = "t"\nconfig = "box"\n[[step]]\nid = "a"\nwait = "soon"\n',  # not a duration
     'name = "t"\nconfig = "box"\n[[step]]\nid = "a"\nremote = "x"\nwant = { exit = "maybe" }\n',
     'name = "t"\nconfig = "box"\n[[step]]\nid = "a"\nremote = "x"\ntimeout = "soon"\n',
     'name = "t"\nconfig = "box"\n[[step]]\nid = "a"\nremote = "x"\n[[step]]\nid = "a"\nremote = "y"\n',
@@ -330,3 +331,108 @@ def test_remote_script_starts_with_set_plus_H_and_exports_vars(tmp_path):
     assert seen[0].startswith("set +H; set -o pipefail\n")
     assert "export D='/x y'\n" in seen[0]
     assert seen[0].endswith("echo hi!")
+
+
+# --- M2: injected clock, wait ----------------------------------------------------------------
+
+
+class FakeClock:
+    """Time moves only when the runner sleeps; `interrupt_at` raises Ctrl-C inside that sleep."""
+
+    def __init__(self, interrupt_at: float | None = None):
+        self.t = 1_000_000.0
+        self.sleeps: list[float] = []
+        self.interrupt_at = interrupt_at
+
+    def now(self):
+        from datetime import datetime, timezone
+
+        return datetime.fromtimestamp(self.t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def monotonic(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        if self.interrupt_at is not None and self.t + seconds >= self.interrupt_at:
+            self.t = self.interrupt_at
+            raise KeyboardInterrupt
+        self.t += seconds
+
+
+class Recorder:
+    """A transport that records what it was asked to run."""
+
+    def __init__(self, results=None):
+        self.scripts: list[str] = []
+        self.results = list(results or [])
+
+    def run(self, script, timeout):
+        self.scripts.append(script)
+        return self.results.pop(0) if self.results else (0, "")
+
+    def persistent_dir(self):
+        return "/persist"
+
+
+def _run_in_process(tmp_path, monkeypatch, text, clock, transport=None):
+    from cloudgpu.check import runner
+
+    monkeypatch.setattr(runner, "teardown", lambda *a, **k: runner.Teardown(ok=True, detail="test"))
+    rec = transport or Recorder()
+    monkeypatch.setattr(runner, "make_transport", lambda *a, **k: rec)
+    s = session_mod.load(_write(tmp_path, text))
+    lines: list[str] = []
+    rc = runner.run(s, tmp_path / "out", echo=lambda t="", err=False: lines.append(t), clock=clock)
+    return rc, rec, lines
+
+
+WAIT_SESSION = '''
+name = "t"
+config = "box"
+[[step]]
+id = "before"
+remote = "echo before"
+[[step]]
+id = "quiet"
+wait = "16m"
+[[step]]
+id = "after"
+remote = "echo after"
+'''
+
+
+def test_wait_records_start_and_end_and_runs_nothing(tmp_path, monkeypatch):
+    clock = FakeClock()
+    rc, rec, _ = _run_in_process(tmp_path, monkeypatch, WAIT_SESSION, clock)
+    assert rc == 0
+    assert clock.sleeps == [960.0]
+    assert len(rec.scripts) == 2  # before and after; nothing ran during the wait
+    assert rec.scripts[0].endswith("echo before") and rec.scripts[1].endswith("echo after")
+    v = _verdict(tmp_path)
+    assert [s["status"] for s in v["steps"]] == ["pass", "pass", "pass"]
+    text = (tmp_path / "out" / "transcripts" / "02-quiet.txt").read_text()
+    assert "1970-01-12T13:46:40Z" in text  # started
+    assert "1970-01-12T14:02:40Z" in text  # ended, 16 minutes later
+    assert v["total_minutes"] == 16.0
+
+
+def test_interrupt_during_wait_marks_later_steps_not_run(tmp_path, monkeypatch):
+    clock = FakeClock(interrupt_at=1_000_000.0 + 300)
+    rc, rec, _ = _run_in_process(tmp_path, monkeypatch, WAIT_SESSION, clock)
+    assert rc == 130
+    assert len(rec.scripts) == 1
+    v = _verdict(tmp_path)
+    assert v["interrupted"] is True
+    assert {s["id"]: s["status"] for s in v["steps"]} == {"before": "pass", "quiet": "fail", "after": "not-run"}
+    assert v["steps"][1]["reason"] == "interrupted (Ctrl-C)"
+    assert v["steps"][2]["reason"] == "run interrupted"
+
+
+def test_wait_dry_runs_and_counts_toward_the_estimate(tmp_path):
+    from cloudgpu.check import runner
+
+    s = session_mod.load(_write(tmp_path, WAIT_SESSION))
+    lines: list[str] = []
+    assert runner.dry_run(s, echo=lambda t="", err=False: lines.append(t)) == 0, lines
+    assert any("wait 16m, running nothing" in line for line in lines)
