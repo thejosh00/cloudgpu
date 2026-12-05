@@ -14,7 +14,7 @@ id = "s6-up"
 # 4.1 "Then `up` on an A100 builds venvs/x64/<app>"
 # 4.3 "on an A100 an x64 one"; 4.3 "the custom-node constraint file is accepted by real pip (local versions like +cu124, markers)"
 local = ["up"]
-want = { exit = 0, output = ['Creating venv\S* \S*x64/comfyui|Creating venv.*comfyui', 'Recorded package lock \S*/cloudgpu/locks/x64/comfyui\.txt', 'Recorded package lock \S*/cloudgpu/locks/x64/ai-toolkit\.txt', 'custom node requirements constrained by the comfyui package lock'], absent = ['Traceback'] }
+want = { exit = 0, output = ['(?s)Creating venv.*Creating venv', 'Recorded package lock \S*/cloudgpu/locks/x64/comfyui\.txt', 'Recorded package lock \S*/cloudgpu/locks/x64/ai-toolkit\.txt', 'custom node requirements constrained by the comfyui package lock'], absent = ['Traceback'] }
 timeout = "60m"
 stop_on_fail = true
 

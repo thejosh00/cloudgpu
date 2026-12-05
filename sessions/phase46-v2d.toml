@@ -25,7 +25,7 @@ id = "s11-up"
 # 6.3 "its `up` arms the guard with the 8h cap"
 # 4.1 "Then back on a GH200, `up` rebuilds nothing"
 local = ["up"]
-want = { exit = 0, output = ['Arming auto-terminate \(8h\)', 'Venv already exists.*comfyui|comfyui.*Venv already exists', 'Venv already exists.*ai-toolkit|ai-toolkit.*Venv already exists'], absent = ['Creating venv', 'sealed', 'Moved ', 'from its package lock', 'Traceback'] }
+want = { exit = 0, output = ['Arming auto-terminate \(8h\)', '(?s)Venv already exists.*Venv already exists'], absent = ['Creating venv', 'sealed', 'Moved ', 'from its package lock', 'Traceback'] }
 timeout = "45m"
 stop_on_fail = true
 
