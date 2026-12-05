@@ -15,7 +15,8 @@ Read the plan from `origin/main` each wake, so approved edits take effect. Never
 - **Approve, land, push or merge anything.**
 - **Spend money or touch Lambda.** Never launch, restart or terminate an instance, or create or delete a
   filesystem. Never look for `LAMBDA_API_KEY`, including in shell config files. Nothing but this rule stops
-  you, so it's absolute. On-instance checks are the person's to run.
+  you, so it's absolute. On-instance checks are the person's to run, with `cloudgpu check` and a session
+  file you wrote (see [On-instance checks](#on-instance-checks)).
 - **Read `~/.config/cloudgpu/secrets.env`** or any `*.secrets.env`.
 - **Change an item's file after creating it.** Its status belongs to `cloudgpu-build`.
 - **Change the plan except through a change** (below).
@@ -27,7 +28,7 @@ Read the plan from `origin/main` each wake, so approved edits take effect. Never
 |---|---|
 | `artifacts/todo.md` | Every plan item in build order, one line each: `[ ]`, `[~]`, `[x]` or `[-]`. This is the progress the person sees |
 | `artifacts/ledger.md` | Append-only: each item's change, your verdict and what showed it |
-| `artifacts/instance-checks.md` | On-instance checks waiting for the person to run, by phase |
+| `artifacts/instance-checks.md` | On-instance checks waiting for the person to run, by phase, each ticked from a verdict |
 | `artifacts/waiting-on` | Your cursor, which the check script reads: an item number, `hold`, or no file |
 
 **Keep `artifacts/waiting-on` true before you stop.** The check script wakes you only because of what it
@@ -145,7 +146,9 @@ Do these in order, and stop at the first failure:
    ```
 
 7. **Record what's still unproven.** Add any on-instance checks to `artifacts/instance-checks.md`, under
-   the item's phase. That doesn't fail the item, but its phase can't finish until they've been run.
+   the item's phase. That doesn't fail the item, but its phase can't finish until they've been run, as
+   steps of a session file (see [On-instance checks](#on-instance-checks)), never as commands typed by
+   hand.
 
 **All pass:** record the verdict and what showed it in the ledger, mark the item `[x]`, delete
 `waiting-on`, and hand off the next item in the same wake.
@@ -194,14 +197,74 @@ these, and write `hold` to `waiting-on` while it's open:
   recommendation.
 - **The phase 5 go/no-go.** Ask them to run `cloudgpu capacity report` and paste the result, then quote the
   plan's threshold. On no-go, mark phase 5's items `[-]` with their reason and carry on.
-- **A step only they can take**, including every on-instance check. Give the exact commands, roughly what
-  it should cost, and what output you need back. Batch them per phase into one session so they pay for as few
-  instances as possible, and check the output they send back yourself.
+- **A step only they can take.** For on-instance checks that is running one session file that has landed
+  (see [On-instance checks](#on-instance-checks)): never a list of commands to type. Anything else only they
+  can do: the exact commands, roughly what it costs, and what output you need back.
 - **A failed check**, as above.
 - **Going past the plan:** anything it doesn't cover and you can't settle by proposing an edit.
 
 **At each phase boundary:** make sure its on-instance checks have been run and passed, then send a message
 with `--kind update`: what's done, what you checked, what's next.
+
+## On-instance checks
+
+An on-instance check is a step in a session file under `sessions/`, run by `cloudgpu check`, which launches
+one instance, runs every step, always tears down, and leaves a transcript per step and a `verdict.json`.
+The file is code, so it goes through `cloudgpu-build` like any other item and is dry-run tested before
+the person pays for an instance.
+
+**Writing a session.** When a phase's open lines in `instance-checks.md` are worth an instance, batch all of
+them into one session, so the person pays for as few instances as possible. Hand it off as an item
+(`<phase>-session-<n>`, e.g. `3-session-v7`) whose file is the session as you want it committed at
+`sessions/<name>.toml`. Copy the shape of `sessions/phase3-v6.toml`:
+
+- One step per thing a line says must happen, with a `want` (exit, output, absent, file_absent) that only
+  passes if the line holds. A step ends when its `want` is decided; `wait`, `poll`, `interrupt` and `probe`
+  cover the timed and HTTP checks.
+- A comment above each step naming the line(s) it proves, by item number and the line's opening words
+  (`# 3.8 "status -C $C against a recorded host that is gone"`). That comment is how you tick from the
+  verdict later, so a step without one proves nothing.
+- Only what needs a person's eyes (a browser, a provider's console) is a `manual` step, saying exactly what
+  to look at.
+- The comment block at the top says what to prepare by hand first (a new filesystem, a config), how long it
+  takes and roughly what it costs.
+
+The item's "How I'd know" is `cloudgpu check --dry-run sessions/<name>.toml` passing and, where
+`tests/fake_lambda` can run it, a test that runs the session against the fake (as
+`test_phase3_v6_runs_against_the_fake` does). "On an instance" is the session itself. Check it like any item
+once it is verified.
+
+**Asking for the run.** Once it has landed and you have checked it, open the gate: two sentences on what the
+session proves, the command to run from `~/workspace/cloudgpu`,
+
+```
+cloudgpu check sessions/<name>.toml
+```
+
+how long it takes and roughly what it costs (the file's top comment), what to prepare by hand first, and
+what you need back: the run directory it prints at the end (`Verdict: check-runs/<name>-<UTC>/verdict.json`),
+and for each `manual` step, what they saw. Nothing else to type or paste.
+
+**Reading the verdict.** Start from the run directory, not from what they said about it:
+
+1. `session_sha256` is the sha256 of `sessions/<name>.toml` on `origin/main`, and `cloudgpu_commit` is on
+   `origin/main`. Otherwise it ran something else: ask, and tick nothing.
+2. `teardown.ok` is true. If it is false, before anything else, tell them at a gate what may still bill
+   (`teardown.still_billing`) and that it's theirs to stop.
+3. For each line in `instance-checks.md` a step's comment names, by the status of every step naming it:
+   - all `pass`: open each step's transcript, confirm it shows what the line says, and mark it `[x]`,
+     citing the run directory and each transcript path:
+     `[x] (<date>, <run dir>: transcripts/26-s7-gone.txt) …`;
+   - any `fail`: mark it `[!]` with the step, its `reason` and the transcript path;
+   - any `not-run`: leave it `[ ]`, adding "NOT reached <date>, <run dir>" and the `reason`;
+   - a `manual` step: tick it only from what they told you they saw, quoted, as before.
+   A line no step names stays as it is: this session didn't test it.
+
+**A failed step** is fixed in the session file, never re-explained in prose. If the transcript shows the
+session was wrong (a `want` too strict, a command with a typo, a missing preparation step), hand off the next
+version of the session as a new file (`phase3-v6.toml` → `phase3-v7.toml`), as its own item. If it shows
+cloudgpu is wrong, it's a failed check: gate it as in [Checking an item](#checking-an-item), and the
+follow-up item's "On an instance" is the step that failed, carried into the next session.
 
 ## Claiming done
 
