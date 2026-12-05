@@ -133,3 +133,27 @@ def read_instance(instance_id: str) -> Answer:
 def find_mounting(filesystem: str) -> Answer:
     """GONE if nothing not terminated mounts it. Else ALIVE, preferring a usable instance."""
     return _with_retries(f"what is mounting filesystem '{filesystem}'", lambda: _mounting_once(filesystem))
+
+
+def list_once() -> tuple[list[dict] | None, str]:
+    """Every instance Lambda lists, from one read with no retries (`ls` stays fast); or None and
+    why it couldn't be read. The reason never holds the API key."""
+    try:
+        instances = lambda_api.list_instances()
+    except (lambda_api.LambdaAPIError, lambda_api.LambdaReplyLost) as e:
+        first = (str(e).splitlines() or [type(e).__name__])[0]
+        return None, first.split(". ", 1)[0].rstrip(".") + "."  # its first sentence: never the key hint
+    if not isinstance(instances, list) or not all(isinstance(i, dict) for i in instances):
+        return None, "Lambda's instance list wasn't a list of instances"
+    return instances, ""
+
+
+def kind_in_listing(inst: dict | None) -> Kind:
+    """For an instance looked up in a listing (None: not in it): GONE if absent or terminated,
+    ALIVE for a status Lambda publishes as alive, UNKNOWN for any other status."""
+    if inst is None:
+        return Kind.GONE
+    status = _status_of(inst)
+    if status is None:
+        return Kind.UNKNOWN
+    return Kind.GONE if status == _GONE_STATUS else Kind.ALIVE

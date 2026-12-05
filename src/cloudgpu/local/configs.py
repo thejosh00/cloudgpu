@@ -280,6 +280,7 @@ class StateFileError(config.ConfigError):
             "then gone unless the config lists them (profiles = [...])."
         )
         self.path = path
+        self.why = why
 
 
 def load_state(config_path_or_name: str | Path) -> dict[str, Any]:

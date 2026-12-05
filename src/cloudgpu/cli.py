@@ -1,4 +1,4 @@
-"""Click CLI: init, up, provision, down, setup, install, recover, status, ssh, forward, autoterminate, pin, lock.
+"""Click CLI: init, up, provision, down, setup, install, recover, status, ls, ssh, forward, autoterminate, pin, lock.
 
 A run is composed of a *config* (hardware — which machine to launch; ``configs/<name>.toml``,
 loaded via ``cloudgpu.local.configs``) and zero or more *profiles* (provisioning — what to
@@ -455,6 +455,163 @@ def _show_sync(info: dict) -> None:
     elif age > _sync_stale_after(interval):
         display.warn(f"The last successful sync was {ago} (stale after "
                      f"{_overdue_for(_sync_stale_after(interval))}): newer work is only on the instance.")
+
+
+def _cost_estimate(seconds: float | None, cents_per_hour: object) -> str:
+    """Uptime x price, as an estimate ("~$1.23"); "?" when either is missing."""
+    if seconds is None or isinstance(cents_per_hour, bool) or not isinstance(cents_per_hour, (int, float)):
+        return "?"
+    return f"~${seconds / 3600 * cents_per_hour / 100:.2f}"
+
+
+def _number(value: object) -> float | None:
+    return None if isinstance(value, bool) or not isinstance(value, (int, float)) else float(value)
+
+
+def _lambda_created_at(inst: dict) -> float | None:
+    """When Lambda says it created the instance (epoch seconds), if it says."""
+    from datetime import datetime, timezone
+
+    value = inst.get("created_at")
+    if _number(value) is not None:
+        return _number(value)
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        when = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def _lambda_price(inst: dict | None) -> object:
+    itype = (inst or {}).get("instance_type")
+    return itype.get("price_cents_per_hour") if isinstance(itype, dict) else None
+
+
+def _lambda_name(inst: dict | None, key: str) -> str | None:
+    value = (inst or {}).get(key)
+    return value.get("name") if isinstance(value, dict) else None
+
+
+def _billing(inst: dict) -> bool:
+    """Counted in the total: Lambda lists it, it isn't terminated, and it isn't on its way out."""
+    return liveness.kind_in_listing(inst) is not liveness.Kind.GONE and inst.get("status") != "terminating"
+
+
+@cli.command(name="ls")
+def ls() -> None:
+    """List every config, what it has running, and what that is costing.
+
+    One Lambda call, no ssh. Exits 1 if Lambda's instance list couldn't be read.
+    """
+    now = time.time()
+    listing, why = liveness.list_once()
+    by_id = {str(i.get("id")): i for i in listing or []}
+    base = Path.cwd() / configs.CONFIGS_DIR
+    names = sorted(p.stem for p in base.glob(f"*{configs.CONFIG_SUFFIX}")) if base.is_dir() else []
+
+    rows: list[dict] = []
+    problems: list[str] = []
+    overdue: list[str] = []
+    recorded_ids: set[str] = set()
+    total_cents, counted, unpriced = 0.0, 0, 0
+
+    for name in names:
+        row = {"config": name, "id": "-", "status": "-", "type": "-", "region": "-",
+               "price": "-", "uptime": "-", "cost": "-", "guard": "-"}
+        rows.append(row)
+        try:
+            state = configs.load_state(name)
+        except configs.StateFileError as e:
+            row.update(id="?", status="can't read state file (below)")
+            problems.append(f"Config '{name}': its state file {e.path} can't be used ({e.why}), so which "
+                            f"instance it tracks is unknown. 'cloudgpu status -C {name}' says how to repair it.")
+            continue
+        instance_id = state.get("instance_id")
+        if not instance_id:
+            continue
+        instance_id = str(instance_id)
+        recorded_ids.add(instance_id)
+        inst = by_id.get(instance_id)
+        row["id"] = instance_id
+        row["type"] = _lambda_name(inst, "instance_type") or state.get("instance_type") or "?"
+        row["region"] = _lambda_name(inst, "region") or state.get("region") or "?"
+        if listing is None:
+            kind = liveness.Kind.UNKNOWN
+            row["status"] = "unknown"
+        else:
+            kind = liveness.kind_in_listing(inst)
+            status = str((inst or {}).get("status"))
+            row["status"] = {liveness.Kind.GONE: "gone", liveness.Kind.ALIVE: status}.get(kind, f"unknown ({status})")
+        if kind is liveness.Kind.GONE:
+            continue
+        cents = _lambda_price(inst)
+        if _number(cents) is None:
+            cents = state.get("price_cents_per_hour")
+        launched = _number(state.get("launched_at"))
+        up_for = max(0.0, now - launched) if launched is not None else None
+        row["price"] = display.price(cents if _number(cents) is not None else None)
+        row["uptime"] = _overdue_for(up_for) if up_for is not None else "? (no launched_at)"
+        row["cost"] = _cost_estimate(up_for, cents)
+        deadline = _number(state.get("auto_terminate_at"))
+        if deadline is not None:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(deadline))
+            going = inst is not None and inst.get("status") == "terminating"
+            if deadline >= now or going:
+                row["guard"] = when
+            elif kind is liveness.Kind.ALIVE:
+                row["guard"] = f"OVERDUE ({_overdue_for(now - deadline)})"
+                overdue.append(
+                    f"Instance {instance_id} (config '{name}') is OVERDUE: its auto-terminate deadline passed "
+                    f"{_overdue_for(now - deadline)} ago ({when}) and it is still billing. "
+                    f"Run 'cloudgpu down -C {name}' to terminate it.")
+            else:
+                row["guard"] = f"{when}, passed: may be OVERDUE"
+        if inst is not None and _billing(inst):
+            if _number(cents) is None:
+                unpriced += 1
+            else:
+                total_cents += float(cents)
+                counted += 1
+
+    strays = [i for i in listing or [] if str(i.get("id")) not in recorded_ids
+              and liveness.kind_in_listing(i) is not liveness.Kind.GONE]
+    for inst in strays:
+        cents = _lambda_price(inst)
+        created = _lambda_created_at(inst)
+        up_for = max(0.0, now - created) if created is not None else None
+        kind = liveness.kind_in_listing(inst)
+        status = str(inst.get("status"))
+        rows.append({
+            "config": "(no config)", "id": str(inst.get("id")),
+            "status": status if kind is liveness.Kind.ALIVE else f"unknown ({status})",
+            "type": _lambda_name(inst, "instance_type") or "?", "region": _lambda_name(inst, "region") or "?",
+            "price": display.price(cents if _number(cents) is not None else None),
+            "uptime": _overdue_for(up_for) if up_for is not None else "? (not given by Lambda)",
+            "cost": _cost_estimate(up_for, cents), "guard": "?",
+        })
+        if _billing(inst):
+            if _number(cents) is None:
+                unpriced += 1
+            else:
+                total_cents += float(cents)
+                counted += 1
+
+    if listing is None:
+        total = "Total running cost: unknown, as Lambda's instance list wasn't read."
+    else:
+        total = (f"Total running cost: {display.price(total_cents)} across {counted} instance(s) "
+                 "Lambda lists as running")
+        total += f", plus {unpriced} with no price." if unpriced else "."
+    display.show_ls(rows, total, configs_dir=str(base), strays=bool(strays))
+    for problem in problems:
+        display.error(escape(problem))
+    for line in overdue:
+        display.error(escape(line))
+    if listing is None:
+        display.error(escape(f"Lambda couldn't be asked, so the status of each instance is unknown: {why}"))
+        sys.exit(1)
 
 
 @cli.command(name="ssh", context_settings={"ignore_unknown_options": True})

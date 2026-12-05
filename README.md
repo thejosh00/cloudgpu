@@ -273,6 +273,7 @@ Instance commands (`up`, `provision`, `down`, `install`, `recover`, `status`, `s
 | `cloudgpu setup <host> [--filesystem <name>]` | Test SSH, detect persistent dir, sync tool, save config (manual flow); `--filesystem` picks the mount when the instance has several |
 | `cloudgpu install [host] [-C config] [--app comfyui]` | Install an app (interactive selection if no `--app`) |
 | `cloudgpu recover [host] [-C config]` | Restore everything on a new instance |
+| `cloudgpu ls` | Every config, the instance it has running, its price, uptime and estimated cost so far, the auto-terminate deadline (OVERDUE when past), plus any instance Lambda runs that no config records, and the total per hour (one Lambda call, no ssh) |
 | `cloudgpu status [host] [-C config]` | Show installed apps and their health, and each app's pinned vs installed commit |
 | `cloudgpu ssh [-H host] [-C config] [-- command]` | SSH wrapper with launch scripts on PATH |
 | `cloudgpu forward [-C config] [-p port] [--run [cmd]]` | Tunnel the config's app port(s) to localhost (e.g. 8188 for ComfyUI); `-p` forwards a specific port; `--run` runs a command over the tunnel |

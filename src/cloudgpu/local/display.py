@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -215,6 +216,36 @@ def show_instances(instances: list[dict]) -> None:
         )
 
     console.print(table)
+
+
+def show_ls(rows: list[dict], total: str, *, configs_dir: str, strays: bool) -> None:
+    """The `cloudgpu ls` table: one row per config, then one per instance no config records.
+
+    Every cell is plain text (config names come from file names), so none is read as markup.
+    """
+    if not rows:
+        info(f"No configs in {escape(configs_dir)}, and Lambda lists nothing running.")
+    else:
+        table = Table(title="Configs and instances")
+        for header in ("Config", "Instance", "Status", "Type", "Region", "Price", "Uptime",
+                       "Cost so far (est.)", "Auto-terminate"):
+            table.add_column(header, style="bold" if header == "Config" else None)
+        for row in rows:
+            status, guard = row["status"], row["guard"]
+            status_style = {"active": "green", "gone": "dim"}.get(status, "yellow" if status != "-" else "")
+            cells = [escape(str(row[k])) for k in ("config", "id", "status", "type", "region", "price",
+                                                  "uptime", "cost", "guard")]
+            if status_style:
+                cells[2] = f"[{status_style}]{cells[2]}[/{status_style}]"
+            if guard.startswith("OVERDUE"):
+                cells[8] = f"[red]{cells[8]}[/red]"
+            table.add_row(*cells)
+        console.print(table)
+    if strays:
+        info("(no config): an instance Lambda lists that no config's state file records, so not from "
+             "any config. It bills until terminated ('cloudgpu lambda terminate <id>').")
+    info("Cost so far is an estimate: uptime x price per hour, not Lambda's bill.")
+    console.print(total, markup=False, highlight=False)
 
 
 def show_instance_types(instance_types: dict, available_only: bool = False) -> None:
