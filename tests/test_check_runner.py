@@ -226,7 +226,7 @@ def test_transcripts_never_contain_the_key_value(tmp_path):
 
 def test_remote_step_with_bang_runs_without_history_expansion(tmp_path):
     text = ('name = "t"\nconfig = "box"\n[[step]]\nid = "bang"\n'
-            "remote = '''set -H; true; echo \"done!\"; [ ! -e nothing-here ] && echo \"not there!!\"'''\n"
+            "remote = '''echo \"done!\"; [ ! -e nothing-here ] && echo \"not there!!\"'''\n"
             "want = { output = ['^done!$', '^not there!!$'] }\n")
     with FakeLambda() as fake:
         result = _check(fake, tmp_path, text)
@@ -311,3 +311,22 @@ def test_local_bash_transport_needs_the_fake_lambda(tmp_path, monkeypatch):
     s = session_mod.load(_write(tmp_path, 'name = "t"\nconfig = "box"\n[[step]]\nid = "a"\nremote = "true"\n'))
     with pytest.raises(click.UsageError):
         runner.make_transport(s, tmp_path)
+
+
+def test_remote_script_starts_with_set_plus_H_and_exports_vars(tmp_path):
+    # bash -c never expands history itself, so this pins the prelude for an interactive remote shell.
+    from cloudgpu.check import runner
+
+    s = session_mod.load(_write(tmp_path, 'name = "t"\nconfig = "box"\n[vars]\nD = "/x y"\n'
+                                          '[[step]]\nid = "a"\nremote = "echo hi!"\n'))
+    seen = []
+
+    class Capture:
+        def run(self, script, timeout):
+            seen.append(script)
+            return 0, ""
+
+    runner.run_step(s.steps[0], s, Capture(), s.vars)
+    assert seen[0].startswith("set +H; set -o pipefail\n")
+    assert "export D='/x y'\n" in seen[0]
+    assert seen[0].endswith("echo hi!")
