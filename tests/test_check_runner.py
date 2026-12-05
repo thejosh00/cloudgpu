@@ -648,6 +648,9 @@ def test_ssh_shim_parses_forwards_L_spec_N_host(tmp_path):
 class _App:
     """A local HTTP server standing in for the app on the instance (the shim forwards to this machine)."""
 
+    def __init__(self, port=0):
+        self.want_port = port
+
     def __enter__(self):
         import http.server
         import threading
@@ -662,7 +665,7 @@ class _App:
             def log_message(self, *a):
                 pass
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", self.want_port), Handler)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         return self
@@ -721,3 +724,161 @@ def test_phase3_v6_session_parses_and_dry_runs_clean():
     kinds = {st.kind for st in s.steps}
     assert {"local", "remote", "manual", "wait", "poll", "probe"} <= kinds
     assert s.delete_filesystem is True  # v5's step 9 (3.12) is the teardown
+
+
+# --- phase3-v6 against the fake ----------------------------------------------------------------
+#
+# The real sessions/phase3-v6.toml, run in-process (FakeClock: the 16-minute wait and the 2-minute
+# polls take no time) with local steps as real `cloudgpu` subprocesses against FakeLambda and the
+# ssh shim. Only the session's config/profiles are swapped for the fake's `box` (the file's point at
+# the user's real configs). Remote steps run in the local-bash sandbox with STUB_BIN first on PATH:
+# test-only stand-ins for sudo/systemctl/journalctl, so nothing runs as root or touches this Mac's
+# services or /etc.
+
+STUBS = {
+    # sudo: drops `-u user`, runs the rest only if every absolute path it names is in the sandbox.
+    "sudo": '''#!/bin/bash
+[ "$1" = "-u" ] && shift 2
+for a in "$@"; do case "$a" in /*) case "$a" in "$CHECK_SANDBOX"*) ;; *) echo "stub sudo: skipped $*"; exit 0;; esac;; esac; done
+case "$1" in systemctl|journalctl) exec "$(dirname "$0")/$1" "${@:2}";; esac
+exec "$@"
+''',
+    "systemctl": '''#!/bin/bash
+case "$1 $2" in
+  "is-active "*) [ -e "$CHECK_SANDBOX/.timer-stopped" ] && { echo inactive; exit 3; }; echo active;;
+  "stop cloudgpu-datasync.timer") cp "$FAKE_CLOCK_FILE" "$CHECK_SANDBOX/.timer-stopped";;
+  "start cloudgpu-datasync.service") cp "$FAKE_CLOCK_FILE" "$CHECK_SANDBOX/.last-sync";;
+  *) echo "stub systemctl: $*";;
+esac
+''',
+    # ls: the instance's app files are root-owned (cloudgpu provisions as root); here they're the tester's.
+    "ls": '''#!/bin/bash
+/bin/ls "$@" | sed -E "s/^([-dl][^ ]+ +[0-9]+) +$(id -un) +$(id -gn) /\\1 root root /"
+exit "${PIPESTATUS[0]}"
+''',
+    "journalctl": '''#!/bin/bash
+echo "cloudgpu-datasync: sync ok"
+''',
+}
+
+
+# In front of the 3.2 recording shims: the remote `datasync restore` answers as v6's fresh
+# filesystem would the first time (an empty prefix) and as an already-restored one after.
+V6_RESTORE_SHIM = '''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+while args and args[0].startswith("-"):
+    args = args[2:]
+command = " ".join(args[1:])
+if " datasync restore" in command:
+    with open(os.environ["FAKE_SHIM_LOG"], "a") as log:
+        log.write(json.dumps({"tool": "ssh", "host": args[0], "command": command}) + "\\n")
+    done = os.environ["FAKE_RESTORE_DONE"]
+    if os.path.exists(done):
+        sys.stderr.write(">>> This filesystem was already restored from b2:bkt/small at 2026-11-16T10:00:00Z; nothing downloaded.\\n")
+    else:
+        open(done, "w").close()
+        sys.stderr.write(">>> restore copied from b2:bkt/small: 0 restored, 5 with nothing in the bucket; the caller records it\\n")
+    sys.exit(0)
+from cloudgpu.local import lambda_api
+if not any(i.get("status") in ("booting", "active") for i in lambda_api.list_instances()):
+    sys.stderr.write("ssh: connect to host port 22: Connection refused\\n")
+    sys.exit(255)
+box = os.environ["CHECK_SANDBOX"]
+if " datasync start" in command and os.path.exists(box + "/.timer-stopped"):
+    os.remove(box + "/.timer-stopped")
+if " autoterminate --hours 0.1 " in command:
+    # The guard, ~6 minutes on: its last sync fails (the key is gone), it logs that, then terminates.
+    os.makedirs(box + "/cloudgpu", exist_ok=True)
+    with open(box + "/cloudgpu/guard.log", "a") as f:
+        f.write("2026-12-05T10:06:00Z final sync failed: rclone.conf missing; terminating anyway\\n")
+    lambda_api.terminate_instances([command.split("--instance-id ")[1].split()[0]])
+if command.endswith(" status"):
+    import subprocess
+    out = subprocess.run([sys.executable, os.environ["FAKE_NEXT_SSH"], *sys.argv[1:]], capture_output=True, text=True)
+    data = json.loads(out.stdout)
+    now = float(open(os.environ["FAKE_CLOCK_FILE"]).read())
+    last = float(open(box + "/.last-sync").read()) if os.path.exists(box + "/.last-sync") else None
+    data["sync"] = {"remote": "b2:bkt/small", "interval_minutes": 5,
+                    "timer_active": not os.path.exists(box + "/.timer-stopped"),
+                    "last_success": last and "2026-12-05T10:00:00Z", "age_seconds": last and now - last}
+    print(json.dumps(data))
+    sys.exit(out.returncode)
+os.execv(sys.executable, [sys.executable, os.environ["FAKE_NEXT_SSH"], *sys.argv[1:]])
+'''
+
+
+class FileClock(FakeClock):
+    """FakeClock that also writes its time to a file, so the stubs and shims share the session's clock."""
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+        path.write_text(str(self.t))
+
+    def sleep(self, seconds):
+        super().sleep(seconds)
+        self.path.write_text(str(self.t))
+
+
+def test_phase3_v6_runs_against_the_fake(tmp_path, monkeypatch):
+    import dataclasses
+    import os
+
+    from cloudgpu.check import runner
+    from cloudgpu.local import lambda_api
+    stub_bin = tmp_path / "stub-bin"
+    stub_bin.mkdir()
+    for name, text in STUBS.items():
+        (stub_bin / name).write_text(text)
+        (stub_bin / name).chmod(0o755)
+    out = tmp_path / "out"
+    sandbox = out / "remote-sandbox"
+    (sandbox / "cloudgpu").mkdir(parents=True)
+    (sandbox / "cloudgpu" / "state.json").write_text('{"restore": {"prefix": "v2probe-v6", "restored": 0}}\n')
+    for marker in ("apps/comfyui", "apps/ai-toolkit/venv", "venvs/comfyui"):  # what provisioning leaves
+        (sandbox / marker).mkdir(parents=True)
+        (sandbox / marker / ".cloudgpu-app-shared").touch()
+    clock = FileClock(tmp_path / "clock")
+
+    s = session_mod.load(Path(__file__).parent.parent / "sessions" / "phase3-v6.toml")
+    s = dataclasses.replace(s, config="box", profiles=[])
+    with FakeLambda() as fake:
+        # run_cloudgpu with a no-op command writes configs/box.toml and gives the env the CLI needs.
+        import sys
+
+        from tests.test_datasync_up_3_2 import SYNC, _rclone_conf, _shim_env
+
+        run_cloudgpu(fake, tmp_path, ["--help"], config_extra=SYNC)
+        _rclone_conf(tmp_path)
+        shim_env = _shim_env(tmp_path)
+        front = tmp_path / "restore-shim"
+        front.mkdir()
+        (front / "ssh").write_text(V6_RESTORE_SHIM.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
+        (front / "ssh").chmod(0o755)
+        shim_env["FAKE_NEXT_SSH"] = os.path.join(shim_env["PATH"].split(os.pathsep)[0], "ssh")
+        shim_env["FAKE_RESTORE_DONE"] = str(tmp_path / "restored")
+        monkeypatch.chdir(tmp_path)
+        for k, v in {
+            **shim_env, "PATH": os.pathsep.join([str(stub_bin), str(front), shim_env["PATH"]]),
+            "HOME": str(tmp_path / "home"), "COLUMNS": "200", lambda_api.API_BASE_ENV: fake.base_url,
+            "http_proxy": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9",
+            "FAKE_SHIM_LOG": str(tmp_path / "shim-calls.jsonl"), "FAKE_SHIM_FILESYSTEM": fake.filesystems[0],
+            "LAMBDA_API_KEY": DUMMY_KEY, "CHECK_SANDBOX": str(sandbox),
+            "FAKE_CLOCK_FILE": str(clock.path), **LOCAL_BASH,
+        }.items():
+            monkeypatch.setenv(k, v)
+        lines: list[str] = []
+        with _App(8188), _App(8675):  # the apps, on their own ports (the shim forwards to this machine)
+            rc = runner.run(s, out, echo=lambda t="", err=False: lines.append(t), clock=clock)
+    verdict = json.loads((out / "verdict.json").read_text())
+    print("\n".join(lines))
+    for st in verdict["steps"]:
+        print(f"{st['status']:8} {st['id']}  {st.get('reason', '')}")
+    assert rc == 0, [(st["id"], st.get("reason")) for st in verdict["steps"] if st["status"] == "fail"]
+    statuses = {st["status"] for st in verdict["steps"]}
+    assert statuses == {"pass", "manual"}, statuses
+    assert sum(st["status"] == "pass" for st in verdict["steps"]) == 23
+    assert verdict["teardown"]["ok"] is True, verdict["teardown"]
+    calls = [json.loads(line)["command"] for line in (tmp_path / "shim-calls.jsonl").read_text().splitlines()]
+    assert any(" datasync restore" in c for c in calls) and any("--hours 0.1 " in c for c in calls)
