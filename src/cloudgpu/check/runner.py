@@ -382,7 +382,7 @@ def run(session: Session, out_dir: Path, echo=click.echo) -> int:
 
 def _table(verdict: dict, out_dir: Path, echo) -> None:
     rows = [(s["id"], s["kind"], s["status"], s["reason"]) for s in verdict["steps"]]
-    w = max([len(r[0]) for r in rows] + [4])
+    w = max([len(r[0]) for r in rows] + [len("teardown")])
     echo("")
     echo(f"{'step':<{w}}  {'kind':<6}  {'result':<7}  reason")
     for sid, kind, status, reason in rows:
