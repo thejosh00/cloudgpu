@@ -1,6 +1,6 @@
 # cloudgpu — architecture
 
-Last checked against: `ac72145` on 2026-12-05 (gpu-check-runner M2 added wait/poll/interrupt/probe steps and the phase3-v6 fake run; branch not yet landed)
+Last checked against: `bb0d13a` on 2026-12-05 (gpu-check-runner M2 added wait/poll/interrupt/probe steps, rebased on 6.2 idle window and 6.3 default cap)
 
 ## Purpose and boundaries
 
