@@ -25,7 +25,8 @@ timeout = "2m"
 [[step]]
 id = "s0-no-instance"
 local = ["status"]
-want = { absent = ['Traceback'] }
+# A fresh config has no instance yet: `status` says so and exits 2 (a usage error), not 0.
+want = { exit = 2, output = ['has no running instance yet'], absent = ['Traceback'] }
 timeout = "2m"
 
 [[step]]
