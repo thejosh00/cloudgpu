@@ -1606,3 +1606,26 @@ def test_phase3_v8_runs_against_the_fake(tmp_path, monkeypatch):
     assert wall < 300, f"the session took {wall:.0f}s: the overrun step ran on"
     assert verdict["teardown"]["ok"] is True, verdict["teardown"]
     assert any(" datasync restore" in c for c in calls) and any("--hours 0.1 " in c for c in calls)
+
+
+def test_runner_captures_a_long_rich_message_from_a_local_step_on_one_line(monkeypatch, tmp_path):
+    # Catches: rich wrapping at 80 columns in a local step's capture (the pipe isn't a terminal), which split
+    # phase3-v8's restore count over two lines so its literal several-word pattern failed on a right `up`.
+    import sys
+
+    from cloudgpu.check import runner
+
+    phrase = "0 restored, 5 with nothing in the bucket"
+    message = ">>> restore copied from b2:cloudgpu-sync-bucket/v2probe/lambda-nfs-v2sync: " + phrase
+    assert len(message) > 80 and message.index(phrase) < 80 < message.index(phrase) + len(phrase)
+    monkeypatch.delenv("COLUMNS", raising=False)  # whatever width the child gets, the runner gives it
+    monkeypatch.delenv("LINES", raising=False)
+    # The step prints through cloudgpu's own console (display.info, as `up` reports), not click.
+    script = "import sys; from cloudgpu.local import display; display.info(sys.argv[1])"
+    monkeypatch.setattr(runner, "_cli_argv", lambda args: [sys.executable, "-c", script, message])
+    s = session_mod.load(_write(tmp_path,
+        'name = "wrap"\nconfig = "box"\n\n[[step]]\nid = "say"\nlocal = ["status"]\n'
+        f"want = {{ exit = 0, output = ['{phrase}'] }}\ntimeout = \"1m\"\n"))
+    outcome, _, output = runner._once(s.steps[0], s, None, {}, runner.Clock())
+    assert message in output.splitlines(), output
+    assert outcome.status == "pass", (outcome.reason, output)
