@@ -14,6 +14,18 @@ reference, a VCS URL, a local directory, a file:// URL, an editable) refuses the
 naming it. The kept list goes into a file the installer writes (write_frozen), which ubuntu then
 installs with ``--no-deps``, so pip as ubuntu sees only exact names and versions from its index.
 
+One exception, for an app's own requirements only (4.4-vcs, gate 027 "Fix it"): an app whose
+installer passes ``vcs_allow`` may have a requirement from git, if pip's report shows it is a git
+URL over https to a repository on that allowlist and gives its exact commit (40 hex). It is
+frozen to ``name @ git+https://<repository>.git@<commit>``, built from the allowlist entry and the
+commit alone, and installed with ``--no-deps`` like the rest. The allowlist lives in cloudgpu's own
+code (AI Toolkit's: ``github.com/huggingface/diffusers``, which its upstream requirements install
+from git), never in anything under ``apps/``. What ubuntu's pip builds is then upstream's code at a
+fixed commit: the same trust as a package from the index, whose build also runs as ubuntu. Custom
+nodes' requirements never get an allowlist, so a VCS URL there is refused, even an allowlisted one;
+so is any other VCS URL, a branch or tag without a commit, a non-https scheme, a local path, a
+direct archive URL and ``-e``, for apps and custom nodes alike.
+
 Known limit (decided at gate 007, "As the item suggests, gap documented"): the package *names*
 are still chosen by a file cloudgpu-app can write. This keeps setup code from that file, and local
 and VCS references, away from ubuntu's pip, but any package on the index can be named, and once
@@ -27,6 +39,7 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Collection
 from urllib.parse import urlsplit
 
 from .run_as_app import app_step
@@ -45,6 +58,25 @@ _VERSION = re.compile(
 _INDEX_SCHEMES = ("https", "http")
 FROM_INDEX = ("custom node and app requirements must come from a package index "
               "(name and version, no direct references, VCS URLs, local paths or -e)")
+
+
+# A git requirement's exact commit, and an allowlist entry's shape: a GitHub repository, as
+# ``github.com/<owner>/<repo>``, lower case (4.4-vcs).
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+_REPO = re.compile(r"github\.com/[a-z0-9_.-]+/[a-z0-9_.-]+")
+_VCS_LINE = re.compile(r"(?P<name>[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?) @ git\+https://"
+                       r"(?P<repo>github\.com/[a-z0-9_.-]+/[a-z0-9_.-]+)\.git@[0-9a-f]{40}")
+
+
+def _app_rule(vcs_allow: Collection[str]) -> str:
+    return ("an app's requirements must come from a package index (name and version, no direct "
+            "references, local paths or -e), or from git over https at an exact 40-hex commit of "
+            "a repository its installer allowlists (" + ", ".join(sorted(vcs_allow)) + "); "
+            "no other VCS URLs")
+
+
+NODE_VCS = ("a VCS URL is allowed only in an app's own requirements, from a repository its "
+            "installer allowlists; never in a custom node's")
 
 
 class NotFrozen(RuntimeError):
@@ -78,12 +110,52 @@ def _describe(item, n: int) -> str:
     return what
 
 
-def _frozen_line(item) -> str | None:
-    """``name==version`` for a report item installed from a package index, else None."""
-    if not isinstance(item, dict) or item.get("is_direct"):
+def _git_repository(url) -> str | None:
+    """``github.com/<owner>/<repo>`` (lower case) for a plain https git URL to a GitHub
+    repository, else None: no user, password, port, query, fragment or extra path."""
+    if not isinstance(url, str):
+        return None
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme != "https" or parts.netloc.lower() != "github.com" or port is not None \
+            or parts.query or parts.fragment or "@" in url:
+        return None
+    path = parts.path[:-4] if parts.path.endswith(".git") else parts.path
+    repo = ("github.com" + path).lower()
+    return repo if _REPO.fullmatch(repo) else None
+
+
+def _vcs_line(item, vcs_allow: Collection[str]) -> str | None:
+    """``name @ git+https://<repository>.git@<commit>`` for a report item pip would build from a
+    git commit of an allowlisted repository, else None. The line is made from the allowlist entry
+    and the commit id alone, so nothing else in the report reaches it."""
+    meta, info = item.get("metadata"), item.get("download_info")
+    name = meta.get("name")
+    vcs = info.get("vcs_info")
+    if not vcs_allow or not valid_name(name) or set(info) != {"url", "vcs_info"} \
+            or not isinstance(vcs, dict) or vcs.get("vcs") != "git":
+        return None
+    commit, repo = vcs.get("commit_id"), _git_repository(info.get("url"))
+    if repo is None or repo not in vcs_allow or not isinstance(commit, str) \
+            or not _COMMIT.fullmatch(commit):
+        return None
+    return f"{normalise(name)} @ git+https://{repo}.git@{commit}"
+
+
+def _frozen_line(item, vcs_allow: Collection[str] = ()) -> str | None:
+    """``name==version`` for a report item installed from a package index, else (only with
+    ``vcs_allow``, an app's own) its pinned git line (_vcs_line), else None."""
+    if not isinstance(item, dict):
         return None
     meta, info = item.get("metadata"), item.get("download_info")
     if not isinstance(meta, dict) or not isinstance(info, dict):
+        return None
+    if "vcs_info" in info:
+        return _vcs_line(item, vcs_allow)
+    if item.get("is_direct"):
         return None
     name, version = meta.get("name"), meta.get("version")
     if not valid_name(name) or not valid_version(version):
@@ -97,10 +169,16 @@ def _frozen_line(item) -> str | None:
     return f"{normalise(name)}=={version}"
 
 
-def parse_report(text: str, requirements: str = "the requirements") -> list[str]:
+def parse_report(text: str, requirements: str = "the requirements", *,
+                 vcs_allow: Collection[str] = ()) -> list[str]:
     """The sorted, de-duplicated ``name==version`` lines in a pip installation report (JSON,
     version "1"). Raises NotFrozen naming every item that isn't from a package index, or if
-    ``text`` isn't such a report. Only data is read; nothing in the report is run."""
+    ``text`` isn't such a report. Only data is read; nothing in the report is run.
+
+    ``vcs_allow`` (``github.com/<owner>/<repo>`` entries) is for an app's own requirements only,
+    passed by its installer from cloudgpu's code: an item pip would build from a git commit of one
+    of those repositories is kept as its pinned git line (_vcs_line). Custom nodes pass none."""
+    vcs_allow = _check_allowlist(vcs_allow)
     try:
         report = json.loads(text)
     except ValueError as e:
@@ -111,18 +189,39 @@ def parse_report(text: str, requirements: str = "the requirements") -> list[str]
                         f"version 1")
     lines: dict[str, str] = {}
     refused = []
+    vcs_refused = False
     for n, item in enumerate(report["install"], 1):
-        line = _frozen_line(item)
+        line = _frozen_line(item, vcs_allow)
         if line is None:
             refused.append(_describe(item, n))
+            vcs_refused = vcs_refused or _is_vcs(item)
             continue
-        name = line.split("==", 1)[0]
+        name = re.split(r"==| @ ", line, maxsplit=1)[0]
         if lines.setdefault(name, line) != line:
             refused.append(f"{name} (two versions: {lines[name]} and {line})")
     if refused:
+        if vcs_allow:
+            rule = _app_rule(vcs_allow)
+        else:
+            rule = FROM_INDEX + (f"; {NODE_VCS}" if vcs_refused else "")
         raise NotFrozen(f"{requirements} can't be installed: " + "; ".join(refused)
-                        + f". {FROM_INDEX}")
+                        + f". {rule}")
     return sorted(lines.values())
+
+
+def _is_vcs(item) -> bool:
+    info = item.get("download_info") if isinstance(item, dict) else None
+    return isinstance(info, dict) and "vcs_info" in info
+
+
+def _check_allowlist(vcs_allow: Collection[str]) -> frozenset[str]:
+    """``vcs_allow`` as a frozenset, each entry exactly ``github.com/<owner>/<repo>``."""
+    if isinstance(vcs_allow, str):
+        raise TypeError("vcs_allow is a collection of repositories, not one string")
+    bad = [r for r in vcs_allow if not isinstance(r, str) or not _REPO.fullmatch(r)]
+    if bad:
+        raise ValueError(f"not github.com/<owner>/<repo> in lower case: {bad!r}")
+    return frozenset(vcs_allow)
 
 
 def _tail(text: str, lines: int = 20) -> str:
@@ -130,14 +229,16 @@ def _tail(text: str, lines: int = 20) -> str:
 
 
 def resolve_as_app(venv_dir: str, requirements: str, *, constraints: str | None = None,
-                   index_url: str | None = None, step=app_step, timeout: float = 1800) -> list[str]:
+                   index_url: str | None = None, vcs_allow: Collection[str] = (), step=app_step,
+                   timeout: float = 1800) -> list[str]:
     """Resolve ``requirements`` against the venv as cloudgpu-app, without installing anything,
     and return what would be installed as sorted ``name==version`` lines (empty if nothing new).
 
     ``requirements`` is cloudgpu-app-writable, so only cloudgpu-app's pip ever reads it, with
     ``--dry-run``; its report is parsed here as data (parse_report). ``constraints`` (a pip ``-c``
     file, as locks.node_constraints writes) and ``index_url`` (the torch CUDA index, as an extra
-    index) shape the resolution as they would an install. Raises NotFrozen if pip is too old for
+    index) shape the resolution as they would an install. ``vcs_allow`` is an app's own git
+    allowlist (parse_report); custom nodes never pass one. Raises NotFrozen if pip is too old for
     ``--report``, can't resolve, or names anything not from a package index; CouldNotRun if the
     step can't run as cloudgpu-app.
     """
@@ -157,21 +258,31 @@ def resolve_as_app(venv_dir: str, requirements: str, *, constraints: str | None 
                             f"22.2 or later); rebuild the venv to upgrade it")
         raise NotFrozen(f"pip couldn't resolve {requirements} (exit {result.returncode}):\n"
                         f"{_tail(err)}")
-    return parse_report(result.stdout or "", requirements)
+    return parse_report(result.stdout or "", requirements, vcs_allow=vcs_allow)
 
 
-def write_frozen(lines: list[str]) -> str:
-    """Write ``lines`` (each exactly ``name==version``) to a new temp file, 0644, and return its
-    path; the caller deletes it. Runs as the installer's user (not cloudgpu-app), so cloudgpu-app
-    can't change what ubuntu's pip then installs from it. Raises NotFrozen, writing nothing, if a
-    line is anything else."""
+def write_frozen(lines: list[str], *, vcs_allow: Collection[str] = ()) -> str:
+    """Write ``lines`` (each exactly ``name==version``, or, for a repository in ``vcs_allow``,
+    ``name @ git+https://<repository>.git@<40-hex commit>``) to a new temp file, 0644, and return
+    its path; the caller deletes it. Runs as the installer's user (not cloudgpu-app), so
+    cloudgpu-app can't change what ubuntu's pip then installs from it. Raises NotFrozen, writing
+    nothing, if a line is anything else."""
+    vcs_allow = _check_allowlist(vcs_allow)
     bad = []
     for line in lines:
-        name, sep, version = line.partition("==") if isinstance(line, str) else ("", "", "")
+        if not isinstance(line, str):
+            bad.append(repr(line))
+            continue
+        pinned = _VCS_LINE.fullmatch(line)
+        if pinned and pinned["repo"] in vcs_allow:
+            continue
+        name, sep, version = line.partition("==")
         if not sep or not valid_name(name) or not valid_version(version):
             bad.append(repr(line))
     if bad:
-        raise NotFrozen("not name==version: " + ", ".join(bad))
+        raise NotFrozen("not name==version"
+                        + (" or an allowlisted git commit" if vcs_allow else "")
+                        + ": " + ", ".join(bad))
     fd, path = tempfile.mkstemp(prefix="cloudgpu-frozen.", suffix=".txt")
     try:
         with os.fdopen(fd, "w") as f:

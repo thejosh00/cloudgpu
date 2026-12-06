@@ -29,6 +29,7 @@ import pwd
 import stat
 import tempfile
 import time
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any, Callable
 
@@ -227,7 +228,8 @@ def create_venv(venv_dir: str, *, run: Callable[..., Any] | None = None,
 
 
 def install_requirements_as_app(venv_dir: str, requirements: str, *, timeout: int,
-                                constraints: str | None = None) -> None:
+                                constraints: str | None = None,
+                                vcs_allow: Collection[str] = ()) -> None:
     """Install what ``requirements`` names into a sealed venv: resolved as cloudgpu-app, installed
     by the installer from a frozen list.
 
@@ -235,16 +237,19 @@ def install_requirements_as_app(venv_dir: str, requirements: str, *, timeout: in
     cloudgpu-app's pip reads it, with ``--dry-run`` (frozen.resolve_as_app). What it would install
     is frozen to strict ``name==version`` lines in an installer-owned file, which the installer's
     pip installs with ``--no-deps`` from the installer's own indexes (PyPI, plus the torch CUDA
-    index); an ``--index-url`` the requirements file names isn't passed on. Raises NotFrozen,
+    index); an ``--index-url`` the requirements file names isn't passed on. ``vcs_allow`` is for
+    an app's own requirements only (AI Toolkit's git diffusers, 4.4-vcs): git requirements from
+    those repositories are frozen to their exact commit (frozen.parse_report); custom nodes never
+    pass one. Raises NotFrozen,
     CouldNotRun or UnsafePipInput rather than install anything else.
     """
     index_url = torch_index_url()
     lines = resolve_as_app(venv_dir, requirements, constraints=constraints, index_url=index_url,
-                           timeout=timeout)
+                           vcs_allow=vcs_allow, timeout=timeout)
     if not lines:
         log(f"Nothing new to install for {requirements}")
         return
-    frozen = write_frozen(lines)
+    frozen = write_frozen(lines, vcs_allow=vcs_allow)
     try:
         args = ["--no-deps", "-r", frozen]
         if index_url:

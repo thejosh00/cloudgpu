@@ -31,6 +31,12 @@ AITOOLKIT_SYNC_PATHS = ("apps/ai-toolkit/datasets", "apps/ai-toolkit/output")
 NODE_VERSION = "22.17.1"  # README requires Node > 20
 
 # Run as cloudgpu-app (see _patched_requirements). argv: the requirements file, the file to write.
+# The git repositories AI Toolkit's own upstream requirements may install from, each frozen to the
+# exact commit pip resolves (4.4-vcs, gate 027 "Fix it"). Its requirements_base.txt names diffusers
+# from GitHub at a commit; nothing else in them is from git. Declared in cloudgpu's code, never
+# read from the app's files, and never given to custom nodes (frozen.parse_report).
+VCS_ALLOW = frozenset({"github.com/huggingface/diffusers"})
+
 _FLATTEN_REQUIREMENTS = r"""
 import os, re, sys
 
@@ -357,7 +363,7 @@ class AIToolkitInstaller(AppInstaller):
             return
         phase("Installing AI Toolkit requirements...")
         install_requirements_as_app(self.venv_dir, self._patched_requirements(requirements),
-                                    timeout=1800)
+                                    timeout=1800, vcs_allow=VCS_ALLOW)
         self._install_torchcodec()
 
     def _patched_requirements(self, requirements: str) -> str:
