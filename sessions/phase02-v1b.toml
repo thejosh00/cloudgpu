@@ -1,0 +1,59 @@
+# Phases 0 and 2 on a real instance, session v1, part b: ~/.otto/runs/16/artifacts/phase0-session.md section 14
+# (a config that lists its profiles brings everything back, plan item 2.1) and section 15's tidy-up. A session
+# runs against one config, and this one is p02-listed.toml (same filesystem v2p02, profiles listed in it), so
+# it is its own short file. Run it STRAIGHT AFTER phase02-v1.toml (see its top comment for what to prepare).
+#   cloudgpu check --dry-run sessions/phase02-v1b.toml   # spends nothing
+#   cloudgpu check sessions/phase02-v1b.toml             # ~45 min, at most 69 min by the step timeouts; ~$1-1.50
+# Needs: phase02-v1 run (its teardown terminated the instance; v2p02 kept, holding both apps and both profiles'
+# files), no instance up on the account.
+#
+# Teardown is section 15: `down -y --skip-sync --delete-filesystem`, deleting v2p02, the session's own
+# filesystem (never the person's). It is tidy-up only:
+# none "teardown: deletes v2p02; proves no instance-checks line"
+# Section 15's optional wait for the 4-hour cap is left out: phase02-v1's s13 showed the guard firing twice.
+name = "phase02-v1b"
+config = "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-cfg/p02-listed.toml"
+# No session profiles: the config lists them, and the point is an `up` with no -P.
+teardown = { delete_filesystem = true }
+
+# --- 14. A config that lists its profiles brings everything back (2.1) --------------------------------------
+
+# 2.1 "After a termination, `cloudgpu up -C <config>` with profiles listed in the config and no `-P`"
+[[step]]
+id = "s14-no-instance"
+# "After a termination": phase02-v1's teardown left nothing running on the account.
+local = ["lambda", "instances"]
+want = { exit = 0, absent = ['\b(active|booting|unhealthy)\b'] }
+timeout = "2m"
+stop_on_fail = true
+
+# 2.1 "After a termination, `cloudgpu up -C <config>` with profiles listed in the config and no `-P`"
+# 2.3 "Time the" ("verify" step: about 10 s after an `up` that provisioned): 'Step 7/8 done in'
+[[step]]
+id = "s14-up"
+# A new instance on the same filesystem; step 5 provisions both listed profiles without being asked, in the
+# config's order; the services are restarted and verified.
+local = ["up"]
+want = { exit = 0, output = ['Launched ', "(?s)Step 5/8: provision.*Provisioning 'v2-probe'[.]{3}.*Provisioning 'v2-probe-aitk'[.]{3}.*Step 6/8: restart services", 'Restarting service', 'running: .*comfyui', 'running: .*ai-toolkit', 'Step 7/8 done in \d+(m\d\d)?s', "Config '.*' is up"], absent = ['Nothing to provision', 'Traceback'] }
+timeout = "60m"
+
+# 2.1 "After a termination, `cloudgpu up -C <config>` with profiles listed" ("... and their services running")
+[[step]]
+id = "s14-status"
+local = ["status"]
+want = { exit = 0, output = ['comfyui\W+installed\W+active', 'ai-toolkit\W+installed\W+active'], absent = ['Traceback'] }
+timeout = "3m"
+
+# 2.1 "After a termination, `cloudgpu up -C <config>` with profiles listed" ("... and their services running")
+[[step]]
+id = "s14-is-active"
+remote = "systemctl is-active comfyui ai-toolkit"
+want = { exit = 0, output = ['^active$'] }
+timeout = "2m"
+
+# 2.1 "After a termination, `cloudgpu up -C <config>` with profiles listed" ("brings back the instance": one)
+[[step]]
+id = "s14-one-instance"
+local = ["lambda", "instances"]
+want = { exit = 0, output = ['\bactive\b'], absent = ['(?s)\b(active|booting|unhealthy)\b.*\b(active|booting|unhealthy)\b'] }
+timeout = "2m"

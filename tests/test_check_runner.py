@@ -1056,7 +1056,7 @@ def test_phase46_v2_session_parses_and_dry_runs_clean(part):
             assert '# 4.' in block or '# 6.' in block, f"{part}/{sid} names no instance-checks line"
 
 
-def _phase46_run(tmp_path, monkeypatch, part, *, session_path=None):
+def _phase46_run(tmp_path, monkeypatch, part, *, session_path=None, edit=lambda st: st):
     import dataclasses
     import os
 
@@ -1074,6 +1074,7 @@ def _phase46_run(tmp_path, monkeypatch, part, *, session_path=None):
     s = dataclasses.replace(s, config="box", profiles=[], steps=[
         dataclasses.replace(st, stop_on_fail=False, **({"local": ["up"]} if st.local and st.local[0] == "up" else {}))
         for st in s.steps])
+    s = dataclasses.replace(s, steps=[edit(st) for st in s.steps])
     clock = FakeClock()
     with FakeLambda() as fake:
         from tests.test_datasync_up_3_2 import _shim_env
@@ -1259,3 +1260,116 @@ def test_ctrl_c_mid_step_stops_the_steps_whole_group_before_teardown(tmp_path, m
     elapsed = time.monotonic() - t0
     assert elapsed < 20, f"took {elapsed:.0f}s to stop after the Ctrl-C"
     assert _gone(int(pidfile.read_text())), "the grandchild is still running"
+
+
+# --- phase02-v1 (+ v1b): Phase 0 and Phase 2 on an instance, two sessions ------------------------------------
+#
+# The real sessions/phase02-v1.toml and phase02-v1b.toml (v1b: section 14 on the second config, which lists its
+# profiles). Each is dry-run through the CLI; every [[step]] must have a line-naming comment directly above it;
+# then each runs in-process against FakeLambda as the phase46 sessions do (_phase46_run: config and profiles
+# swapped for the fake's `box`, stop_on_fail cleared, instance tools stubbed to print-and-exit-0).
+
+PHASE02 = {"v1": "p02.toml", "v1b": "p02-listed.toml"}
+SESSIONS_DIR = Path(__file__).parent.parent / "sessions"
+
+# What the fake can't express, so these steps fail on their want there (everything else not manual passes):
+#  - remote steps that read a real instance (sealed venvs, cloudgpu-app's uid, systemd, journal, torch, node,
+#    the npm probe, the marker refusal, a pip that hangs): their tools are stubs or absent here;
+#  - `up`/`install`/`provision`/`status` wants that name installer and recovery output (phase stamps, the eight
+#    steps' work, "Venv missing", "provisioning v2-probe again", a service failing) the fake never prints;
+#  - Ctrl-C steps: the fake's `up` ends in seconds, before any Ctrl-C (`after` is raised here so that is certain);
+#  - the guard firing (`autoterminate 0.1` terminates nothing on the fake), so s13-gone/-gone-again time out.
+PHASE02_FAKE_PASSES = {
+    "v1": {"s0-fresh-filesystem", "s0-no-instance", "s1-probe-comfyui", "s1-probe-ai-toolkit", "s4-status",
+           "s4-install-comfyui", "s4-install-ai-toolkit", "s6-fix-unit", "s6-one-instance", "s7-venv-aside",
+           "s7-rm-aside", "s9-rm-aitk-venv", "s10-rm-aitk-venv", "s10-rm-model", "s10-one-instance", "s13-arm",
+           "s13-booted", "s13-one-instance", "s13-arm-again"},
+    "v1b": {"s14-no-instance", "s14-one-instance"},
+}
+
+
+def _phase02_path(part):
+    return SESSIONS_DIR / f"phase02-{part}.toml"
+
+
+@pytest.mark.parametrize("part", PHASE02)
+def test_phase02_v1_session_parses_and_dry_runs_clean(part):
+    from click.testing import CliRunner
+
+    from cloudgpu.cli import cli
+
+    path = _phase02_path(part)
+    result = CliRunner().invoke(cli, ["check", "--dry-run", str(path)])
+    assert result.exit_code == 0, result.output
+    assert "No problems found." in result.output
+    s = session_mod.load(path)
+    assert s.config == f"/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-cfg/{PHASE02[part]}"
+    assert s.delete_filesystem is (part == "v1b")  # v1 keeps v2p02 for v1b, which deletes it
+    if part == "v1":
+        assert s.profiles == ["/Users/joshuahill/.otto/runs/16/artifacts/v2-probe",
+                              "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk"]
+        steps = {st.id: st for st in s.steps}
+        # The prose's bare `up`s provision nothing: `-P ""` keeps the runner from adding the session's profiles.
+        from cloudgpu.check import runner
+        for sid in ("s4-up-bare", "s6-up-fails", "s7-up-rebuilds", "s13-up"):
+            assert runner.local_argv(steps[sid], s)[:3] == ["up", "-P", ""], sid
+        assert runner.local_argv(steps["s1-up"], s)[-1].endswith("/v2-probe,/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk")
+        kinds = {st.kind for st in s.steps}
+        assert {"local", "remote", "manual", "poll", "interrupt", "probe"} <= kinds
+        # The boot Ctrl-C is last, so the runner's teardown `down` is what finds and terminates its instance.
+        assert [st.kind for st in s.steps if st.kind != "manual"][-1] == "interrupt"
+    else:
+        assert s.profiles == []  # the config lists them: v1b's `up` has no -P
+    # Never the person's own configs or profiles.
+    body = "\n".join(line for line in path.read_text().splitlines() if not line.lstrip().startswith("#"))
+    assert not re.search(r'"(small|lora|qwen-image|krea2)"|/small\b|configs/', body)
+
+
+@pytest.mark.parametrize("part", PHASE02)
+def test_phase02_v1_every_step_names_the_line_it_proves(part):
+    # drive-flow.md "On-instance checks": a step without a line-naming comment directly above it proves nothing.
+    path = _phase02_path(part)
+    lines = path.read_text().splitlines()
+    starts = [n for n, line in enumerate(lines) if line.strip() == "[[step]]"]
+    assert len(starts) == len(session_mod.load(path).steps)
+    bare = [lines[n + 1] for n in starts if n == 0 or not _LINE_COMMENT.match(lines[n - 1])]
+    assert not bare, f"steps with no line-naming comment directly above: {bare}"
+    # Only Phase 0, Phase 2 and R3 lines (or "none"), and one comment at the top for the teardown.
+    named = {m.group(1) for line in lines if (m := re.match(r'^# (\S+) "', line))}
+    assert all(re.fullmatch(r"0\.\d+(-fix)?|2\.\d|R3|none", n) for n in named), named
+    top = lines[:starts[0]]
+    if part == "v1":
+        assert '# 0.8 "Ctrl-C a real `cloudgpu up -C <config>` while it waits for the instance to boot"' in top
+    else:
+        assert any(line.startswith('# none "teardown') for line in top)
+
+
+@pytest.mark.parametrize("part", PHASE02)
+def test_phase02_v1_runs_against_the_fake(tmp_path, monkeypatch, part):
+    import dataclasses
+
+    def edit(st):
+        if st.kind == "interrupt":  # the fake's `up` ends first; never a race against a slow test machine
+            return dataclasses.replace(st, after=600.0)
+        if st.local and st.local[0] == "provision":  # the fake has no profiles: a fixed, missing one
+            return dataclasses.replace(st, local=["provision", "-P", str(tmp_path / "no-such-profile")])
+        return st
+
+    s, rc, verdict, alive, filesystems = _phase46_run(tmp_path, monkeypatch, part,
+                                                      session_path=_phase02_path(part), edit=edit)
+    by_status: dict[str, set[str]] = {}
+    for st in verdict["steps"]:
+        by_status.setdefault(st["status"], set()).add(st["id"])
+    manual = {st.id for st in s.steps if st.kind == "manual"}
+    assert by_status.get("manual", set()) == manual
+    assert by_status.get("pass", set()) == PHASE02_FAKE_PASSES[part], by_status
+    assert "not-run" not in by_status, by_status
+    reasons = [st.get("reason", "") for st in verdict["steps"] if st["status"] == "fail"]
+    assert not any("raised" in r or "placeholder" in r.lower() or "no instance to run on" in r for r in reasons), reasons
+    assert rc == 1
+    assert verdict["teardown"]["ok"] is True, verdict["teardown"]
+    assert not alive  # nothing left billing
+    if part == "v1b":
+        assert not filesystems  # the teardown deleted the session's own filesystem (v2p02 on a real run)
+    else:
+        assert filesystems  # v1 keeps it for v1b
