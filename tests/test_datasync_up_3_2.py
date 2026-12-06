@@ -18,7 +18,7 @@ import pytest
 
 from cloudgpu import cli
 from cloudgpu.local import apps, config, configs, profiles
-from tests.fake_lambda import SHIMS, FakeLambda, run_cloudgpu
+from tests.fake_lambda import SHIM_PATH, SHIMS, FakeLambda, run_cloudgpu
 
 PLAN_ORDER = [
     "find or launch the instance",
@@ -77,7 +77,7 @@ def _shim_env(workdir, **extra):
         (shims / name).chmod(0o755)
     (workdir / "kept").mkdir(exist_ok=True)
     return {
-        "PATH": os.pathsep.join([str(shims), str(SHIMS), os.environ["PATH"]]),
+        "PATH": os.pathsep.join([str(shims), SHIM_PATH, os.environ["PATH"]]),
         "FAKE_KEEP_DIR": str(workdir / "kept"),
         "FAKE_SSH_SEEN": str(workdir / "ssh-seen.jsonl"),
         "FAKE_REAL_SSH": str(SHIMS / "ssh"),

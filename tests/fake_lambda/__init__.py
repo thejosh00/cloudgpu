@@ -23,6 +23,9 @@ from pathlib import Path
 
 API_BASE_ENV = "CLOUDGPU_TEST_LAMBDA_API_BASE"
 SHIMS = Path(__file__).parent / "shims"
+# The shims start `#!/usr/bin/env python3`: the tests' own interpreter's dir comes next on PATH, so they run on
+# it, not on whatever python3 the system has first (macOS's /usr/bin/python3 is 3.8, too old for them).
+SHIM_PATH = os.pathsep.join([str(SHIMS), str(Path(sys.executable).parent)])
 
 # What a launch can do. `start_*` modes leave a live instance behind the failed reply.
 LAUNCH_MODES = {
@@ -432,7 +435,7 @@ def run_cloudgpu(
         state_file.write_text(json.dumps(state))
     shim_log = workdir / "shim-calls.jsonl"
     env = {
-        "PATH": f"{SHIMS}{os.pathsep}{os.environ['PATH']}",
+        "PATH": f"{SHIM_PATH}{os.pathsep}{os.environ['PATH']}",
         "HOME": str(workdir / "home"),
         "COLUMNS": "200",
         API_BASE_ENV: base_url or fake.base_url,
