@@ -1,0 +1,347 @@
+# Phase 3 on a real instance, session v10: phase3-v9 again with its two wrong wants fixed. v9 (95 min, ~$3.16)
+# failed s1-markers, whose want predated 4.4 (app markers are root cloudgpu-app now; sealed venvs carry
+# .cloudgpu-sealed, not the shared marker), and s7-gone, whose poll took "terminating" for gone, so s8-up-again
+# was refused. New: s7-gone waits (up to 40 min) until the instance is absent or terminated; 3.4 with the timer
+# running (s2-status-synced, s2-last-success); 3.13's empty prefix as the instance's rclone sees it (s1-lsf-empty);
+# 8.4's guard: the apps' activity readers in the guard's config and its activity log lines (s1-guard-*).
+# Step ids carry v5's section numbers (s1-, s2-, ...).
+#   cloudgpu check --dry-run sessions/phase3-v10.toml   # spends nothing
+#   cloudgpu check sessions/phase3-v10.toml             # ~2.5-3 h, mostly waiting; roughly $5-8; always tears down
+# Time and cost: the two `up`s that install are bounded at 90 + 60 min; s7-gone may wait up to 40 min for
+# Lambda to finish terminating; the rest is waits and quick steps.
+#
+# Teardown is v5's step 9, `down -y --skip-sync --delete-filesystem`, so its transcript is that check:
+# 3.12 "down -C <cfg> -y --skip-sync --delete-filesystem"
+#
+# Not in this session (one session runs against one config, and the runner can't drop a connection):
+#   - 3.4's sync-off half and 3.8's earlier-warnings half need a second config (I33): run them by hand or as
+#     their own session.
+#   - 8.3 (`forward` surviving a dropped ssh connection) needs `forward` running in the background while a step
+#     kills its sshd child and a probe goes through it; the runner runs one step at a time and its only
+#     `forward` is the probe's own, short-lived one, so 8.3 can't be a step here.
+#
+# Before running (by hand, as v5's step 0 did; the runner never deletes a filesystem as a step):
+#   - `sync-v10.toml` beside v5's configs (the driver writes it before the run): filesystem v2sync10, a NEW,
+#     empty prefix v2probe-v10 (v9 used v2sync9 / v2probe-v9; "0 restored" needs a prefix nothing has written to),
+#     and idle_terminate_minutes = 150, so the guard takes activity readings (8.4).
+#   - No leftover v2sync* filesystem billing (`cloudgpu lambda filesystems`; delete it by hand if so).
+#     v2sync9 was deleted by v9's teardown.
+#   - The v2-probe profile's comfylib.py matches today's code:
+#     cmp /Users/joshuahill/.otto/runs/16/artifacts/v2-probe/comfylib.py src/cloudgpu/templates/comfyui/comfylib.py
+# Browser and B2-console checks are `manual`: the verdict lists them as not run, with what to look at.
+name = "phase3-v10"
+config = "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-cfg/sync-v10.toml"
+profiles = ["/Users/joshuahill/.otto/runs/16/artifacts/v2-probe", "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk"]
+teardown = { delete_filesystem = true }
+
+# --- 0. Before anything launches -----------------------------------------------------------------
+
+# 3.13 "up onto a fresh, empty B2 prefix"
+[[step]]
+id = "s0-filesystems"
+local = ["lambda", "filesystems"]
+want = { exit = 0 }
+timeout = "2m"
+
+# 3.13 "up onto a fresh, empty B2 prefix"
+[[step]]
+id = "s0-no-instance"
+local = ["status"]
+# A fresh config has no instance yet: `status` says so and exits 2 (a usage error), not 0.
+want = { exit = 2, output = ['has no running instance yet'], absent = ['Traceback'] }
+timeout = "2m"
+
+# 3.2 "After an hour of the timer at the default interval"
+[[step]]
+id = "s0-b2-empty-prefix"
+manual = "B2 console: the bucket has no folder for sync-v10's prefix (v2probe-v10); v2probe-v4/ still holds p3-probe.txt files. Note B2's class C transaction count and the time (s6 needs it)."
+
+# --- 1. A fresh filesystem, an empty prefix, both apps (3.13) -------------------------------------
+
+# 3.13 "up onto a fresh, empty B2 prefix"
+# 3.2 "After cloudgpu up with [sync]"
+# 3-up-slow-install "A fresh up onto a new filesystem installs both apps in under ~60 min"
+# 4.4-vcs "a fresh up with AI Toolkit gets past Installing AI Toolkit requirements"
+[[step]]
+id = "s1-up"
+local = ["up"]
+# A phase stamp as remote/utils.py phase() prints it: log(f"[{time.strftime('%H:%M:%SZ', ...)} {elapsed_since_start()}] {msg}"),
+# log's ">>> " prefix, elapsed as +12s, +3m05s or +1h02m03s. 90m: a fresh `up` took ~45 min in v3; room without hiding a hang.
+want = { exit = 0, output = ['Setting up sync to ', '0\s+restored,\s+5\s+with\s+nothing\s+in\s+the\s+bucket', 'Sync timer running\.', '>>> \[\d\d:\d\d:\d\dZ \+(\d+h\d\dm\d\ds|\d+m\d\ds|\d+s)\] \S', 'Installing AI Toolkit requirements\.\.\.'], absent = ['Traceback', 'Enter passphrase', '(?i)connection (was )?lost', '(?i)lost the ssh connection', 'NotFrozen'] }
+timeout = "90m"
+stop_on_fail = true
+
+# 3-up-slow-install "A fresh up onto a new filesystem installs both apps in under ~60 min"
+[[step]]
+id = "s1-probe-comfyui"
+probe = { port = 8188, path = "/", status = 200 }
+timeout = "3m"
+
+# 3-up-slow-install "A fresh up onto a new filesystem installs both apps in under ~60 min"
+[[step]]
+id = "s1-probe-ai-toolkit"
+probe = { port = 8675, path = "/", status = 200 }
+timeout = "3m"
+
+# 8.2 "status -C <config> --json on a real instance"
+[[step]]
+id = "s1-status-json"
+local = ["status", "--json"]
+# One JSON document on stdout (json.dumps(doc, indent=2)): the instance was reached and reports both apps.
+want = { exit = 0, output = ['^  "reachable": true,?$', '(?s)^  "apps": \{\n.*^    "comfyui": ', '(?s)^  "apps": \{\n.*^    "ai-toolkit": '], absent = ['Traceback'] }
+timeout = "3m"
+
+# 3.13 "up onto a fresh, empty B2 prefix"
+[[step]]
+id = "s1-lsf-empty"
+# The prefix as the instance's own rclone sees it, as root (only root reads its config; never printed). The remote
+# is the one the instance's sync spec names. lsf prints one path per file: nothing but the two echo lines may show.
+remote = """
+R=$(sudo python3 -c 'import json; print(json.load(open("/etc/cloudgpu/datasync.json"))["remote"])')
+echo "remote: $R"
+sudo rclone --config /etc/cloudgpu/rclone.conf lsf -R "$R"; echo "lsf exit $?"
+"""
+want = { exit = 0, output = ['^remote: \S+:\S*v2probe-v10$', '^lsf exit 0$'], absent = ['^(?!remote: |lsf exit )\S'] }
+timeout = "3m"
+
+# 8.4 "after up installs both apps and arms the idle guard"
+[[step]]
+id = "s1-guard-activity"
+# Only the `activity` key of the guard's config (the file holds the API key: never printed). `arm` writes it from
+# the app registry: app -> [reader in autoterminate.py, conf keys passed to it].
+remote = "sudo python3 -c 'import json; c = json.load(open(\"/etc/cloudgpu/autoterminate.json\")); print(json.dumps(c[\"activity\"])); print(\"idle_terminate_minutes:\", c[\"idle_terminate_minutes\"])'"
+want = { exit = 0, output = ['"comfyui": \["read_comfyui"\]', '"ai-toolkit": \["read_aitoolkit", "persistent_dir"\]', '^idle_terminate_minutes: 150(\.0)?$'], absent = ['api_key', 'Traceback'] }
+timeout = "2m"
+
+# 8.4 "after up installs both apps and arms the idle guard"
+[[step]]
+id = "s1-guard-log"
+# The guard (`autoterminate --check`, every 5 min from its timer) logs one `activity:` line per run to stderr, so to
+# its unit's journal. While nothing runs, every source is idle and the line names each: gpu, comfyui, ai-toolkit.
+poll = { remote = "sudo journalctl -u cloudgpu-autoterminate --no-pager | grep -F 'activity:' | tail -3", every = "1m", until = { output = ['activity: \w+ \(.*\bcomfyui: ', 'activity: \w+ \(.*\bai-toolkit: '], absent = ['no activity reader'] }, within = "15m" }
+timeout = "2m"
+
+# Overruns on purpose: passes only if the runner ends it at its 1-minute timeout (within 60 s of it), not at 10 min.
+# 3-runner-fix "a step that overruns its timeout ends within a minute"
+[[step]]
+id = "s1-overrun-timeout"
+remote = "sleep 600"
+want = { timed_out = true }
+timeout = "1m"
+
+# The session carries on normally after a timed-out step.
+# 3-runner-fix "a step that overruns its timeout ends within a minute"
+[[step]]
+id = "s1-after-timeout"
+remote = "echo after-timeout"
+want = { exit = 0, output = ['^after-timeout$'] }
+timeout = "2m"
+
+# 3.1 "With ComfyUI and ai-toolkit installed and used once each"
+[[step]]
+id = "s1-browser-use"
+manual = "Browser (cloudgpu forward -C <config>): in ComfyUI generate one image and save a workflow; in ai-toolkit upload a small dataset. Then rerun s1-restore-entry..s1-markers' commands by hand if the survey should include them (the runner runs them right after the probes and the timeout steps, before any browser use)."
+
+# 3.13 "up onto a fresh, empty B2 prefix"
+[[step]]
+id = "s1-restore-entry"
+remote = "sudo grep -A3 restore {persistent_dir}/cloudgpu/state.json"
+want = { exit = 0, output = ['restore'] }
+timeout = "2m"
+
+# 3.1 "With ComfyUI and ai-toolkit installed and used once each"
+[[step]]
+id = "s1-path-survey"
+remote = '''
+D={persistent_dir}
+find $D/apps -newer $D/cloudgpu/state.json -type f -not -path '*/venv*' -not -path '*/custom_nodes/*' -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/__pycache__/*' 2>/dev/null | sed "s#^$D/##" | sort > /tmp/new.txt
+wc -l < /tmp/new.txt; awk -F/ '{print $1"/"$2"/"$3}' /tmp/new.txt | sort | uniq -c
+grep -v -e '^apps/comfyui/user/default/ComfyUI-Manager' /tmp/new.txt | head -80 || true
+'''
+want = { exit = 0 }
+timeout = "5m"
+
+# 3.9 "up on a running instance with both apps installed and nothing to do"
+[[step]]
+id = "s1-markers"
+# What 4.4 made true: each app dir's shared marker is root's, group cloudgpu-app (service.py installs it -g
+# cloudgpu-app); each app's sealed venv, venvs/<arch>/<app>, has .cloudgpu-sealed, owned by the installer
+# (ubuntu, its own group: service.seal_venv) and writable by nobody else. Only paths that are meant to exist.
+remote = "D={persistent_dir}; ls -la $D/apps/comfyui/.cloudgpu-app-shared $D/apps/ai-toolkit/.cloudgpu-app-shared $D/venvs/*/comfyui/.cloudgpu-sealed $D/venvs/*/ai-toolkit/.cloudgpu-sealed 2>&1"
+want = { exit = 0, output = ['^-rw-r--r--\S* +\d+ +root +cloudgpu-app .*/apps/comfyui/\.cloudgpu-app-shared$', '^-rw-r--r--\S* +\d+ +root +cloudgpu-app .*/apps/ai-toolkit/\.cloudgpu-app-shared$', '^-rw-r--r--\S* +\d+ +(?!cloudgpu-app )\S+ +(?!cloudgpu-app )\S+ .*/venvs/[^/]+/comfyui/\.cloudgpu-sealed$', '^-rw-r--r--\S* +\d+ +(?!cloudgpu-app )\S+ +(?!cloudgpu-app )\S+ .*/venvs/[^/]+/ai-toolkit/\.cloudgpu-sealed$'], absent = ['No such file', 'cannot access'] }
+timeout = "2m"
+
+# --- 2. Files reach the bucket, deletions don't, a file symlink isn't followed ----------------------
+
+# 3.2 "After cloudgpu up with [sync]"
+# 3.2 "A symlink planted at apps/comfyui/output/link"
+[[step]]
+id = "s2-plant-and-sync"
+remote = '''
+D={persistent_dir}
+for p in apps/comfyui/output apps/comfyui/input apps/comfyui/user apps/ai-toolkit/datasets apps/ai-toolkit/output; do
+  sudo -u cloudgpu-app mkdir -p $D/$p; echo "$p $(date)" | sudo -u cloudgpu-app tee $D/$p/p5-probe.txt; done
+sudo -u cloudgpu-app ln -s /etc/hostname $D/apps/comfyui/output/link
+sudo systemctl start cloudgpu-datasync.service; sudo journalctl -u cloudgpu-datasync --no-pager | grep -i 'sync ok\|skip\|fail' | tail -5
+'''
+want = { output = ['(?i)sync ok'] }
+timeout = "15m"
+
+# 3.2 "After cloudgpu up with [sync]"
+# 3.2 "A symlink planted at apps/comfyui/output/link"
+[[step]]
+id = "s2-b2-probes-no-link"
+manual = "B2 console: p5-probe.txt in all five paths under the v10 prefix (v2probe-v10), and no `link` (nor a file holding the hostname) under apps/comfyui/output/."
+
+# 3.2 "After cloudgpu up with [sync]"
+# 3.2 "A symlink planted at apps/comfyui/output/link"
+[[step]]
+id = "s2-delete-and-sync"
+remote = "D={persistent_dir}; sudo rm $D/apps/*/*/p5-probe.txt $D/apps/comfyui/output/link; sudo systemctl start cloudgpu-datasync.service"
+want = { exit = 0, file_absent = ['{persistent_dir}/apps/comfyui/output/link'] }
+timeout = "15m"
+
+# 3.2 "After cloudgpu up with [sync]"
+# 3.2 "A symlink planted at apps/comfyui/output/link"
+[[step]]
+id = "s2-b2-deletions-kept"
+manual = "B2 console, refreshed: all five p5-probe.txt are still in the bucket (deletions don't propagate)."
+
+# 3.4 "cloudgpu status on a synced instance shows the remote, interval, timer state and a last sync time"
+[[step]]
+id = "s2-status-synced"
+# With the timer running after s2's syncs: the remote, the interval, "timer active", a last sync time, no warning.
+local = ["status"]
+want = { exit = 0, output = ['Sync: to \S+:\S*v2probe-v10 every \d+ min, timer active', 'Last successful sync: \S+ \(\S'], absent = ['not active', 'stale after', 'none yet', 'Traceback'] }
+timeout = "3m"
+
+# 3.4 "cloudgpu status on a synced instance shows the remote, interval, timer state and a last sync time"
+[[step]]
+id = "s2-last-success"
+# The time status read, as the instance recorded it: the driver compares it with s2-status-synced's.
+remote = "sudo cat /var/lib/cloudgpu-sync/last-success"
+want = { exit = 0, output = ['\d\d:\d\d'] }
+timeout = "2m"
+
+# --- 3. The stale-sync warning starts ------------------------------------------------------------
+
+# 3.4 "cloudgpu status on a synced instance"
+[[step]]
+id = "s3-stop-timer"
+remote = "sudo systemctl stop cloudgpu-datasync.timer; date"
+want = { exit = 0 }
+timeout = "2m"
+
+# 3.4 "cloudgpu status on a synced instance"
+[[step]]
+id = "s3-status-inactive"
+local = ["status"]
+want = { output = ['The sync timer is not active'], absent = ['Traceback'] }
+timeout = "3m"
+
+# --- 4. Wait 16 minutes (nothing touches the instance) ---------------------------------------------
+
+# 3.4 "cloudgpu status on a synced instance"
+[[step]]
+id = "s4-quiet"
+wait = "16m"
+
+# 3.4 "cloudgpu status on a synced instance"
+[[step]]
+id = "s4-status-old"
+# status says the age as `cli._overdue_for` writes it: "16m ago", or "1h 02m ago" past the hour.
+local = ["status"]
+want = { output = ['The sync timer is not active, so nothing more is uploaded; the last successful\s+sync was ((1[5-9]|[2-9]\d)m|\d+h \d\dm) ago'], absent = ['Traceback'] }
+timeout = "3m"
+
+# --- 5. A restore from a prefix that holds files (3.13) ---------------------------------------------
+
+# 3.13 "up onto a fresh, empty B2 prefix" (its restore-with-files half)
+[[step]]
+id = "s5-restore-from-v4-prefix"
+manual = "NOT EXPRESSIBLE in one session: v5 switches the config to sync-from4 (`use from4`) for this `up`, and a session runs against one config only (I33). Run by hand, or as its own session on a from4 config: up wants 'Restoring from ...v2probe-v4' with some paths restored; p3-probe.txt files present; timer active."
+
+# 3.3 "Once only: a second up says"
+[[step]]
+id = "s5-up-again"
+local = ["up"]
+want = { exit = 0, output = ['already restored', 'nothing downloaded'], absent = ['Traceback'] }
+timeout = "30m"
+
+# 3.2 "After cloudgpu up with [sync]"
+[[step]]
+id = "s5-timer-active"
+remote = "systemctl is-active cloudgpu-datasync.timer"
+want = { output = ['^active$'] }
+timeout = "2m"
+
+# --- 6. Listing calls after an hour (B2 console) ----------------------------------------------------
+
+# 3.2 "After an hour of the timer at the default interval"
+[[step]]
+id = "s6-b2-class-c"
+manual = "B2 console, about an hour after s0-b2-empty-prefix's reading: class C count and time. Send both readings and both times (estimate ~240/h at the 5-minute interval)."
+
+# --- 7. The guard with a broken key (~10 minutes waiting) ---------------------------------------------
+
+# 3.5 "Guard with a broken key"
+[[step]]
+id = "s7-guard-file"
+remote = "echo \"guard $(date)\" | sudo -u cloudgpu-app tee {persistent_dir}/apps/comfyui/output/guard.txt"
+want = { exit = 0 }
+timeout = "2m"
+
+# 3.5 "Guard with a broken key"
+[[step]]
+id = "s7-break-key"
+remote = "sudo mv /etc/cloudgpu/rclone.conf /etc/cloudgpu/rclone.conf.off"
+want = { exit = 0, file_absent = ['/etc/cloudgpu/rclone.conf'] }
+timeout = "2m"
+
+# 3.5 "Guard with a broken key"
+[[step]]
+id = "s7-arm"
+local = ["autoterminate", "0.1"]
+want = { exit = 0 }
+timeout = "3m"
+
+# 3.5 "Guard with a broken key"
+[[step]]
+id = "s7-gone"
+# Gone is absent from the listing or listed `terminated`: any other status, `terminating` included, waits (v9's took
+# terminating for gone, and `up` then refused to launch). Lambda has kept an instance terminating over 15 min (v4).
+poll = { local = ["lambda", "instances"], every = "2m", until = { absent = ['{instance_id}\W+(?!terminated\b)\w'] }, within = "40m" }
+timeout = "3m"
+
+# --- 8. `status` against the gone host, then boot again (3.8, 3.5) ------------------------------------
+
+# 3.8 "status -C $C against a recorded host that is gone"
+[[step]]
+id = "s8-status-gone-host"
+local = ["status"]
+want = { exit = "nonzero", output = ['may be gone'], absent = ['Traceback'] }
+timeout = "3m"
+
+# 3.5 "Guard with a broken key"
+[[step]]
+id = "s8-up-again"
+local = ["up"]
+want = { exit = 0, output = ['already restored', 'nothing downloaded', 'Sync timer running\.'], absent = ['Traceback'] }
+timeout = "60m"
+stop_on_fail = true
+
+# 3.5 "Guard with a broken key"
+[[step]]
+id = "s8-guard-log"
+remote = "cat {persistent_dir}/cloudgpu/guard.log; ls -la {persistent_dir}/cloudgpu/guard.log"
+want = { output = ['failed: ', 'root\s+root\s.*guard\.log'] }
+timeout = "2m"
+
+# --- 9. Deleting the filesystem in one go (3.12): the runner's teardown, `down -y --skip-sync --delete-filesystem`.
+
+# --- 10. Tidy up ------------------------------------------------------------------------------------
+
+# none "tidy-up only: proves no instance-checks line"
+[[step]]
+id = "s10-b2-tidy"
+manual = "B2 console: delete the test prefixes (v2probe*), or the bucket and key, if you don't want to keep them."

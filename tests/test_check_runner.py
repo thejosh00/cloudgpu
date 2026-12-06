@@ -770,7 +770,11 @@ esac
 /bin/ls "$@" | sed -E "s/^([-dl][^ ]+ +[0-9]+) +$(id -un) +$(id -gn) /\\1 root root /"
 exit "${PIPESTATUS[0]}"
 ''',
+    # The guard's unit logs autoterminate.py's `activity:` line (phase3-v10's 8.4); everything else is datasync's.
     "journalctl": '''#!/bin/bash
+case "$*" in *cloudgpu-autoterminate*)
+  echo ">>> activity: idle (gpu: utilisation 0% (at most 10%); comfyui: queue empty; ai-toolkit: no job running)"
+  exit 0;; esac
 echo "cloudgpu-datasync: sync ok"
 ''',
 }
@@ -856,6 +860,11 @@ def _run_phase3_against_the_fake(tmp_path, monkeypatch, name, prefix, edit=lambd
     for marker in ("apps/comfyui", "apps/ai-toolkit/venv", "venvs/comfyui"):  # what provisioning leaves
         (sandbox / marker).mkdir(parents=True)
         (sandbox / marker / ".cloudgpu-app-shared").touch()
+    # As 4.4 leaves them (phase3-v10's s1-markers): both app dirs' markers, a sealed venv per app per arch.
+    (sandbox / "apps/ai-toolkit/.cloudgpu-app-shared").touch()
+    for app in ("comfyui", "ai-toolkit"):
+        (sandbox / "venvs/x64" / app).mkdir(parents=True)
+        (sandbox / "venvs/x64" / app / ".cloudgpu-sealed").touch()
     clock = FileClock(tmp_path / "clock")
 
     s = session_mod.load(Path(__file__).parent.parent / "sessions" / f"{name}.toml")
@@ -1629,3 +1638,194 @@ def test_runner_captures_a_long_rich_message_from_a_local_step_on_one_line(monke
     outcome, _, output = runner._once(s.steps[0], s, None, {}, runner.Clock())
     assert message in output.splitlines(), output
     assert outcome.status == "pass", (outcome.reason, output)
+
+
+# --- phase3-v10: phase3-v9 with s1-markers and s7-gone fixed, plus 3.4 timer-on, 3.13 lsf and 8.4's guard --
+
+PHASE3_V10 = Path(__file__).parent.parent / "sessions" / "phase3-v10.toml"
+PHASE3_V9 = Path(__file__).parent.parent / "sessions" / "phase3-v9.toml"
+
+# v9's transcripts/13-s1-markers.txt (check-runs/phase3-v9-20261206T202817Z), the output its want rejected.
+V9_MARKERS_TRANSCRIPT = """\
+ls: cannot access '/lambda/nfs/v2sync9/apps/*/venv/.cloudgpu-app-shared': No such file or directory
+ls: cannot access '/lambda/nfs/v2sync9/venvs/*/.cloudgpu-app-shared': No such file or directory
+-rw-r--r-- 1 root cloudgpu-app 0 Dec  6 20:58 /lambda/nfs/v2sync9/apps/ai-toolkit/.cloudgpu-app-shared
+-rw-r--r-- 1 root cloudgpu-app 0 Dec  6 20:36 /lambda/nfs/v2sync9/apps/comfyui/.cloudgpu-app-shared
+"""
+
+# What v10's `ls -la` prints on a filesystem as 4.4 leaves it: service.py installs the app markers root,
+# group cloudgpu-app; seal_venv installs .cloudgpu-sealed as the installer (ubuntu) with its own group.
+V10_MARKERS_44 = """\
+-rw-r--r-- 1 root   cloudgpu-app 0 Dec  6 20:58 /lambda/nfs/v2sync10/apps/ai-toolkit/.cloudgpu-app-shared
+-rw-r--r-- 1 root   cloudgpu-app 0 Dec  6 20:36 /lambda/nfs/v2sync10/apps/comfyui/.cloudgpu-app-shared
+-rw-r--r-- 1 ubuntu ubuntu       0 Dec  6 20:50 /lambda/nfs/v2sync10/venvs/x64/comfyui/.cloudgpu-sealed
+-rw-r--r-- 1 ubuntu ubuntu       0 Dec  6 21:05 /lambda/nfs/v2sync10/venvs/x64/ai-toolkit/.cloudgpu-sealed
+"""
+
+
+def _v10_step(step_id, path=PHASE3_V10):
+    return next(st for st in session_mod.load(path).steps if st.id == step_id)
+
+
+def test_phase3_v10_session_parses_and_dry_runs_clean():
+    from cloudgpu.check import runner
+
+    s = session_mod.load(PHASE3_V10)
+    lines: list[str] = []
+    assert runner.dry_run(s, echo=lambda t="", err=False: lines.append(t)) == 0, lines
+    assert lines[-1] == "Nothing was launched. No problems found."
+    assert s.name == "phase3-v10" and s.config.endswith("/sync-v10.toml") and s.delete_filesystem is True
+    ids = [st.id for st in s.steps]
+    # 3.13's lsf and 8.4's guard after s1-up; 3.4's timer-on pair after s2's syncs, before s3 stops the timer.
+    assert ids.index("s1-up") < ids.index("s1-lsf-empty") < ids.index("s1-guard-activity") < ids.index("s1-guard-log")
+    assert ids.index("s2-plant-and-sync") < ids.index("s2-status-synced") < ids.index("s2-last-success") < ids.index("s3-stop-timer")
+    assert not re.search(r"v2sync9|v2probe-v9|sync-v9|phase3-v9", PHASE3_V10.read_text().split("\nname =")[1])
+    assert session_mod.load(PHASE3_V9).config.endswith("/sync-v9.toml")  # v9 left as it was
+
+
+def test_phase3_v10_every_step_names_the_line_it_proves():
+    lines = PHASE3_V10.read_text().splitlines()
+    starts = [n for n, line in enumerate(lines) if line.strip() == "[[step]]"]
+    assert len(starts) == len(session_mod.load(PHASE3_V10).steps)
+    bare = [lines[n + 1] for n in starts if n == 0 or not _LINE_COMMENT.match(lines[n - 1])]
+    assert not bare, f"steps with no line-naming comment directly above: {bare}"
+    above = {lines[n + 1]: lines[n - 1] for n in starts}
+    assert above['id = "s1-lsf-empty"'] == '# 3.13 "up onto a fresh, empty B2 prefix"'
+    for sid in ("s1-guard-activity", "s1-guard-log"):
+        assert above[f'id = "{sid}"'] == '# 8.4 "after up installs both apps and arms the idle guard"'
+    for sid in ("s2-status-synced", "s2-last-success"):
+        assert above[f'id = "{sid}"'] == ('# 3.4 "cloudgpu status on a synced instance shows the remote, interval, '
+                                          'timer state and a last sync time"')
+
+
+def test_phase3_v10_s1_markers_wants_44s_layout_and_rejects_v9s_transcript():
+    # v9's want (shared markers root root, a shared marker in venvs/) failed a right 4.4 instance; v10's must
+    # pass 4.4's layout and fail what v9's run printed (no sealed venvs listed, `ls` errors).
+    from cloudgpu.check import runner
+
+    v10, v9 = _v10_step("s1-markers"), _v10_step("s1-markers", PHASE3_V9)
+    assert runner.check_want(v10, 0, V10_MARKERS_44) == (True, "")
+    assert runner.check_want(v10, 2, V9_MARKERS_TRANSCRIPT)[0] is False
+    assert runner.check_want(v10, 0, V9_MARKERS_TRANSCRIPT)[0] is False  # even had ls exited 0
+    assert runner.check_want(v9, 0, V10_MARKERS_44)[0] is False  # the bug v9 hit
+    # A sealed marker cloudgpu-app could have planted (its owner or group) doesn't count as sealed.
+    planted = V10_MARKERS_44.replace("ubuntu ubuntu       0 Dec  6 20:50", "cloudgpu-app cloudgpu-app 0 Dec  6 20:50")
+    assert runner.check_want(v10, 0, planted)[0] is False
+    # An app marker still root root (before 4.4's -g cloudgpu-app) fails.
+    assert runner.check_want(v10, 0, V10_MARKERS_44.replace("root   cloudgpu-app", "root   root", 1))[0] is False
+    # Its command lists only the paths 4.4 means to exist.
+    assert "venv/.cloudgpu-app-shared" not in v10.remote and "venvs/*/.cloudgpu-app-shared" not in v10.remote
+
+
+def test_phase3_v10_s1_markers_matches_where_the_code_puts_the_markers():
+    # The want's paths and owners come from the code: SEALED_MARKER at the venv's top, seal_venv's `install -o
+    # <installer> -g <its group>`, and service.py's app marker with `-g cloudgpu-app`.
+    from cloudgpu.remote import service, utils
+
+    assert utils.SEALED_MARKER == ".cloudgpu-sealed" and utils.LEGACY_SHARED_MARKER == ".cloudgpu-app-shared"
+    source = Path(service.__file__).read_text()
+    assert re.search(r'"-o", user\.pw_name, "-g", group, "/dev/null",\s*os\.path\.join\(venv_dir, SEALED_MARKER\)', source)
+    # The app marker: `sudo install` with no -o (so root), group APP_USER.
+    assert utils.APP_USER == "cloudgpu-app"
+    assert re.search(r'"sudo", "install", "-m", "644", "-g", APP_USER, "/dev/null",\s*os\.path\.join\(path, SHARED_MARKER\)', source)
+
+
+def _gone_matches(step, iid, out):
+    return any(re.search(p.replace("{instance_id}", iid), out) for p in step.poll.want.absent)
+
+
+def test_phase3_v10_gone_poll_waits_through_terminating_and_stops_once_absent_or_terminated(monkeypatch):
+    # v9's s7-gone held while Lambda still listed the instance `terminating`, so s8-up-again was refused.
+    iid = "bb36dbc271814cc3b637a78a17a3fa6d"
+    row = {"id": iid, "name": "sync-v10", "instance_type": {"name": "gpu_1x_a100_sxm4"},
+           "region": {"name": "asia-south-1"}, "ip": "130.210.75.97"}
+    other = {"id": "1" * 32, "name": "other", "status": "active", "instance_type": {"name": "gpu_1x_a10"},
+             "region": {"name": "us-west-1"}, "ip": "10.0.0.1"}
+    v10, v9 = _v10_step("s7-gone"), _v10_step("s7-gone", PHASE3_V9)
+    terminating = _instances_as_the_runner_captures(monkeypatch, [other, dict(row, status="terminating")])
+    assert not _gone_matches(v9, iid, terminating)  # v9's until held here: the bug
+    for status in ("booting", "active", "unhealthy", "terminating"):
+        out = _instances_as_the_runner_captures(monkeypatch, [other, dict(row, status=status)])
+        assert _gone_matches(v10, iid, out), (status, out)  # the poll keeps waiting
+    for instances in ([other], [other, dict(row, status="terminated")]):
+        out = _instances_as_the_runner_captures(monkeypatch, instances)
+        assert not _gone_matches(v10, iid, out), out  # gone: the poll holds
+    assert v10.within == 40 * 60
+
+
+def test_phase3_v10_guard_steps_match_what_arm_writes_and_the_guard_logs(monkeypatch, capsys):
+    # 8.4: s1-guard-activity's patterns against json.dumps of the `activity` arm writes (the app registry),
+    # and s1-guard-log's against the guard's own `activity:` line for an idle instance with both apps.
+    import json as _json
+
+    from cloudgpu.check import runner
+    from cloudgpu.remote import autoterminate as at
+
+    activity = at.app_activity()
+    assert set(activity) == {"comfyui", "ai-toolkit"}, activity
+    printed = _json.dumps(activity) + "\nidle_terminate_minutes: 150.0\n"
+    assert runner.check_want(_v10_step("s1-guard-activity"), 0, printed) == (True, "")
+    broken = _json.dumps({**activity, "comfyui": ["read_comfy"]}) + "\nidle_terminate_minutes: 150.0\n"
+    assert runner.check_want(_v10_step("s1-guard-activity"), 0, broken)[0] is False
+
+    log_step = _v10_step("s1-guard-log").poll
+    monkeypatch.setattr(at, "read_gpu", lambda: at.Reading(at.IDLE, "utilisation 0% (at most 10%)"))
+    monkeypatch.setattr(at, "read_comfyui", lambda: at.Reading(at.IDLE, "queue empty"))
+    monkeypatch.setattr(at, "read_aitoolkit", lambda d: at.Reading(at.IDLE, "no job running"))
+    at._read_logged({"activity": activity, "persistent_dir": "/lambda/nfs/x"})
+    logged = capsys.readouterr().err
+    assert runner.check_want(log_step, 0, logged) == (True, ""), logged
+    # A conf naming a reader autoterminate.py doesn't have reads unknown, and the step fails on it.
+    at._read_logged({"activity": {**activity, "comfyui": ["read_comfy"]}, "persistent_dir": "/lambda/nfs/x"})
+    assert runner.check_want(log_step, 0, capsys.readouterr().err)[0] is False
+
+
+def test_phase3_v10_runs_against_the_fake(tmp_path, monkeypatch):
+    import dataclasses
+
+    sandbox = tmp_path / "out" / "remote-sandbox"
+    # As v8's, plus: the instance's /etc/cloudgpu and /var/lib/cloudgpu-sync are the sandbox's (the stub sudo
+    # runs only sandbox paths), the remote rclone lists nothing, the stub ls shows app markers root root, the
+    # fake's `up` installs no app (status lists none) and its sync remote is b2:bkt/small.
+    def adapt(st):
+        if st.id == "s1-overrun-timeout":
+            return dataclasses.replace(st, timeout=3.0)
+        if st.id == "s1-up":
+            drop = [p for p in st.want.output if p.startswith(">>> \\[") or p.startswith("Installing AI Toolkit")]
+            assert len(drop) == 2, st.want.output
+            return dataclasses.replace(st, want=dataclasses.replace(
+                st.want, output=[p for p in st.want.output if p not in drop]))
+        if st.id in ("s1-lsf-empty", "s1-guard-activity", "s2-last-success"):
+            cmd = (st.remote.replace("/etc/cloudgpu/", f"{sandbox}/etc/cloudgpu/")
+                   .replace("/var/lib/cloudgpu-sync/", f"{sandbox}/var/lib/cloudgpu-sync/")
+                   .replace("sudo rclone --config", "true"))
+            return dataclasses.replace(st, remote=cmd)
+        if st.id == "s1-status-json":  # the fake's `up` installs no app, so status lists none
+            return dataclasses.replace(st, want=dataclasses.replace(
+                st.want, output=[p for p in st.want.output if '"apps"' not in p]))
+        if st.id == "s2-status-synced":  # the fake's sync remote is b2:bkt/small
+            return dataclasses.replace(st, want=dataclasses.replace(
+                st.want, output=[p.replace("v2probe-v10", "small") for p in st.want.output]))
+        if st.id == "s1-markers":
+            return dataclasses.replace(st, want=dataclasses.replace(
+                st.want, output=[p.replace("root +cloudgpu-app", "root +root") for p in st.want.output]))
+        return st
+
+    from cloudgpu.remote import autoterminate as at
+    etc = sandbox / "etc" / "cloudgpu"
+    etc.mkdir(parents=True)
+    (etc / "datasync.json").write_text(json.dumps({"remote": "b2probe:bkt/v2probe-v10"}))
+    (etc / "autoterminate.json").write_text(json.dumps(
+        {"api_key": DUMMY_KEY, "idle_terminate_minutes": 150.0, "activity": at.app_activity()}))
+    (sandbox / "var" / "lib" / "cloudgpu-sync").mkdir(parents=True)
+    (sandbox / "var" / "lib" / "cloudgpu-sync" / "last-success").write_text("2026-12-06T21:00:00Z\n")
+
+    rc, verdict, calls, wall = _run_phase3_against_the_fake(tmp_path, monkeypatch, "phase3-v10", "v2probe-v10", adapt)
+    steps = {st["id"]: st for st in verdict["steps"]}
+    assert rc == 0, [(st["id"], st.get("reason")) for st in verdict["steps"] if st["status"] == "fail"]
+    assert {st["status"] for st in verdict["steps"]} == {"pass", "manual"}
+    assert sum(st["status"] == "pass" for st in verdict["steps"]) == 31  # v9's 26 (v8's 25 and s1-status-json) and v10's five new steps
+    for sid in ("s1-lsf-empty", "s1-guard-activity", "s1-guard-log", "s1-markers", "s2-status-synced",
+                "s2-last-success", "s7-gone", "s8-up-again", "s8-guard-log"):
+        assert steps[sid]["status"] == "pass", (sid, steps[sid])
+    assert verdict["teardown"]["ok"] is True, verdict["teardown"]
