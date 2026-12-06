@@ -84,7 +84,6 @@ def test_aitoolkit_install_installs_the_frozen_git_line(tmp_path):
     """Catches: AI Toolkit's installer not passing its allowlist (so a fresh `up` still stops at
     "Installing AI Toolkit requirements..."), or the frozen file ubuntu's pip installs holding
     anything but the pinned git line and name==version lines, without --no-deps."""
-    assert aitoolkit.VCS_ALLOW == ALLOW
     installer = app_on_disk(tmp_path, AIToolkitInstaller, venv=False)
     host = Host(installer, [False, True])
     git_report = report(item("pyyaml", "6.0"), git_item())
@@ -111,6 +110,7 @@ def test_aitoolkit_install_installs_the_frozen_git_line(tmp_path):
     assert cmd[1:4] == ["install", "--no-deps", "-r"]
     assert any(f"{CALLER}: --no-deps -r " in s and "cloudgpu-frozen." in s for s in host.pip_steps())
     assert host.apps_requirements_given_to_caller() == []
+    assert aitoolkit.VCS_ALLOW == ALLOW  # only diffusers: nothing else upstream is from git
 
 
 # -- 2. custom nodes: a VCS URL is refused, even an allowlisted one ------------------------------
