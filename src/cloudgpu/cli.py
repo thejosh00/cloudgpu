@@ -28,6 +28,14 @@ console = Console()
 # Installable apps come from the app registry (cloudgpu.local.apps); core stays generic.
 AVAILABLE_APPS = apps.AVAILABLE_APPS
 
+def _whole(value: float | None) -> float | int | None:
+    """A number for `--json`, as an int when it is whole (75, not 75.0)."""
+    return int(value) if isinstance(value, float) and value.is_integer() else value
+
+
+# The read-only commands an agent asks take --json (8.2); the field names are an interface.
+JSON_OPTION_HELP = "Print one JSON document on stdout instead of the table (messages go to stderr)."
+
 
 def _remote_cmd(persistent_dir: str, command: str, extra_args: list[str] | None = None) -> str:
     """Build the SSH command string to invoke the remote tool."""
@@ -379,30 +387,58 @@ def _unreachable(host: str) -> NoReturn:
 @cli.command()
 @click.argument("host", required=False)
 @click.option("--config", "-C", "config_name", default=None, help="Config name (resolves the instance to act on)")
-def status(host: str | None, config_name: str | None) -> None:
-    """Show what's installed and their health. Exits 1 if the instance is past its auto-terminate deadline."""
+@click.option("--json", "as_json", is_flag=True, help=JSON_OPTION_HELP)
+def status(host: str | None, config_name: str | None, as_json: bool) -> None:
+    """Show what's installed and their health. Exits 1 if the instance is past its auto-terminate deadline.
+
+    With --json: an object with "config" (null with a bare host), "host", "persistent_dir",
+    "reachable", what the instance reports ("detection", "apps", "sync"; null when not reached or not
+    reported), "overdue", "auto_terminate_at" (UTC ISO) and "unloadable_profiles"; printed even when
+    it exits 1 for an overdue or unreachable instance.
+    """
+    if not as_json:
+        _status(host, config_name, as_json=False)
+        return
+    with display.human_output_to_stderr(sys.modules[__name__]):
+        _status(host, config_name, as_json=True)
+
+
+def _status(host: str | None, config_name: str | None, *, as_json: bool) -> None:
     explicit_host = host
     host, persistent_dir = _resolve_target(host, config_name)
+    doc: dict = {"config": config_name if not explicit_host else None, "host": host,
+                 "persistent_dir": persistent_dir, "reachable": False, "detection": None, "apps": None,
+                 "sync": None, "overdue": False, "auto_terminate_at": None, "unloadable_profiles": []}
     # Before the ssh, so it is said even if the instance can't be reached.
     overdue = False
     if config_name and not explicit_host:
         state = _load_state(config_name)
         overdue = bool(_report_overdue(config_name, state))
-        _recorded_profiles(state, warn=True)
+        _recorded_profiles(state, warn=True, unloadable=doc["unloadable_profiles"])
+        doc.update(overdue=overdue, auto_terminate_at=_utc_iso(state.get("auto_terminate_at")))
 
     try:
         with console.status("Syncing remote tool..."):
             sync.sync_remote(host, persistent_dir)
-    except subprocess.CalledProcessError as e:
-        if e.returncode != SSH_CONNECT_FAILED:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        if isinstance(e, subprocess.CalledProcessError) and e.returncode != SSH_CONNECT_FAILED:
             raise
-        _unreachable(host)
-    except subprocess.TimeoutExpired:
+        if as_json:
+            _print_json(doc)
         _unreachable(host)
 
     with console.status("Checking status..."):
         output = _remote_run(host, persistent_dir, "status")
         status_data = json.loads(output)
+
+    if as_json:
+        doc.update(reachable=True, detection=status_data.get("detection", {}), apps=status_data.get("apps", {}),
+                   sync=status_data.get("sync"))
+        _print_json(doc)
+        if overdue:
+            display.error(f"Instance is past its auto-terminate deadline (see above); run 'cloudgpu down -C {config_name}'.")
+            sys.exit(1)
+        return
 
     display.show_detection(status_data.get("detection", {}))
     display.show_status(status_data.get("apps", {}))
@@ -503,11 +539,41 @@ def _billing(inst: dict) -> bool:
     return liveness.kind_in_listing(inst) is not liveness.Kind.GONE and inst.get("status") != "terminating"
 
 
+def _utc_iso(epoch: object) -> str | None:
+    """Epoch seconds as a UTC ISO time ("2026-01-02T03:04:05Z"), for `--json`; None if not a number."""
+    from datetime import datetime, timezone
+
+    seconds = _number(epoch)
+    if seconds is None:
+        return None
+    return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _print_json(doc: object) -> None:
+    """The one JSON document a `--json` command prints on stdout."""
+    click.echo(json.dumps(doc, indent=2))
+
+
+def _cost_dollars(seconds: float | None, cents_per_hour: object) -> float | None:
+    """`_cost_estimate` as a number of dollars, for `--json`."""
+    cents = _number(cents_per_hour)
+    if seconds is None or cents is None:
+        return None
+    return round(seconds / 3600 * cents / 100, 4)
+
+
 @cli.command(name="ls")
-def ls() -> None:
+@click.option("--json", "as_json", is_flag=True, help=JSON_OPTION_HELP)
+def ls(as_json: bool) -> None:
     """List every config, what it has running, and what that is costing.
 
     One Lambda call, no ssh. Exits 1 if Lambda's instance list couldn't be read.
+
+    With --json: an object with "rows" (each: "config" (null for an instance no config records),
+    "id", "status", "type", "region", "price_cents_per_hour", "uptime_seconds",
+    "cost_estimate_dollars", "auto_terminate_at" (UTC ISO), "auto_terminate_passed", "overdue",
+    "state_error"), "total_cents_per_hour" (null if Lambda wasn't read), "unpriced_count",
+    "lambda_reachable", "lambda_error", "problems" and "overdue" (lists of messages).
     """
     now = time.time()
     listing, why = liveness.list_once()
@@ -516,6 +582,7 @@ def ls() -> None:
     names = sorted(p.stem for p in base.glob(f"*{configs.CONFIG_SUFFIX}")) if base.is_dir() else []
 
     rows: list[dict] = []
+    facts: list[dict] = []  # each row's numbers, for --json (same order as rows)
     problems: list[str] = []
     overdue: list[str] = []
     recorded_ids: set[str] = set()
@@ -525,9 +592,15 @@ def ls() -> None:
         row = {"config": name, "id": "-", "status": "-", "type": "-", "region": "-",
                "price": "-", "uptime": "-", "cost": "-", "guard": "-"}
         rows.append(row)
+        fact = {"config": name, "id": None, "status": None, "type": None, "region": None,
+                "price_cents_per_hour": None, "uptime_seconds": None, "cost_estimate_dollars": None,
+                "auto_terminate_at": None, "auto_terminate_passed": False, "overdue": False,
+                "state_error": None}
+        facts.append(fact)
         try:
             state = configs.load_state(name)
         except configs.StateFileError as e:
+            fact["state_error"] = f"{e.path}: {e.why}"
             row.update(id="?", status="can't read state file (below)")
             problems.append(f"Config '{name}': its state file {e.path} can't be used ({e.why}), so which "
                             f"instance it tracks is unknown. 'cloudgpu status -C {name}' says how to repair it.")
@@ -541,13 +614,17 @@ def ls() -> None:
         row["id"] = instance_id
         row["type"] = _lambda_name(inst, "instance_type") or state.get("instance_type") or "?"
         row["region"] = _lambda_name(inst, "region") or state.get("region") or "?"
+        fact.update(id=instance_id, type=_lambda_name(inst, "instance_type") or state.get("instance_type"),
+                    region=_lambda_name(inst, "region") or state.get("region"))
         if listing is None:
             kind = liveness.Kind.UNKNOWN
             row["status"] = "unknown"
+            fact["status"] = "unknown"
         else:
             kind = liveness.kind_in_listing(inst)
             status = str((inst or {}).get("status"))
             row["status"] = {liveness.Kind.GONE: "gone", liveness.Kind.ALIVE: status}.get(kind, f"unknown ({status})")
+            fact["status"] = {liveness.Kind.GONE: "gone", liveness.Kind.ALIVE: status}.get(kind, "unknown")
         if kind is liveness.Kind.GONE:
             continue
         cents = _lambda_price(inst)
@@ -559,6 +636,10 @@ def ls() -> None:
         row["uptime"] = _overdue_for(up_for) if up_for is not None else "? (no launched_at)"
         row["cost"] = _cost_estimate(up_for, cents)
         deadline = _number(state.get("auto_terminate_at"))
+        fact.update(price_cents_per_hour=cents if _number(cents) is not None else None,
+                    uptime_seconds=None if up_for is None else round(up_for),
+                    cost_estimate_dollars=_cost_dollars(up_for, cents), auto_terminate_at=_utc_iso(deadline),
+                    auto_terminate_passed=deadline is not None and deadline < now)
         if deadline is not None:
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(deadline))
             going = inst is not None and inst.get("status") == "terminating"
@@ -566,6 +647,7 @@ def ls() -> None:
                 row["guard"] = when
             elif kind is liveness.Kind.ALIVE:
                 row["guard"] = f"OVERDUE ({_overdue_for(now - deadline)})"
+                fact["overdue"] = True
                 overdue.append(
                     f"Instance {instance_id} (config '{name}') is OVERDUE: its auto-terminate deadline passed "
                     f"{_overdue_for(now - deadline)} ago ({when}) and it is still billing. "
@@ -595,6 +677,14 @@ def ls() -> None:
             "uptime": _overdue_for(up_for) if up_for is not None else "? (not given by Lambda)",
             "cost": _cost_estimate(up_for, cents), "guard": "?",
         })
+        facts.append({
+            "config": None, "id": str(inst.get("id")),
+            "status": status if kind is liveness.Kind.ALIVE else "unknown",
+            "type": _lambda_name(inst, "instance_type"), "region": _lambda_name(inst, "region"),
+            "price_cents_per_hour": cents if _number(cents) is not None else None, "uptime_seconds": None if up_for is None else round(up_for),
+            "cost_estimate_dollars": _cost_dollars(up_for, cents), "auto_terminate_at": None,
+            "auto_terminate_passed": False, "overdue": False, "state_error": None,
+        })
         if _billing(inst):
             if _number(cents) is None:
                 unpriced += 1
@@ -608,7 +698,18 @@ def ls() -> None:
         total = (f"Total running cost: {display.price(total_cents)} across {counted} instance(s) "
                  "Lambda lists as running")
         total += f", plus {unpriced} with no price." if unpriced else "."
-    display.show_ls(rows, total, configs_dir=str(base), strays=bool(strays))
+    if as_json:
+        _print_json({
+            "rows": facts,
+            "total_cents_per_hour": None if listing is None else _whole(total_cents),
+            "unpriced_count": None if listing is None else unpriced,
+            "lambda_reachable": listing is not None,
+            "lambda_error": why if listing is None else None,
+            "problems": problems,
+            "overdue": overdue,
+        })
+    else:
+        display.show_ls(rows, total, configs_dir=str(base), strays=bool(strays))
     for problem in problems:
         display.error(escape(problem))
     for line in overdue:
@@ -642,15 +743,18 @@ def ssh_cmd(host: str | None, config_name: str | None, command: tuple[str, ...])
     sys.exit(exit_code)
 
 
-def _recorded_profiles(state: dict, *, warn: bool) -> list[dict]:
+def _recorded_profiles(state: dict, *, warn: bool, unloadable: list | None = None) -> list[dict]:
     """The profiles the state file records as provisioned, loaded from what was recorded (a name
     under ./profiles, or a path). One that won't load is left out, and with ``warn`` named in a
-    warning; it stays recorded, so putting its folder back brings it back."""
+    warning (and appended to ``unloadable``, if given); it stays recorded, so putting its folder
+    back brings it back."""
     loaded: list[dict] = []
     for record in state.get("provisioned_profiles") or []:
         try:
             loaded.append(profiles.load_profile(record))
         except config.ConfigError as e:
+            if unloadable is not None:
+                unloadable.append(record)
             if warn:
                 display.warn(escape(
                     f"Recorded profile '{record}' can't be loaded, so it is left out (its apps' ports, "
@@ -2347,9 +2451,17 @@ def lambda_group() -> None:
 
 
 @lambda_group.command(name="instances")
-def lambda_instances() -> None:
-    """List running instances."""
-    display.show_instances(_api_call(lambda_api.list_instances))
+@click.option("--json", "as_json", is_flag=True, help=JSON_OPTION_HELP)
+def lambda_instances(as_json: bool) -> None:
+    """List running instances.
+
+    With --json: Lambda's own list of instances (GET /instances "data"), unformatted.
+    """
+    instances = _api_call(lambda_api.list_instances)
+    if as_json:
+        _print_json(instances)
+    else:
+        display.show_instances(instances)
 
 
 @lambda_group.command(name="instance-types")
@@ -2412,9 +2524,17 @@ def lambda_terminate(instance_ids: tuple[str, ...], yes: bool) -> None:
 
 
 @lambda_group.command(name="filesystems")
-def lambda_filesystems() -> None:
-    """List filesystems."""
-    display.show_filesystems(_api_call(lambda_api.list_filesystems))
+@click.option("--json", "as_json", is_flag=True, help=JSON_OPTION_HELP)
+def lambda_filesystems(as_json: bool) -> None:
+    """List filesystems.
+
+    With --json: Lambda's own list of filesystems (GET /file-systems "data"), unformatted.
+    """
+    filesystems = _api_call(lambda_api.list_filesystems)
+    if as_json:
+        _print_json(filesystems)
+    else:
+        display.show_filesystems(filesystems)
 
 
 @lambda_group.command(name="create-filesystem")

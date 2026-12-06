@@ -273,8 +273,8 @@ Instance commands (`up`, `provision`, `down`, `install`, `recover`, `status`, `s
 | `cloudgpu setup <host> [--filesystem <name>]` | Test SSH, detect persistent dir, sync tool, save config (manual flow); `--filesystem` picks the mount when the instance has several |
 | `cloudgpu install [host] [-C config] [--app comfyui]` | Install an app (interactive selection if no `--app`) |
 | `cloudgpu recover [host] [-C config]` | Restore everything on a new instance |
-| `cloudgpu ls` | Every config, the instance it has running, its price, uptime and estimated cost so far, the auto-terminate deadline (OVERDUE when past), plus any instance Lambda runs that no config records, and the total per hour (one Lambda call, no ssh) |
-| `cloudgpu status [host] [-C config]` | Show installed apps and their health, and each app's pinned vs installed commit |
+| `cloudgpu ls [--json]` | Every config, the instance it has running, its price, uptime and estimated cost so far, the auto-terminate deadline (OVERDUE when past), plus any instance Lambda runs that no config records, and the total per hour (one Lambda call, no ssh). `--json`: an object with `rows` (each `config` (null: no config records it), `id`, `status`, `type`, `region`, `price_cents_per_hour`, `uptime_seconds`, `cost_estimate_dollars`, `auto_terminate_at` (UTC ISO), `auto_terminate_passed`, `overdue`, `state_error`), `total_cents_per_hour` (null when Lambda wasn't read), `unpriced_count`, `lambda_reachable`, `lambda_error`, `problems`, `overdue` |
+| `cloudgpu status [host] [-C config] [--json]` | Show installed apps and their health, and each app's pinned vs installed commit. `--json`: an object with `config`, `host`, `persistent_dir`, `reachable`, the instance's own `detection`, `apps` and `sync` (null when not reached or not reported), `overdue`, `auto_terminate_at` (UTC ISO), `unloadable_profiles` |
 | `cloudgpu ssh [-H host] [-C config] [-- command]` | SSH wrapper with launch scripts on PATH |
 | `cloudgpu forward [-C config] [-p port] [--run [cmd]]` | Tunnel the config's app port(s) to localhost (e.g. 8188 for ComfyUI); `-p` forwards a specific port; `--run` runs a command over the tunnel |
 | `cloudgpu pin show` | Print the commit ComfyUI, ComfyUI-Manager and ai-toolkit install at (`src/cloudgpu/remote/pins.json`) |
@@ -282,6 +282,9 @@ Instance commands (`up`, `provision`, `down`, `install`, `recover`, `status`, `s
 | `cloudgpu lock show` | Say, per architecture and venv, whether the repo's package lock matches the current pins, is stale, or is missing |
 | `cloudgpu lock pull <config> <app>` | Copy the lock the config's instance recorded for its architecture into the repo (that one file only), for you to review and commit |
 | `cloudgpu lambda ...` | Manage Lambda Cloud resources via the API (see below) |
+
+With `--json`, a command prints one JSON document on stdout and nothing else there (messages go to
+stderr), and exits as it would without it. Its field names are an interface: they don't change.
 
 ## Lambda Cloud API
 
@@ -293,12 +296,12 @@ export LAMBDA_API_KEY=secret_...
 
 | Command | Description |
 |---|---|
-| `cloudgpu lambda instances` | List running instances |
+| `cloudgpu lambda instances [--json]` | List running instances; `--json`: Lambda's own list, unformatted |
 | `cloudgpu lambda instance-types [--available]` | List instance types, pricing, and capacity |
 | `cloudgpu lambda launch --region <r> --type <t> --ssh-key <k> [--filesystem <fs>] [--name <n>]` | Launch an instance |
 | `cloudgpu lambda restart <id>...` | Restart instance(s) |
 | `cloudgpu lambda terminate <id>... [-y]` | Terminate instance(s) |
-| `cloudgpu lambda filesystems` | List filesystems |
+| `cloudgpu lambda filesystems [--json]` | List filesystems; `--json`: Lambda's own list, unformatted |
 | `cloudgpu lambda create-filesystem <name> --region <r>` | Create a filesystem |
 | `cloudgpu lambda delete-filesystem <id> [-y]` | Delete a filesystem |
 

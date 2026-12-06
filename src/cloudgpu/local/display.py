@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Iterator
+
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
@@ -11,6 +14,24 @@ from . import capacity
 
 console = Console()
 error_console = Console(stderr=True)
+
+
+@contextlib.contextmanager
+def human_output_to_stderr(*consoles_owners) -> Iterator[None]:
+    """For `--json`: everything said for a person (info, warnings, tables, spinners) goes to stderr,
+    so stdout holds only the JSON document. ``consoles_owners`` are other modules whose module-level
+    ``console`` is swapped too (the CLI's own)."""
+    import sys
+
+    owners = [sys.modules[__name__], *consoles_owners]
+    saved = [owner.console for owner in owners]
+    for owner in owners:
+        owner.console = error_console
+    try:
+        yield
+    finally:
+        for owner, previous in zip(owners, saved):
+            owner.console = previous
 
 
 def success(msg: str) -> None:
