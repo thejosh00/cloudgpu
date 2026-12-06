@@ -218,7 +218,8 @@ them into one session, so the person pays for as few instances as possible. Hand
 (`<phase>-session-<n>`, e.g. `3-session-v7`) whose file is the session as you want it committed at
 `sessions/<name>.toml`. Copy the shape of `sessions/phase3-v6.toml`:
 
-- One step per thing a line says must happen, with a `want` (exit, output, absent, file_absent) that only
+- One step per thing a line says must happen, with a `want` (exit, output, absent, file_absent, or
+  `timed_out = true` for a step that must overrun its timeout and be ended promptly) that only
   passes if the line holds. A step ends when its `want` is decided; `wait`, `poll`, `interrupt` and `probe`
   cover the timed and HTTP checks.
 - A comment above each step naming the line(s) it proves, by item number and the line's opening words

@@ -36,7 +36,7 @@ NEVER_LOCAL = {
 }
 STEP_KINDS = ("local", "remote", "manual", "wait", "poll", "interrupt", "probe")
 PROBE_KEYS = {"port", "path", "status", "local_port"}
-WANT_KEYS = {"exit", "output", "absent", "file_absent"}
+WANT_KEYS = {"exit", "output", "absent", "file_absent", "timed_out"}
 POLL_KEYS = {"local", "remote", "every", "until", "within"}
 DEFAULT_EVERY = 30.0
 STEP_KEYS = {"id", "want", "timeout", "stop_on_fail", *STEP_KINDS}
@@ -57,6 +57,7 @@ class Want:
     output: list[str] = field(default_factory=list)
     absent: list[str] = field(default_factory=list)
     file_absent: list[str] = field(default_factory=list)  # remote paths that must not exist
+    timed_out: bool = False  # the step must overrun its timeout and be ended by the runner, promptly
 
 
 @dataclass
@@ -157,6 +158,12 @@ def _want(raw: Any, where: str) -> Want:
     unknown = set(raw) - WANT_KEYS
     if unknown:
         raise SessionError(f"{where}.want: unknown keys {sorted(unknown)} (supported: {', '.join(sorted(WANT_KEYS))})")
+    timed_out = raw.get("timed_out", False)
+    if not isinstance(timed_out, bool):
+        raise SessionError(f"{where}.want.timed_out must be true or false")
+    if timed_out and set(raw) != {"timed_out"}:
+        raise SessionError(f"{where}.want.timed_out = true stands alone: a step that times out has no exit "
+                           f"code or full output to check")
     exit_ = raw.get("exit", 0)
     if not (exit_ == "nonzero" or (isinstance(exit_, int) and not isinstance(exit_, bool))):
         raise SessionError(f"{where}.want.exit must be an exit code or \"nonzero\"")
@@ -165,7 +172,8 @@ def _want(raw: Any, where: str) -> Want:
     if not isinstance(files, list) or not all(isinstance(f, str) and f.strip() for f in files):
         raise SessionError(f"{where}.want.file_absent must be a remote path or a list of them")
     return Want(exit=exit_, output=_strings(raw.get("output", []), f"{where}.want.output"),
-                absent=_strings(raw.get("absent", []), f"{where}.want.absent"), file_absent=list(files))
+                absent=_strings(raw.get("absent", []), f"{where}.want.absent"), file_absent=list(files),
+                timed_out=timed_out)
 
 
 def _poll(raw: Any, sid: str, config_name: str, where: str, timeout: float) -> tuple[Step, float, float]:
@@ -181,6 +189,8 @@ def _poll(raw: Any, sid: str, config_name: str, where: str, timeout: float) -> t
     if "within" not in raw:
         raise SessionError(f"{where}.poll: needs `within` (when to give up)")
     inner = Step(id=sid, kind=kinds[0], want=_want(raw.get("until"), f"{where}.poll.until"), timeout=timeout)
+    if inner.want.timed_out:
+        raise SessionError(f"{where}.poll.until: timed_out is for a local or remote step, not a poll")
     _fill_kind(inner, raw, config_name, f"{where}.poll")
     every = parse_duration(raw.get("every", DEFAULT_EVERY), f"{where}.poll.every")
     within = parse_duration(raw["within"], f"{where}.poll.within")
@@ -214,6 +224,8 @@ def _step(raw: Any, n: int, config_name: str) -> Step:
     if len(kinds) != 1:
         raise SessionError(f"{where}: needs exactly one of {', '.join(STEP_KINDS)}")
     kind = kinds[0]
+    if kind not in ("local", "remote") and isinstance(raw.get("want"), dict) and raw["want"].get("timed_out"):
+        raise SessionError(f"{where}: want.timed_out is for a local or remote step")
     step = Step(id=sid, kind=kind, want=_want(raw.get("want"), where),
                 timeout=parse_duration(raw.get("timeout", DEFAULT_TIMEOUT), where),
                 stop_on_fail=bool(raw.get("stop_on_fail", False)))

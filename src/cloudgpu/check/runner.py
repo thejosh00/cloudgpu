@@ -31,6 +31,8 @@ RAISE_AFTER_ENV = "CLOUDGPU_TEST_CHECK_RAISE_AFTER"  # tests only: the runner ra
 REMOTE_PRELUDE = "set +H; set -o pipefail\n"
 TEARDOWN_TIMEOUT = 1800
 GROUP_GRACE = 5  # seconds between SIGTERM and SIGKILL to a timed-out command's process group, and after
+# want.timed_out: the step passes only if the runner ended it at its timeout within this long after it.
+TIMEOUT_OVERRUN_LIMIT = 60
 EXIT_FAILED = 1
 EXIT_TEARDOWN_FAILED = 3
 EXIT_INTERRUPTED = 130
@@ -202,6 +204,8 @@ def fill_placeholders(step: Step, values: dict[str, str]) -> Step:
 def check_want(step: Step, code: int, output: str) -> tuple[bool, str]:
     """Whether the output and exit code are what the step wants, and why not."""
     want = step.want
+    if want.timed_out:
+        return False, f"exited {code} on its own before its {step.timeout:.0f}s timeout; wanted it to time out"
     if want.exit == "nonzero":
         if code == 0:
             return False, "exited 0, wanted nonzero"
@@ -369,6 +373,7 @@ def _once(step: Step, session: Session, transport, env_vars: dict[str, str], clo
     """One local or remote command, checked against its want."""
     _now = clock.now  # noqa: N806
     started = _now()
+    t0 = time.monotonic()  # real time, as the command's timeout is (a test clock only skips waits)
     if step.kind in ("local", "interrupt"):
         argv = local_argv(step, session)
         shown = "cloudgpu " + shlex.join(argv)
@@ -390,7 +395,7 @@ def _once(step: Step, session: Session, transport, env_vars: dict[str, str], clo
             code = proc.returncode
         except subprocess.TimeoutExpired:
             output = _stop_group(proc)
-            return Outcome("fail", f"timed out after {step.timeout:.0f}s", None, started=started, ended=_now()), shown, output
+            return _timed_out(step, t0, clock, started), shown, output
         except BaseException:
             # Ctrl-C reached us, not the child (it has its own process group): pass it on as a Ctrl-C, then
             # stop whatever of its group is left before teardown runs.
@@ -412,7 +417,7 @@ def _once(step: Step, session: Session, transport, env_vars: dict[str, str], clo
         except subprocess.TimeoutExpired as e:
             out = e.output or ""
             out = out.decode(errors="replace") if isinstance(out, bytes) else out
-            return Outcome("fail", f"timed out after {step.timeout:.0f}s", None, started=started, ended=_now()), shown, out
+            return _timed_out(step, t0, clock, started), shown, out
         except click.UsageError as e:
             return Outcome("fail", f"no instance to run on: {e.format_message()}", None, started=started,
                            ended=_now()), shown, ""
@@ -420,6 +425,20 @@ def _once(step: Step, session: Session, transport, env_vars: dict[str, str], clo
     if ok and step.want.file_absent:
         ok, why = _files_absent(step.want.file_absent, transport, env_vars, step.timeout)
     return Outcome("pass" if ok else "fail", why, code, started=started, ended=_now()), shown, output
+
+
+def _timed_out(step: Step, t0: float, clock: Clock, started: str) -> Outcome:
+    """A step the runner ended at its timeout: a fail, unless its want is timed_out and it ended promptly."""
+    reason = f"timed out after {step.timeout:.0f}s"
+    if not step.want.timed_out:
+        return Outcome("fail", reason, None, started=started, ended=clock.now())
+    took = time.monotonic() - t0
+    if took > step.timeout + TIMEOUT_OVERRUN_LIMIT:
+        return Outcome("fail", f"{reason}, as wanted, but only ended {took:.0f}s after it started "
+                               f"(more than {TIMEOUT_OVERRUN_LIMIT}s past its timeout)", None,
+                       started=started, ended=clock.now())
+    return Outcome("pass", f"{reason}, as wanted (ended {took:.0f}s after it started)", None,
+                   started=started, ended=clock.now())
 
 
 def _files_absent(paths: list[str], transport, env_vars: dict[str, str], timeout: float) -> tuple[bool, str]:
@@ -680,6 +699,8 @@ def dry_run(session: Session, echo=click.echo) -> int:
                 "poll": lambda: _shown(step)[:100],
                 "interrupt": lambda: _shown(step),
                 "probe": lambda: _shown(step)}[step.kind]()
+        if step.want.timed_out:
+            what += "  (wants to time out)"
         echo(f"  {n:2d}. {step.id:<16} {step.kind:<6} timeout {step.timeout / 60:.0f}m  {what}")
     echo(f"  then teardown: cloudgpu down -C {session.config} -y --skip-sync"
          + (" --delete-filesystem" if session.delete_filesystem else ""))

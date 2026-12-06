@@ -7,6 +7,7 @@ local bash in a sandbox dir, so `want` matching, transcripts and teardown are te
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -834,28 +835,31 @@ class FileClock(FakeClock):
         self.path.write_text(str(self.t))
 
 
-def test_phase3_v6_runs_against_the_fake(tmp_path, monkeypatch):
+def _run_phase3_against_the_fake(tmp_path, monkeypatch, name, prefix, edit=lambda st: st):
+    """Run sessions/<name>.toml against the fake as described above; `edit` may adjust each step first.
+    Returns the runner's exit code, the verdict, the shim's ssh commands and the run's wall time."""
     import dataclasses
     import os
+    import time
 
     from cloudgpu.check import runner
     from cloudgpu.local import lambda_api
     stub_bin = tmp_path / "stub-bin"
     stub_bin.mkdir()
-    for name, text in STUBS.items():
-        (stub_bin / name).write_text(text)
-        (stub_bin / name).chmod(0o755)
+    for stub, text in STUBS.items():
+        (stub_bin / stub).write_text(text)
+        (stub_bin / stub).chmod(0o755)
     out = tmp_path / "out"
     sandbox = out / "remote-sandbox"
     (sandbox / "cloudgpu").mkdir(parents=True)
-    (sandbox / "cloudgpu" / "state.json").write_text('{"restore": {"prefix": "v2probe-v6", "restored": 0}}\n')
+    (sandbox / "cloudgpu" / "state.json").write_text(f'{{"restore": {{"prefix": "{prefix}", "restored": 0}}}}\n')
     for marker in ("apps/comfyui", "apps/ai-toolkit/venv", "venvs/comfyui"):  # what provisioning leaves
         (sandbox / marker).mkdir(parents=True)
         (sandbox / marker / ".cloudgpu-app-shared").touch()
     clock = FileClock(tmp_path / "clock")
 
-    s = session_mod.load(Path(__file__).parent.parent / "sessions" / "phase3-v6.toml")
-    s = dataclasses.replace(s, config="box", profiles=[])
+    s = session_mod.load(Path(__file__).parent.parent / "sessions" / f"{name}.toml")
+    s = dataclasses.replace(s, config="box", profiles=[], steps=[edit(st) for st in s.steps])
     with FakeLambda() as fake:
         # run_cloudgpu with a no-op command writes configs/box.toml and gives the env the CLI needs.
         import sys
@@ -889,17 +893,117 @@ def test_phase3_v6_runs_against_the_fake(tmp_path, monkeypatch):
             s = dataclasses.replace(s, steps=[
                 dataclasses.replace(st, probe={**st.probe, "port": moved[st.probe["port"]]}) if st.probe else st
                 for st in s.steps])
+            t0 = time.monotonic()
             rc = runner.run(s, out, echo=lambda t="", err=False: lines.append(t), clock=clock)
+            wall = time.monotonic() - t0
     verdict = json.loads((out / "verdict.json").read_text())
     print("\n".join(lines))
     for st in verdict["steps"]:
         print(f"{st['status']:8} {st['id']}  {st.get('reason', '')}")
+    calls = [json.loads(line)["command"] for line in (tmp_path / "shim-calls.jsonl").read_text().splitlines()]
+    return rc, verdict, calls, wall
+
+
+def test_phase3_v6_runs_against_the_fake(tmp_path, monkeypatch):
+    rc, verdict, calls, _ = _run_phase3_against_the_fake(tmp_path, monkeypatch, "phase3-v6", "v2probe-v6")
     assert rc == 0, [(st["id"], st.get("reason")) for st in verdict["steps"] if st["status"] == "fail"]
     statuses = {st["status"] for st in verdict["steps"]}
     assert statuses == {"pass", "manual"}, statuses
     assert sum(st["status"] == "pass" for st in verdict["steps"]) == 23
     assert verdict["teardown"]["ok"] is True, verdict["teardown"]
-    calls = [json.loads(line)["command"] for line in (tmp_path / "shim-calls.jsonl").read_text().splitlines()]
+    assert any(" datasync restore" in c for c in calls) and any("--hours 0.1 " in c for c in calls)
+
+
+# --- phase3-v7: phase3-v6 again on the fixed runner and ssh ---------------------------------------
+
+PHASE3_V7 = Path(__file__).parent.parent / "sessions" / "phase3-v7.toml"
+
+
+def test_phase3_v7_session_parses_and_dry_runs_clean():
+    from cloudgpu.check import runner
+
+    s = session_mod.load(PHASE3_V7)
+    lines: list[str] = []
+    assert runner.dry_run(s, echo=lambda t="", err=False: lines.append(t)) == 0, lines
+    assert lines[-1] == "Nothing was launched. No problems found."
+    assert s.name == "phase3-v7" and s.config.endswith("/sync-v7.toml") and s.delete_filesystem is True
+    steps = {st.id: st for st in s.steps}
+    assert steps["s1-up"].timeout == 90 * 60
+    overrun = steps["s1-overrun-timeout"]
+    assert (overrun.kind, overrun.timeout, overrun.want.timed_out, overrun.stop_on_fail) == ("remote", 60, True, False)
+    ids = [st.id for st in s.steps]
+    assert ids.index("s1-overrun-timeout") == ids.index("s1-probe-ai-toolkit") + 1
+    assert ids.index("s1-after-timeout") == ids.index("s1-overrun-timeout") + 1
+    text = PHASE3_V7.read_text()
+    assert not re.search(r"v2sync6|v2probe-v6|sync-v6|phase3-v6\.toml", text.split("\nname =")[1])
+
+
+def test_phase3_v7_s1_up_wants_the_installers_phase_stamps():
+    # The stamp as remote/utils.py phase() prints it, matched by s1-up's want; a bare log() line isn't.
+    import io
+    from contextlib import redirect_stderr
+
+    from cloudgpu.check import runner
+    from cloudgpu.remote import utils
+
+    up = next(st for st in session_mod.load(PHASE3_V7).steps if st.id == "s1-up")
+    rest = "Setting up sync to b2:x\n0 restored, 5 with nothing in the bucket\nSync timer running.\n"
+    for started_ago in (5, 125, 3725):  # +5s, +2m05s, +1h02m05s
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            saved = utils._STARTED
+            utils._STARTED = utils.time.monotonic() - started_ago
+            try:
+                utils.phase("Creating venv (for PyTorch)...")
+            finally:
+                utils._STARTED = saved
+        assert runner.check_want(up, 0, rest + buf.getvalue()) == (True, ""), buf.getvalue()
+    assert runner.check_want(up, 0, rest + ">>> Creating venv (for PyTorch)...\n")[0] is False
+    for bad in ("Enter passphrase for key '/x/id_ed25519':", "Connection was lost", "connection lost"):
+        assert runner.check_want(up, 0, rest + "[12:00:00Z +5s] x\n>>> [12:00:00Z +5s] x\n" + bad)[0] is False, bad
+
+
+_LINE_COMMENT = re.compile(r'^# [0-9A-Za-z][0-9A-Za-z.-]* "[^"]+"')
+
+
+def test_phase3_v7_every_step_names_the_line_it_proves():
+    # drive-flow.md "On-instance checks": a step without a line-naming comment directly above it proves nothing.
+    lines = PHASE3_V7.read_text().splitlines()
+    starts = [n for n, line in enumerate(lines) if line.strip() == "[[step]]"]
+    assert len(starts) == len(session_mod.load(PHASE3_V7).steps)
+    bare = [lines[n + 1] for n in starts if n == 0 or not _LINE_COMMENT.match(lines[n - 1])]
+    assert not bare, f"steps with no line-naming comment directly above: {bare}"
+    assert '# 3.12 "down -C <cfg> -y --skip-sync --delete-filesystem"' in lines[:starts[0]]  # the teardown's
+
+
+def test_phase3_v7_runs_against_the_fake(tmp_path, monkeypatch):
+    import dataclasses
+
+    # The overrun step's 1m timeout is real time (the FakeClock only skips waits and polls): here it is 3s,
+    # still far short of its `sleep 600`, so a pass shows the runner ended it at the limit.
+    # The fake's `up` (profiles swapped out) installs no app, so prints no installer phase stamp: s1-up's
+    # stamp pattern is dropped here, and test_phase3_v7_s1_up_wants_the_installers_phase_stamps covers it.
+    def adapt(st):
+        if st.id == "s1-overrun-timeout":
+            return dataclasses.replace(st, timeout=3.0)
+        if st.id == "s1-up":
+            stamp = [p for p in st.want.output if p.startswith(">>> \\[")]
+            assert len(stamp) == 1, st.want.output
+            return dataclasses.replace(st, want=dataclasses.replace(
+                st.want, output=[p for p in st.want.output if p not in stamp]))
+        return st
+
+    rc, verdict, calls, wall = _run_phase3_against_the_fake(tmp_path, monkeypatch, "phase3-v7", "v2probe-v7", adapt)
+    steps = {st["id"]: st for st in verdict["steps"]}
+    overrun = steps["s1-overrun-timeout"]
+    print(f"s1-overrun-timeout: {overrun['status']} ({overrun['reason']}); whole session {wall:.1f}s wall")
+    assert rc == 0, [(st["id"], st.get("reason")) for st in verdict["steps"] if st["status"] == "fail"]
+    assert {st["status"] for st in verdict["steps"]} == {"pass", "manual"}
+    assert sum(st["status"] == "pass" for st in verdict["steps"]) == 25  # v6's 23 + the two timeout steps
+    assert overrun["status"] == "pass" and overrun["reason"].startswith("timed out after 3s, as wanted"), overrun
+    assert steps["s1-after-timeout"]["status"] == "pass"
+    assert wall < 300, f"the session took {wall:.0f}s: the overrun step ran on"
+    assert verdict["teardown"]["ok"] is True, verdict["teardown"]
     assert any(" datasync restore" in c for c in calls) and any("--hours 0.1 " in c for c in calls)
 
 
