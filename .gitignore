@@ -8,4 +8,5 @@ dist/
 build/
 profiles/
 configs/
-scripts/check-runs/
+scripts/
+check-runs/
