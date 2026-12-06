@@ -1022,3 +1022,136 @@ def test_phase46_v2_runs_against_the_fake(tmp_path, monkeypatch, part):
         assert not filesystems  # the teardown deleted the session's own filesystem (p46 on a real run)
     else:
         assert filesystems  # parts a-d keep it
+
+
+# --- 3-runner-fix: a timed-out step or teardown stops its whole process group; no terminal input ---
+
+_GRANDCHILD = ("sleep 30 & echo $! > {pidfile}; echo started; wait")
+
+
+def _bash_cli(monkeypatch, script):
+    """Make the runner's `cloudgpu <argv>` run a bash script instead, whatever the argv."""
+    from cloudgpu.check import runner
+
+    monkeypatch.setattr(runner, "_cli_argv", lambda args: ["bash", "-c", script])
+
+
+def _local_step(timeout):
+    from cloudgpu.check.session import Step
+
+    return Step(id="s", kind="local", local=["status"], timeout=timeout)
+
+
+def _session(tmp_path):
+    from cloudgpu.check.session import Session
+
+    return Session(name="t", config="box", path=tmp_path / "s.toml", sha256="0" * 64, steps=[])
+
+
+def _gone(pid: int) -> bool:
+    import os
+    import time
+
+    for _ in range(50):  # the killed sleep is reaped by init shortly after its parent dies
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_timed_out_local_step_stops_its_grandchildren_and_ends_on_time(tmp_path, monkeypatch):
+    # Phase 3 v6: `up` timed out at 60 min but its ssh child held the pipe, so the step ran 153 min.
+    import time
+
+    from cloudgpu.check import runner
+
+    pidfile = tmp_path / "grandchild.pid"
+    _bash_cli(monkeypatch, _GRANDCHILD.format(pidfile=pidfile))
+    t0 = time.monotonic()
+    outcome, _, output = runner._once(_local_step(2), _session(tmp_path), None, {}, runner.Clock())
+    elapsed = time.monotonic() - t0
+    assert outcome.status == "fail" and outcome.reason == "timed out after 2s"
+    assert elapsed < 12, f"step took {elapsed:.0f}s for a 2s timeout"
+    assert "started" in output  # what it printed before the timeout is kept
+    assert _gone(int(pidfile.read_text())), "the grandchild is still running"
+
+
+def test_local_step_reads_eof_not_the_terminal(tmp_path, monkeypatch):
+    # The runner's own stdin is a pipe nobody writes to, as a terminal nobody types at would be.
+    import os
+    import time
+
+    from cloudgpu.check import runner
+
+    _bash_cli(monkeypatch, "if read -r line; then echo got-a-line; else echo got-eof; fi")
+    r, w = os.pipe()
+    saved = os.dup(0)
+    os.dup2(r, 0)
+    try:
+        t0 = time.monotonic()
+        outcome, _, output = runner._once(_local_step(5), _session(tmp_path), None, {}, runner.Clock())
+        elapsed = time.monotonic() - t0
+    finally:
+        os.dup2(saved, 0)
+        for fd in (saved, r, w):
+            os.close(fd)
+    assert "got-eof" in output, (outcome, output)
+    assert elapsed < 4
+
+
+def test_timed_out_teardown_stops_its_grandchildren_and_still_confirms(tmp_path, monkeypatch):
+    import time
+
+    from cloudgpu.check import runner
+    from cloudgpu.local import configs, liveness
+
+    pidfile = tmp_path / "grandchild.pid"
+    _bash_cli(monkeypatch, _GRANDCHILD.format(pidfile=pidfile))
+    monkeypatch.setattr(runner, "TEARDOWN_TIMEOUT", 2)
+    monkeypatch.setattr(configs, "load_state", lambda name: {})
+    monkeypatch.setattr(configs, "load_config", lambda name: {"filesystem": "fs"})
+    confirmed = []
+
+    def find_mounting(fs):
+        confirmed.append(fs)
+        return liveness.Answer(liveness.Kind.GONE)
+
+    monkeypatch.setattr(liveness, "find_mounting", find_mounting)
+    t0 = time.monotonic()
+    td = runner.teardown(_session(tmp_path), tmp_path / "out", lambda s: s)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 12, f"teardown took {elapsed:.0f}s for a 2s timeout"
+    assert confirmed == ["fs"]  # still confirmed after `down` timed out
+    assert td.ok is False and "down exited None" in td.detail
+    assert "started" in (tmp_path / "out" / "transcripts" / "teardown.txt").read_text()
+    assert _gone(int(pidfile.read_text())), "the grandchild is still running"
+
+
+def test_ctrl_c_mid_step_stops_the_steps_whole_group_before_teardown(tmp_path, monkeypatch):
+    # A background job in a bash script ignores SIGINT, as an ssh child busy on the instance may not stop
+    # for it: the Ctrl-C passed on to the step must still leave nothing of its group running.
+    import signal
+    import time
+
+    from cloudgpu.check import runner
+
+    pidfile = tmp_path / "grandchild.pid"
+    _bash_cli(monkeypatch, _GRANDCHILD.format(pidfile=pidfile))
+
+    def ctrl_c(*_):
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGALRM, ctrl_c)
+    signal.setitimer(signal.ITIMER_REAL, 1.5)
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            runner._once(_local_step(60), _session(tmp_path), None, {}, runner.Clock())
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 20, f"took {elapsed:.0f}s to stop after the Ctrl-C"
+    assert _gone(int(pidfile.read_text())), "the grandchild is still running"

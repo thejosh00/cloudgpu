@@ -30,6 +30,7 @@ TRANSPORT_ENV = "CLOUDGPU_TEST_CHECK_TRANSPORT"  # "local-bash": tests only
 RAISE_AFTER_ENV = "CLOUDGPU_TEST_CHECK_RAISE_AFTER"  # tests only: the runner raises after this step id
 REMOTE_PRELUDE = "set +H; set -o pipefail\n"
 TEARDOWN_TIMEOUT = 1800
+GROUP_GRACE = 5  # seconds between SIGTERM and SIGKILL to a timed-out command's process group, and after
 EXIT_FAILED = 1
 EXIT_TEARDOWN_FAILED = 3
 EXIT_INTERRUPTED = 130
@@ -276,8 +277,7 @@ def _probe(step: Step, session: Session, clock: Clock) -> tuple[Outcome, str, st
     argv = ["forward", "-C", session.config, "-p", str(port), "--local-port", str(lport)]
     shown = f"cloudgpu {shlex.join(argv)}; GET http://localhost:{lport}{path}"
     # Its own process group, so killing it takes its ssh child (the tunnel) too.
-    proc = subprocess.Popen(_cli_argv(argv), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            start_new_session=True)
+    proc = _start(argv)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # localhost: never via a proxy
     status, body, last_error = None, "", ""
     deadline = time.monotonic() + step.timeout
@@ -308,17 +308,43 @@ def _probe(step: Step, session: Session, clock: Clock) -> tuple[Outcome, str, st
 
 
 def _kill_tunnel(proc: subprocess.Popen) -> str:
-    """Stop `forward` and its ssh child: SIGTERM to the group, then SIGKILL. Returns what it printed."""
-    for sig, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+    """Stop `forward` and its ssh child. Returns what it printed."""
+    return _stop_group(proc)
+
+
+def _start(argv: list[str]) -> subprocess.Popen:
+    """`cloudgpu <argv>` in its own session and process group, so stopping it takes its children (ssh, pip on
+    the instance) too, with stdin closed so nothing it starts can stop to ask at the person's terminal."""
+    return subprocess.Popen(_cli_argv(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, start_new_session=True)
+
+
+def _text(out) -> str:
+    return out.decode(errors="replace") if isinstance(out, bytes) else (out or "")
+
+
+def _stop_group(proc: subprocess.Popen, grace: float = GROUP_GRACE) -> str:
+    """SIGTERM to proc's whole process group, a short grace, then SIGKILL; returns what it printed.
+
+    Bounded: if something outside the group still holds the pipe after that, stop waiting for it and keep
+    what was read so far."""
+    output = ""
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, grace)):
         try:
             os.killpg(proc.pid, sig)
         except (ProcessLookupError, PermissionError):
             pass
         try:
             return proc.communicate(timeout=wait)[0] or ""
-        except subprocess.TimeoutExpired:
-            continue
-    return ""
+        except subprocess.TimeoutExpired as e:
+            output = _text(e.output) or output
+    if proc.stdout:
+        proc.stdout.close()
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        pass
+    return output
 
 
 def _poll(step: Step, session: Session, transport, env_vars: dict[str, str], clock: Clock) -> tuple[Outcome, str, str]:
@@ -348,7 +374,7 @@ def _once(step: Step, session: Session, transport, env_vars: dict[str, str], clo
         shown = "cloudgpu " + shlex.join(argv)
         if step.kind == "interrupt":
             shown += f"  (Ctrl-C after {step.after or 0:.0f}s)"
-        proc = subprocess.Popen(_cli_argv(argv), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        proc = _start(argv)
         try:
             if step.kind == "interrupt":
                 # As tests/fake_lambda.run_cloudgpu's interrupt_when does: a SIGINT, as from a Ctrl-C.
@@ -363,17 +389,19 @@ def _once(step: Step, session: Session, transport, env_vars: dict[str, str], clo
             output, _ = proc.communicate(timeout=step.timeout)
             code = proc.returncode
         except subprocess.TimeoutExpired:
-            proc.kill()
-            output = proc.communicate()[0]
+            output = _stop_group(proc)
             return Outcome("fail", f"timed out after {step.timeout:.0f}s", None, started=started, ended=_now()), shown, output
         except BaseException:
-            # Ctrl-C reached us, not the child: stop the child before teardown runs.
-            proc.send_signal(signal.SIGINT)
+            # Ctrl-C reached us, not the child (it has its own process group): pass it on as a Ctrl-C, then
+            # stop whatever of its group is left before teardown runs.
+            # Wait on the process, not the pipe: a child of its that ignores the Ctrl-C may hold the pipe.
             try:
-                proc.communicate(timeout=10)
+                proc.send_signal(signal.SIGINT)
+                proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.communicate()
+                pass
+            finally:
+                _stop_group(proc)
             raise
     else:
         exports = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env_vars.items())
@@ -433,12 +461,14 @@ def teardown(session: Session, out_dir: Path, redact) -> Teardown:
         argv = ["down", "-C", session.config, "-y", "--skip-sync"]
         if session.delete_filesystem:
             argv.append("--delete-filesystem")
+        proc = _start(argv)
         try:
-            proc = subprocess.run(_cli_argv(argv), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                  timeout=TEARDOWN_TIMEOUT)
-            output, code = proc.stdout, proc.returncode
-        except subprocess.TimeoutExpired as e:
-            output, code = (e.output or b"").decode(errors="replace") if isinstance(e.output, bytes) else (e.output or ""), None
+            output, code = proc.communicate(timeout=TEARDOWN_TIMEOUT)[0], proc.returncode
+        except subprocess.TimeoutExpired:
+            output, code = _stop_group(proc), None
+        except BaseException:
+            _stop_group(proc)
+            raise
         # Confirm, whatever `down` said.
         if td.instance_id:
             read = liveness.read_instance(td.instance_id)
