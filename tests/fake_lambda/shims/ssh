@@ -20,6 +20,13 @@ while args and args[0].startswith("-") and len(args[0]) > 1:
         no_command = no_command or "N" in args[0][1:]
         args = args[1:]
 host, command = args[0], " ".join(args[1:])
+if forwards and no_command:
+    import signal
+
+    # A Ctrl-C ends a tunnel as it ends `ssh -N`: exit 255, no traceback. Set before the log line below, which
+    # tests wait for before their Ctrl-C: a handler set any later left a window where the tunnel was still being
+    # set up and the KeyboardInterrupt printed a traceback (seen under pytest -n).
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(255))
 entry = {"tool": "ssh", "host": host, "command": command}
 if forwards:
     entry["forwards"] = forwards
@@ -72,11 +79,13 @@ if forwards:
         if pidfile:
             with open(pidfile, "w") as f:
                 f.write(str(os.getpid()))
-        import threading
-        try:
-            threading.Event().wait()  # hold the tunnel until killed, as `ssh -N` does
-        except KeyboardInterrupt:
-            sys.exit(255)
+        import time
+
+        # Hold the tunnel until killed (a Ctrl-C: exit 255, set above), as `ssh -N` does. In short sleeps, not one
+        # blocking wait: Python runs a signal handler only between bytecodes, so a Ctrl-C landing just before a wait
+        # that never returns would never be handled, and the tunnel would hang.
+        while True:
+            time.sleep(0.2)
 
 # FAKE_SHIM_FAIL_ON: a call whose command contains this stops there. With FAKE_SHIM_FAIL_AFTER,
 # only once an earlier call this run contained that. FAKE_SHIM_FAIL_MODE: "exit" (default) exits
