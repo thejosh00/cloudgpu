@@ -26,7 +26,15 @@ ACTIVE, IDLE, UNKNOWN = "active", "idle", "unknown"
 
 
 @pytest.fixture(autouse=True)
+def ample_timeout(monkeypatch):
+    """Long enough for a fake that answers (a new nvidia-smi script, a local server) to start and answer on a busy
+    machine: at 0.5s, `pytest -n auto` with other load saw a fake nvidia-smi read as unknown."""
+    monkeypatch.setattr(at, "ACTIVITY_TIMEOUT_SECONDS", 10)
+
+
+@pytest.fixture
 def short_timeout(monkeypatch):
+    """For the tests that wait the timeout out: short, so they do it quickly."""
     monkeypatch.setattr(at, "ACTIVITY_TIMEOUT_SECONDS", 0.5)
 
 
@@ -96,7 +104,7 @@ def test_a_failing_or_unparseable_nvidia_smi_is_unknown(tmp_path, monkeypatch, b
     assert at.read_gpu().state == UNKNOWN
 
 
-def test_a_hung_nvidia_smi_is_unknown_within_the_timeout(tmp_path, monkeypatch):
+def test_a_hung_nvidia_smi_is_unknown_within_the_timeout(tmp_path, monkeypatch, short_timeout):
     # Catches: nvidia-smi run without a timeout, holding the guard up.
     fake_smi(tmp_path, monkeypatch, "exec sleep 30")
     start = time.monotonic()
@@ -192,7 +200,7 @@ def test_comfyui_not_running_is_idle(monkeypatch):
     assert reading.state == IDLE and "not running" in reading.reason
 
 
-def test_a_comfyui_that_does_not_answer_in_time_is_unknown(comfy):
+def test_a_comfyui_that_does_not_answer_in_time_is_unknown(comfy, short_timeout):
     # Catches: no timeout on the request, or a timeout read as idle.
     comfy.delay = 10
     start = time.monotonic()
@@ -293,7 +301,7 @@ def test_a_file_that_is_not_a_database_is_unknown(tmp_path):
     assert at.read_aitoolkit(str(tmp_path)).state == UNKNOWN
 
 
-def test_a_locked_db_is_unknown_within_the_timeout(tmp_path):
+def test_a_locked_db_is_unknown_within_the_timeout(tmp_path, short_timeout):
     # Catches: a locked db read as idle, or the guard waiting on the lock without a limit.
     db = make_db(tmp_path, [("lora", "running")])
     holder = sqlite3.connect(db, isolation_level=None)
@@ -386,7 +394,7 @@ def test_read_activity_reads_all_three_sources(tmp_path, monkeypatch):
     assert reading.state == ACTIVE and "ai-toolkit" in reading.reason
 
 
-def test_a_source_that_hangs_or_raises_is_unknown_and_bounded(monkeypatch):
+def test_a_source_that_hangs_or_raises_is_unknown_and_bounded(monkeypatch, short_timeout):
     # Catches: one stuck or crashing source holding up (or breaking) the whole reading.
     release = threading.Event()
     monkeypatch.setattr(at, "read_gpu", lambda: release.wait(30) and R(IDLE))

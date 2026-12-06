@@ -119,6 +119,11 @@ def pids_dir(tmp_path):
             pass
 
 
+# The step must start (write its pids) before this runs out, so it is long enough for a new process to start on a
+# busy machine: at 1.5s, `pytest -n auto` with other load timed a step out before it wrote any pid.
+STEP_TIMEOUT = 5
+
+
 def _step_pids(pids_dir: Path) -> dict[str, int]:
     names = ("step", "child", "grandchild")
     pids = {n: int((pids_dir / f"{n}.pid").read_text()) for n in names
@@ -134,7 +139,7 @@ class TestTimedOutStepIsStopped:
         started = time.monotonic()
         with pytest.raises(subprocess.TimeoutExpired):
             helper.app_step(["/bin/sh", "-c", STEP.format(trap=trap), "step", str(pids_dir)],
-                            timeout=1.5)
+                            timeout=STEP_TIMEOUT)
         pids = _step_pids(pids_dir)
         deadline = time.monotonic() + 2  # SIGKILL is immediate, the exit a moment later
         while any(_alive(p) for p in pids.values()) and time.monotonic() < deadline:
@@ -159,7 +164,7 @@ class TestTimedOutVenvCheckIsStopped:
         python.chmod(0o755)
         monkeypatch.setattr(utils.pwd, "getpwnam", lambda name: object())
         with pytest.raises(utils.VenvCheckUnavailable):
-            utils.run_venv_check(str(venv), "pass", timeout=1.5)
+            utils.run_venv_check(str(venv), "pass", timeout=STEP_TIMEOUT)
         pids = _step_pids(pids_dir)
         deadline = time.monotonic() + 2
         while any(_alive(p) for p in pids.values()) and time.monotonic() < deadline:
