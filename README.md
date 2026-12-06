@@ -385,8 +385,11 @@ Custom nodes' requirements install with the ComfyUI lock in effect as a pip cons
 ```bash
 uv venv .venv --python 3.12
 uv pip install -e ".[dev]"
-.venv/bin/pytest tests/ -v
+.venv/bin/pytest tests/ -n auto
 ```
+
+`-n auto` (pytest-xdist) spreads the tests over every core: about 75s, against about 8 minutes
+one at a time. Leave it off to run one test, or with `-s` or `--pdb`.
 
 `tests/fake_lambda` is a fake of Lambda's API, with `ssh` and `rsync` shims, for running the
 real `cloudgpu up` with no GPU, no money and no network beyond loopback. One scripted run,
