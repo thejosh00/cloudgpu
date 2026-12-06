@@ -1106,9 +1106,22 @@ def _phase46_run(tmp_path, monkeypatch, part, *, session_path=None, edit=lambda 
     return s, rc, verdict, alive, filesystems
 
 
+def _no_real_sleep(st, step_id: str, sleep: str):
+    """The step's remote script with `sleep` made `sleep 0`: on the fake, what it waits for never comes or needs
+    no wait, so it would only spend real time. Fails if the session no longer has that text."""
+    import dataclasses
+
+    if st.id != step_id:
+        return st
+    assert st.remote and st.remote.count(sleep) == 1, f"{step_id} no longer has {sleep!r}: update the test"
+    return dataclasses.replace(st, remote=st.remote.replace(sleep, "sleep 0"))
+
+
 @pytest.mark.parametrize("part", PHASE46)
 def test_phase46_v2_runs_against_the_fake(tmp_path, monkeypatch, part):
-    s, rc, verdict, alive, filesystems = _phase46_run(tmp_path, monkeypatch, part)
+    # s7-comfyui-active (part b) waits 10s for a ComfyUI prompt to start; the fake's autoterminate stub needs none.
+    s, rc, verdict, alive, filesystems = _phase46_run(
+        tmp_path, monkeypatch, part, edit=lambda st: _no_real_sleep(st, "s7-comfyui-active", "sleep 10"))
     by_status: dict[str, set[str]] = {}
     for st in verdict["steps"]:
         by_status.setdefault(st["status"], set()).add(st["id"])
@@ -1413,7 +1426,8 @@ def test_phase02_v1_runs_against_the_fake(tmp_path, monkeypatch, part):
             return dataclasses.replace(st, after=600.0)
         if st.local and st.local[0] == "provision":  # the fake has no profiles: a fixed, missing one
             return dataclasses.replace(st, local=["provision", "-P", str(tmp_path / "no-such-profile")])
-        return st
+        # s11-image polls 36 x 5s for a PNG the fake never makes: it fails either way, without the 3 minutes.
+        return _no_real_sleep(st, "s11-image", "sleep 5")
 
     s, rc, verdict, alive, filesystems = _phase46_run(tmp_path, monkeypatch, part,
                                                       session_path=_phase02_path(part), edit=edit)

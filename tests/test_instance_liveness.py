@@ -44,31 +44,29 @@ def assert_stopped_unchanged(fake, result, state):
 # --- a tracked instance, and a read that doesn't say ------------------------------------------
 
 
+# Reads that might clear: tried ATTEMPTS times, and the message says so.
+MIGHT_CLEAR = {"http_500", "http_502", "http_503", "http_429", "404_no_code", "drop", "200_html"}
+STALL_PACE = 120  # a stalled read waits out the whole request timeout, three times: 0.5s each, not 2s
+
+
+# http_401 and http_403 are test_a_refused_key_is_not_retried's, which checks the same and that they aren't retried.
 @pytest.mark.parametrize(
     "mode",
-    ["http_500", "http_500_not_found_code", "http_502", "http_503", "http_429", "http_401", "http_403", "404_no_code", "404_other_code",
+    ["http_500", "http_500_not_found_code", "http_502", "http_503", "http_429", "404_no_code", "404_other_code",
      "200_html", "200_no_status", "200_unlisted_status", "drop", "stall"],
 )
 def test_up_stops_unchanged_when_the_tracked_read_is_unclear(tmp_path, mode):
-    """Catches: any failed read counting as gone, which loses state and launches a second instance."""
+    """Catches: any failed read counting as gone, which loses state and launches a second instance; and for a
+    read that might clear, giving up on the first blip, or a message that doesn't say what was tried."""
     state = tracked_state()
     with FakeLambda(instance_reads_then=mode) as fake:
         fake.add_instance()
-        result = run_up(fake, tmp_path, state=state, pace=PACE)
+        result = run_up(fake, tmp_path, state=state, pace=STALL_PACE if mode == "stall" else PACE)
 
     assert_stopped_unchanged(fake, result, state)
-
-
-@pytest.mark.parametrize("mode", ["http_500", "http_502", "http_503", "http_429", "404_no_code", "drop", "200_html"])
-def test_a_read_that_might_clear_is_tried_three_times_and_says_so(tmp_path, mode):
-    """Catches: giving up on the first blip, or a message that doesn't say what was tried."""
-    state = tracked_state()
-    with FakeLambda(instance_reads_then=mode) as fake:
-        fake.add_instance()
-        result = run_up(fake, tmp_path, state=state, pace=PACE)
-
-    assert fake.count("GET", f"/instances/{TRACKED_ID}") == ATTEMPTS
-    assert f"Tried {ATTEMPTS} times over" in result.output, result.output
+    if mode in MIGHT_CLEAR:
+        assert fake.count("GET", f"/instances/{TRACKED_ID}") == ATTEMPTS
+        assert f"Tried {ATTEMPTS} times over" in result.output, result.output
 
 
 @pytest.mark.parametrize("mode", ["http_401", "http_403"])
