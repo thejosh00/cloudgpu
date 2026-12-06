@@ -1145,6 +1145,9 @@ def test_phase46_v2_runs_against_the_fake(tmp_path, monkeypatch, part):
 # --- 3-runner-fix: a timed-out step or teardown stops its whole process group; no terminal input ---
 
 _GRANDCHILD = ("sleep 30 & echo $! > {pidfile}; echo started; wait")
+# The script must start (write its pidfile, print `started`) before this runs out, so it is long enough for a new
+# process to start on a busy machine, as test_step_timeout_0_7_fix's STEP_TIMEOUT is.
+GRANDCHILD_TIMEOUT = 5
 
 
 def _bash_cli(monkeypatch, script):
@@ -1188,10 +1191,10 @@ def test_timed_out_local_step_stops_its_grandchildren_and_ends_on_time(tmp_path,
     pidfile = tmp_path / "grandchild.pid"
     _bash_cli(monkeypatch, _GRANDCHILD.format(pidfile=pidfile))
     t0 = time.monotonic()
-    outcome, _, output = runner._once(_local_step(2), _session(tmp_path), None, {}, runner.Clock())
+    outcome, _, output = runner._once(_local_step(GRANDCHILD_TIMEOUT), _session(tmp_path), None, {}, runner.Clock())
     elapsed = time.monotonic() - t0
-    assert outcome.status == "fail" and outcome.reason == "timed out after 2s"
-    assert elapsed < 12, f"step took {elapsed:.0f}s for a 2s timeout"
+    assert outcome.status == "fail" and outcome.reason == f"timed out after {GRANDCHILD_TIMEOUT}s"
+    assert elapsed < GRANDCHILD_TIMEOUT + 10, f"step took {elapsed:.0f}s for a {GRANDCHILD_TIMEOUT}s timeout"
     assert "started" in output  # what it printed before the timeout is kept
     assert _gone(int(pidfile.read_text())), "the grandchild is still running"
 
@@ -1227,7 +1230,7 @@ def test_timed_out_teardown_stops_its_grandchildren_and_still_confirms(tmp_path,
 
     pidfile = tmp_path / "grandchild.pid"
     _bash_cli(monkeypatch, _GRANDCHILD.format(pidfile=pidfile))
-    monkeypatch.setattr(runner, "TEARDOWN_TIMEOUT", 2)
+    monkeypatch.setattr(runner, "TEARDOWN_TIMEOUT", GRANDCHILD_TIMEOUT)
     monkeypatch.setattr(configs, "load_state", lambda name: {})
     monkeypatch.setattr(configs, "load_config", lambda name: {"filesystem": "fs"})
     confirmed = []
@@ -1240,7 +1243,7 @@ def test_timed_out_teardown_stops_its_grandchildren_and_still_confirms(tmp_path,
     t0 = time.monotonic()
     td = runner.teardown(_session(tmp_path), tmp_path / "out", lambda s: s)
     elapsed = time.monotonic() - t0
-    assert elapsed < 12, f"teardown took {elapsed:.0f}s for a 2s timeout"
+    assert elapsed < GRANDCHILD_TIMEOUT + 10, f"teardown took {elapsed:.0f}s for a {GRANDCHILD_TIMEOUT}s timeout"
     assert confirmed == ["fs"]  # still confirmed after `down` timed out
     assert td.ok is False and "down exited None" in td.detail
     assert "started" in (tmp_path / "out" / "transcripts" / "teardown.txt").read_text()
