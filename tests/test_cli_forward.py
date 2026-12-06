@@ -9,6 +9,8 @@ from click.testing import CliRunner
 
 from cloudgpu import cli
 
+EXIT_ON_FWD = ["-o", "ExitOnForwardFailure=yes"]
+
 
 def _repo(tmp_path, monkeypatch, *, profiles_apps: dict[str, str], provisioned: list[str],
           extra: dict[str, str] | None = None):
@@ -41,6 +43,8 @@ def _capture_ssh(monkeypatch):
 
     def fake(host, command=None, *, ssh_args=None):
         captured.update(host=host, command=command, ssh_args=ssh_args)
+        if ssh_args and "-N" in ssh_args:
+            raise KeyboardInterrupt  # a held tunnel reconnects until Ctrl-C: end it there
         return 0
 
     monkeypatch.setattr(cli.ssh, "ssh_interactive", fake)
@@ -51,8 +55,8 @@ def test_derives_comfyui_port(tmp_path, monkeypatch):
     _repo(tmp_path, monkeypatch, profiles_apps={"generate": '["comfyui"]'}, provisioned=["generate"])
     cap = _capture_ssh(monkeypatch)
     r = CliRunner().invoke(cli.forward, ["-C", "c"])
-    assert r.exit_code == 0, r.output
-    assert cap["ssh_args"] == ["-L", "8188:localhost:8188", "-N"]
+    assert r.exit_code == 130, r.output
+    assert cap["ssh_args"] == EXIT_ON_FWD + ["-L", "8188:localhost:8188", "-N"]
 
 
 def test_multiple_app_ports_across_profiles(tmp_path, monkeypatch):
@@ -61,16 +65,16 @@ def test_multiple_app_ports_across_profiles(tmp_path, monkeypatch):
           provisioned=["generate", "lora"])
     cap = _capture_ssh(monkeypatch)
     r = CliRunner().invoke(cli.forward, ["-C", "c"])
-    assert r.exit_code == 0, r.output
-    assert cap["ssh_args"] == ["-L", "8188:localhost:8188", "-L", "8675:localhost:8675", "-N"]
+    assert r.exit_code == 130, r.output
+    assert cap["ssh_args"] == EXIT_ON_FWD + ["-L", "8188:localhost:8188", "-L", "8675:localhost:8675", "-N"]
 
 
 def test_explicit_port(tmp_path, monkeypatch):
     _repo(tmp_path, monkeypatch, profiles_apps={"generate": '["comfyui"]'}, provisioned=["generate"])
     cap = _capture_ssh(monkeypatch)
     r = CliRunner().invoke(cli.forward, ["-C", "c", "--port", "9000"])
-    assert r.exit_code == 0, r.output
-    assert cap["ssh_args"] == ["-L", "9000:localhost:9000", "-N"]
+    assert r.exit_code == 130, r.output
+    assert cap["ssh_args"] == EXIT_ON_FWD + ["-L", "9000:localhost:9000", "-N"]
 
 
 def test_run_mode_single_port(tmp_path, monkeypatch):
@@ -88,8 +92,8 @@ def test_profile_declared_port_without_an_app(tmp_path, monkeypatch):
           extra={"imgv": "ports = [8080]\n"})
     cap = _capture_ssh(monkeypatch)
     r = CliRunner().invoke(cli.forward, ["-C", "c"])
-    assert r.exit_code == 0, r.output
-    assert cap["ssh_args"] == ["-L", "8080:localhost:8080", "-N"]
+    assert r.exit_code == 130, r.output
+    assert cap["ssh_args"] == EXIT_ON_FWD + ["-L", "8080:localhost:8080", "-N"]
 
 
 def test_profile_ports_join_app_ports(tmp_path, monkeypatch):
@@ -98,8 +102,8 @@ def test_profile_ports_join_app_ports(tmp_path, monkeypatch):
           provisioned=["lora", "imgv"], extra={"imgv": "ports = [8080]\n"})
     cap = _capture_ssh(monkeypatch)
     r = CliRunner().invoke(cli.forward, ["-C", "c"])
-    assert r.exit_code == 0, r.output
-    assert cap["ssh_args"] == ["-L", "8675:localhost:8675", "-L", "8080:localhost:8080", "-N"]
+    assert r.exit_code == 130, r.output
+    assert cap["ssh_args"] == EXIT_ON_FWD + ["-L", "8675:localhost:8675", "-L", "8080:localhost:8080", "-N"]
 
 
 def test_no_app_ports_errors(tmp_path, monkeypatch):

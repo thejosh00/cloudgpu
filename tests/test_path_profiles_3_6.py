@@ -246,9 +246,9 @@ def test_forward_without_p_forwards_the_path_profiles_ports_from_another_directo
     """Catches: `forward -C` finding no ports after `up -P <path>` (state written by a real `up`)."""
     prof, _, first = _first_up_by_path(tmp_path)
     _, cap = _forward_repo(tmp_path, monkeypatch, first.state["provisioned_profiles"])
-    r = CliRunner().invoke(cli.forward, ["-C", "c"])
+    r = CliRunner().invoke(cli.forward, ["-C", "c", "--no-reconnect"])  # one ssh, its exit code (8.3)
     assert r.exit_code == 0, r.output
-    assert cap["ssh_args"] == ["-L", "8188:localhost:8188", "-L", "7777:localhost:7777", "-N"]
+    assert cap["ssh_args"] == ["-o", "ExitOnForwardFailure=yes", "-L", "8188:localhost:8188", "-L", "7777:localhost:7777", "-N"]
     assert "can't be loaded" not in r.output
 
 
@@ -257,12 +257,12 @@ def test_forward_warns_naming_a_missing_recorded_profile_and_forwards_the_rest(t
     gone = tmp_path / "outside" / "gone"
     repo, cap = _forward_repo(tmp_path, monkeypatch, [str(gone), "gen", "gone-by-name"])
     _make_profile(repo / "profiles" / "gen", ["ai-toolkit"])
-    r = CliRunner().invoke(cli.forward, ["-C", "c"])
+    r = CliRunner().invoke(cli.forward, ["-C", "c", "--no-reconnect"])  # one ssh, its exit code (8.3)
     assert r.exit_code == 0, r.output
     out = _flat(r.output)
     assert _says(out, f"Recorded profile '{gone}' can't be loaded"), out
     assert "Recorded profile 'gone-by-name' can't be loaded" in out, out
-    assert cap["ssh_args"] == ["-L", "8675:localhost:8675", "-N"]
+    assert cap["ssh_args"] == ["-o", "ExitOnForwardFailure=yes", "-L", "8675:localhost:8675", "-N"]
 
 
 def _status(tmp_path, monkeypatch, provisioned):
@@ -321,6 +321,6 @@ def test_a_plain_names_state_file_loads_and_behaves_as_before(tmp_path, monkeypa
     monkeypatch.setattr(cli, "_resolve_target", lambda host=None, config_name=None: ("h", "/p"))
     cap = {}
     monkeypatch.setattr(cli.ssh, "ssh_interactive", lambda host, command=None, *, ssh_args=None: cap.update(a=ssh_args) or 0)
-    r = CliRunner().invoke(cli.forward, ["-C", "box"])
+    r = CliRunner().invoke(cli.forward, ["-C", "box", "--no-reconnect"])  # one ssh, its exit code (8.3)
     assert r.exit_code == 0, r.output
-    assert cap["a"] == ["-L", "8188:localhost:8188", "-L", "8675:localhost:8675", "-N"]
+    assert cap["a"] == ["-o", "ExitOnForwardFailure=yes", "-L", "8188:localhost:8188", "-L", "8675:localhost:8675", "-N"]

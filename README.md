@@ -35,6 +35,7 @@ cloudgpu up --config my-box --profile my-comfy
 
 # 3. Reach the UI. ComfyUI runs as a service on the instance, so just open a tunnel:
 cloudgpu forward -C my-box     # forwards the config's app ports (8188 for comfyui)
+#   the tunnel reconnects by itself if it drops (laptop sleep, network change); Ctrl-C closes it
 # then open http://localhost:8188
 
 # 4. Add another profile to the running box later (or re-run provisioning):
@@ -276,7 +277,7 @@ Instance commands (`up`, `provision`, `down`, `install`, `recover`, `status`, `s
 | `cloudgpu ls [--json]` | Every config, the instance it has running, its price, uptime and estimated cost so far, the auto-terminate deadline (OVERDUE when past), plus any instance Lambda runs that no config records, and the total per hour (one Lambda call, no ssh). `--json`: an object with `rows` (each `config` (null: no config records it), `id`, `status`, `type`, `region`, `price_cents_per_hour`, `uptime_seconds`, `cost_estimate_dollars`, `auto_terminate_at` (UTC ISO), `auto_terminate_passed`, `overdue`, `state_error`), `total_cents_per_hour` (null when Lambda wasn't read), `unpriced_count`, `lambda_reachable`, `lambda_error`, `problems`, `overdue` |
 | `cloudgpu status [host] [-C config] [--json]` | Show installed apps and their health, and each app's pinned vs installed commit. `--json`: an object with `config`, `host`, `persistent_dir`, `reachable`, the instance's own `detection`, `apps` and `sync` (null when not reached or not reported), `overdue`, `auto_terminate_at` (UTC ISO), `unloadable_profiles` |
 | `cloudgpu ssh [-H host] [-C config] [-- command]` | SSH wrapper with launch scripts on PATH |
-| `cloudgpu forward [-C config] [-p port] [--run [cmd]]` | Tunnel the config's app port(s) to localhost (e.g. 8188 for ComfyUI); `-p` forwards a specific port; `--run` runs a command over the tunnel |
+| `cloudgpu forward [-C config] [-p port] [--run [cmd]]` | Tunnel the config's app port(s) to localhost (e.g. 8188 for ComfyUI); `-p` forwards a specific port; the tunnel reconnects when it drops, following the config's instance (`--no-reconnect` exits with ssh instead); `--run` runs a command over the tunnel, once (no reconnect) |
 | `cloudgpu pin show` | Print the commit ComfyUI, ComfyUI-Manager and ai-toolkit install at (`src/cloudgpu/remote/pins.json`) |
 | `cloudgpu pin upgrade <app>` | Move an app's pin to upstream's current head (git only, no Lambda API) and write it to `pins.json` for you to review and commit; the next `up` installs it |
 | `cloudgpu lock show` | Say, per architecture and venv, whether the repo's package lock matches the current pins, is stale, or is missing |
