@@ -13,13 +13,10 @@ from .instance import NotOnInstance
 from .state import State
 from .detect import detect_all
 from .recovery import setup_path
-from .apps.comfyui import ComfyUIInstaller
-from .apps.aitoolkit import AIToolkitInstaller
+from .apps import View, registry
 
-APP_INSTALLERS = {
-    "comfyui": ComfyUIInstaller,
-    "ai-toolkit": AIToolkitInstaller,
-}
+# App name -> installer class, read from the app registry (remote/apps/registry.py) when used.
+APP_INSTALLERS = View(lambda: {app.name: app.installer for app in registry.APPS})
 
 
 def cmd_detect(state: State, args: argparse.Namespace) -> None:

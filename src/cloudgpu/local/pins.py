@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 from urllib.parse import urlparse
 
+from cloudgpu.remote.apps import View, registry
 from cloudgpu.remote.pins import PINS_FILE, Pin, load_pins
 
 # Test-only: resolve every upgrade's head from this local repo (a path or file:// URL) instead
@@ -27,11 +28,9 @@ LS_REMOTE_TIMEOUT = 60
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 
 # Which pin each installed app's record answers for, and the record field holding the commit
-# the install checked out (the record part 1 writes).
-RECORD_COMMITS = {
-    "comfyui": {"comfyui": "commit", "comfyui-manager": "manager_commit"},
-    "ai-toolkit": {"ai-toolkit": "commit"},
-}
+# the install checked out (the record part 1 writes); from the app registry, read when used.
+RECORD_COMMITS = View(lambda: {app.name: app.record_commits for app in registry.APPS
+                               if app.record_commits})
 
 
 class PinError(Exception):

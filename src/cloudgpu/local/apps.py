@@ -1,13 +1,14 @@
-"""Local app registry — per-app metadata the core needs, app-agnostic glue.
+"""Local app view — per-app metadata the core needs, app-agnostic glue.
 
 Installing/recovering an app and running it as a service live on the remote side
-(``cloudgpu/remote/apps/*``). This module is the *local* source of truth for the small
-amount the CLI needs to stay generic: which ports an app exposes (for ``cloudgpu forward``),
+(``cloudgpu/remote/apps/*``). This module gives the CLI the small
+amount it needs to stay generic: which ports an app exposes (for ``cloudgpu forward``),
 whether it's a managed service (restart after provisioning), and which files ``cloudgpu init``
 should vendor into a profile folder.
 
 Core code (cli.py, profiles.py) iterates a profile's ``apps`` through here and never
-hardcodes a specific app. Keep ``AVAILABLE_APPS`` aligned with the remote ``APP_INSTALLERS``.
+hardcodes a specific app. The apps themselves are listed once, in the remote app registry
+(``cloudgpu/remote/apps/registry.py``); ``APPS`` and ``AVAILABLE_APPS`` are views of it.
 """
 
 from __future__ import annotations
@@ -16,10 +17,10 @@ from dataclasses import dataclass
 from importlib import resources
 import posixpath
 from pathlib import Path
+from collections.abc import Mapping, Sequence
 from typing import Any
 
-from ..remote.apps.aitoolkit import AITOOLKIT_PORT, AITOOLKIT_SYNC_PATHS
-from ..remote.apps.comfyui import COMFYUI_PORT, COMFYUI_SYNC_PATHS
+from ..remote.apps import Names, View, registry
 
 
 @dataclass(frozen=True)
@@ -48,27 +49,16 @@ class AppSpec:
         return written
 
 
-APPS: dict[str, AppSpec] = {
-    "comfyui": AppSpec(
-        name="comfyui",
-        ports=(COMFYUI_PORT,),
-        is_service=True,
-        template_pkg="cloudgpu.templates.comfyui",
-        templates=("comfylib.py", "provision.py"),
-        sync_paths=COMFYUI_SYNC_PATHS,
-    ),
-    # LoRA trainer with a web UI; manages its own datasets/configs, so nothing
-    # to vendor into profile folders.
-    "ai-toolkit": AppSpec(
-        name="ai-toolkit",
-        ports=(AITOOLKIT_PORT,),
-        is_service=True,
-        sync_paths=AITOOLKIT_SYNC_PATHS,
-    ),
-}
+# Views of the app registry (remote/apps/registry.py, the one list of apps), read when used.
+APPS: Mapping[str, AppSpec] = View(lambda: {
+    app.name: AppSpec(name=app.name, ports=app.ports, is_service=app.is_service,
+                      template_pkg=app.template_pkg, templates=app.templates,
+                      sync_paths=app.sync_paths)
+    for app in registry.APPS
+})
 
-# Installable apps the CLI offers (aligned with remote APP_INSTALLERS).
-AVAILABLE_APPS: list[str] = list(APPS)
+# Installable apps the CLI offers, in registry order (the first is `install`'s default).
+AVAILABLE_APPS: Sequence[str] = Names(lambda: [app.name for app in registry.APPS])
 
 
 def app_ports(apps: list[str]) -> list[int]:

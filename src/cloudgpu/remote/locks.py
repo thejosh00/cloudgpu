@@ -31,6 +31,7 @@ import os
 import re
 import tempfile
 
+from .apps import View
 from .utils import log, phase
 
 REPO_LOCKS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "locks")
@@ -39,11 +40,14 @@ HEADER = "# cloudgpu-lock pins:"
 ARCH_HEADER = "# arch:"
 
 # Each venv that has a lock, and the pins (remote/pins.json names) its lock is made for: the
-# ComfyUI venv serves ComfyUI and ComfyUI-Manager, so its lock is headed with both.
-LOCK_APPS = {
-    "comfyui": ("comfyui", "comfyui-manager"),
-    "ai-toolkit": ("ai-toolkit",),
-}
+# ComfyUI venv serves ComfyUI and ComfyUI-Manager, so its lock is headed with both. From the app
+# registry, read when used (imported then: the app modules import this one).
+def _lock_apps() -> dict[str, tuple[str, ...]]:
+    from .apps import registry
+    return {app.name: app.lock_pins for app in registry.APPS if app.lock_pins}
+
+
+LOCK_APPS = View(_lock_apps)
 
 
 def repo_lock_path(arch: str, app: str, locks_dir: str | None = None) -> str:

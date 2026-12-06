@@ -377,9 +377,16 @@ Custom nodes' requirements install with the ComfyUI lock in effect as a pip cons
 
 ## Adding New Apps
 
-1. Create `src/cloudgpu/remote/apps/newapp.py` implementing `AppInstaller`
-2. Register in `src/cloudgpu/remote/__main__.py` `APP_INSTALLERS` dict
-3. Add to `AVAILABLE_APPS` in `src/cloudgpu/cli.py`
+1. Write `src/cloudgpu/remote/apps/newapp.py`: an `AppInstaller` subclass (and its port and
+   default sync paths, if any).
+2. Add one `App` entry to `APPS` in `src/cloudgpu/remote/apps/registry.py`: name, installer,
+   ports, whether it is a service, templates `init` vendors, default sync paths, the pins its
+   install record and its venv lock answer for, and its activity reader in
+   `src/cloudgpu/remote/autoterminate.py` (if the idle guard should read it). Everything else
+   that lists apps (the CLI's choices, `forward`'s ports, the remote installers, `pin show`,
+   `lock show`, the idle guard) reads this list.
+3. Add its pins to `src/cloudgpu/remote/pins.json` and, if it has a venv, its locks under
+   `src/cloudgpu/remote/locks/<arch>/<app>.txt` (`cloudgpu lock pull` after a first install).
 
 ## Development
 

@@ -30,7 +30,8 @@ termination.
 
 Each ``--check`` logs one line reading the instance's activity (``read_activity``): GPU
 utilisation from nvidia-smi, ComfyUI's /queue on loopback, and running jobs in
-ai-toolkit's SQLite database (opened read-only). Each source is active, idle (including
+ai-toolkit's SQLite database (opened read-only); which apps are read is the app registry's
+``activity`` (remote/apps/registry.py), recorded in the config by ``arm``. Each source is active, idle (including
 an app that isn't installed or running) or unknown (it couldn't be read); combined, any
 active source makes the instance active, else any unknown one makes it unknown. With an
 idle window, an active reading moves the last-active time kept in root-only state beside
@@ -42,7 +43,9 @@ terminates for idleness: that run starts the clock again from now.
 Everything else lives on the instance-local disk (root-owned; the config is mode 600) and
 dies with the instance. This file must
 stay standalone (stdlib imports only, no package-relative imports): the /etc copy runs
-outside the package via ``python3 /etc/cloudgpu/autoterminate.py --check``.
+outside the package via ``python3 /etc/cloudgpu/autoterminate.py --check``. The one exception,
+``app_activity``, imports the app registry only when loaded as part of the package (``arm``
+writes what it returns into the config, which is where the /etc copy finds the app readers).
 """
 
 from __future__ import annotations
@@ -93,8 +96,11 @@ SYNC_LAST_SUCCESS = "/var/lib/cloudgpu-sync/last-success"
 # models loaded reads 0%, and real work (sampling, training) reads well above it.
 GPU_BUSY_ABOVE_PERCENT = 10
 NVIDIA_SMI = "nvidia-smi"
-# ComfyUI listens on loopback only (remote/apps/comfyui.py, COMFYUI_PORT).
-COMFYUI_QUEUE_URL = "http://127.0.0.1:8188/queue"
+# ComfyUI listens on loopback only, on remote/apps/comfyui.py's COMFYUI_PORT. This file can't
+# import it (the /etc copy runs standalone), so it is repeated here; tests/test_app_registry.py
+# checks the two agree.
+COMFYUI_PORT = 8188
+COMFYUI_QUEUE_URL = f"http://127.0.0.1:{COMFYUI_PORT}/queue"
 # ai-toolkit keeps its jobs in this SQLite file at the root of its app dir
 # (<persistent dir>/apps/ai-toolkit, remote/apps/aitoolkit.py); upstream's Job.status.
 AITOOLKIT_DB_RELPATH = ("apps", "ai-toolkit", "aitk_db.db")
@@ -181,6 +187,8 @@ def arm(hours: float, instance_id: str, key_file: str, persistent_dir: str | Non
         "hours": hours,
         "persistent_dir": persistent_dir,
         "idle_terminate_minutes": idle_minutes if idle_minutes > 0 else 0,
+        # Which apps' activity to read and how, from the app registry: the /etc copy can't read it.
+        "activity": app_activity(),
     }
     _sudo("install", "-d", "-o", "root", "-g", "root", "-m", "755", ETC_DIR)
     _sudo_install(json.dumps(conf, indent=2) + "\n", CONF_PATH, "600")
@@ -500,15 +508,36 @@ def combine(readings: dict[str, Reading]) -> Reading:
     return Reading(UNKNOWN, "no source read")
 
 
+def app_activity() -> dict[str, list[str]]:
+    """Each app's activity reader from the app registry (remote/apps/registry.py): app name ->
+    [reader function in this file, conf keys passed to it]. Only inside the package; the /etc
+    copy runs standalone and reads what ``arm`` wrote into its config instead."""
+    if not __package__:
+        return {}
+    from .apps import registry  # package only: the standalone copy never gets here
+    return registry.activity_readers()
+
+
+def _app_source(reader: str, args: list):
+    """A source calling this file's ``reader`` (looked up when read, so a test's fake counts);
+    a name that isn't one of this file's readers reads unknown."""
+    def read():
+        fn = globals().get(reader) if reader.startswith("read_") and reader != "read_activity" else None
+        if not callable(fn):
+            return Reading(UNKNOWN, f"no activity reader {reader!r}")
+        return fn(*args)
+    return read
+
+
 def read_activity(conf: dict) -> Reading:
     """Read every source at once, each in a daemon thread bounded beyond its own timeout,
     so a source that hangs (a stuck filesystem, say) is unknown instead of holding the
-    guard up."""
-    sources = {
-        "gpu": read_gpu,
-        "comfyui": read_comfyui,
-        "ai-toolkit": lambda: read_aitoolkit(conf.get("persistent_dir")),
-    }
+    guard up. The sources are the GPU and each app's reader, as ``arm`` recorded them in the
+    conf (from the app registry); a conf without them, inside the package, reads the registry."""
+    activity = conf["activity"] if "activity" in conf else app_activity()
+    sources = {"gpu": read_gpu}
+    for app, (reader, *keys) in activity.items():
+        sources[app] = _app_source(reader, [conf.get(key) for key in keys])
     results: dict[str, Reading] = {}
 
     def run(name, read):
