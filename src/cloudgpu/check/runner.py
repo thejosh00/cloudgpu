@@ -40,6 +40,11 @@ EXIT_TEARDOWN_FAILED = 3
 EXIT_INTERRUPTED = 130
 
 
+# The width rich gets in a local step's child (see _start): wider than any line cloudgpu prints, so nothing
+# it says is wrapped in the capture.
+LOCAL_COLUMNS = 1000
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -375,8 +380,13 @@ def _probe(step: Step, session: Session, clock: Clock) -> tuple[Outcome, str, st
 def _start(argv: list[str], live=None) -> tuple[subprocess.Popen, _Drain]:
     """`cloudgpu <argv>` in its own session and process group, so stopping it takes its children (ssh, pip on
     the instance) too, with stdin closed so nothing it starts can stop to ask at the person's terminal.
-    Its output goes to live line by line as it comes, and is all kept by the returned _Drain."""
-    return _popen(_cli_argv(argv), live)
+    Its output goes to live line by line as it comes, and is all kept by the returned _Drain.
+
+    Its stdout is a pipe, so rich would wrap what it prints at its default 80 columns and a several-word want
+    could never match a long message across the break: COLUMNS (which rich's Console reads first, before
+    any terminal size) is set very wide in its environment only. A person's own `cloudgpu` on a terminal,
+    and remote steps (run by the transport, not here), are unchanged."""
+    return _popen(_cli_argv(argv), live, env={**os.environ, "COLUMNS": str(LOCAL_COLUMNS)})
 
 
 def _stop_group(proc: subprocess.Popen, drain: _Drain, grace: float = GROUP_GRACE) -> str:
