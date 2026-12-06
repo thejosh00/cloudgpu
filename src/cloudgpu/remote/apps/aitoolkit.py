@@ -18,7 +18,7 @@ from ..service import (app_status, ensure_torch, install_requirements_as_app, in
 from ..utils import (UnsafePipInput, VenvCheckUnavailable, run, pip_install, pip_install_torch,
                      check_torch_cuda, checkout_pin_as_app, git_version_as_app, requirements_present,
                      run_venv_check, torch_cuda_status, torch_index_url, trust_repo_as_app,
-                     venv_python, log)
+                     venv_python, log, phase)
 
 AITOOLKIT_PORT = 8675
 
@@ -111,7 +111,7 @@ class AIToolkitInstaller(AppInstaller):
 
     def install(self) -> None:
         """Install AI Toolkit from scratch."""
-        log("Installing AI Toolkit...")
+        phase("Installing AI Toolkit...")
         self._migrate_flat_venv()
         if discard_unsealed_venv(self.venv_dir, wipe=wipe_venv):  # shared by an earlier version: rebuilt
             self.state.mark_reprovision(self.name)
@@ -122,7 +122,7 @@ class AIToolkitInstaller(AppInstaller):
         pin = get_pin("ai-toolkit")
         fresh = needs_clone(self.app_dir, restored_names(AITOOLKIT_SYNC_PATHS, "ai-toolkit"))
         if fresh:
-            log("Cloning AI Toolkit...")
+            phase("Cloning AI Toolkit...")
             os.makedirs(self.state.apps_dir, exist_ok=True)
             clone_repo(pin.repo, self.app_dir, run)
         prepare_app_dir(self.app_dir)
@@ -135,7 +135,7 @@ class AIToolkitInstaller(AppInstaller):
         # 2. Create venv. Only a new venv is installed from a package lock (4.3), and only a new
         # one unlocked records one: an existing venv is left as it is.
         if not os.path.exists(self.venv_dir):
-            log("Creating venv (for PyTorch)...")
+            phase("Creating venv (for PyTorch)...")
             self._create_venv()
             self._fill_new_venv()
         else:
@@ -169,7 +169,7 @@ class AIToolkitInstaller(AppInstaller):
             "commit": commit,
         })
 
-        log("AI Toolkit installed successfully!")
+        phase("AI Toolkit installed successfully!")
 
     def verify(self) -> bool:
         """Verify AI Toolkit installation."""
@@ -355,7 +355,7 @@ class AIToolkitInstaller(AppInstaller):
         requirements = os.path.join(self.app_dir, "requirements.txt")
         if not requirements_present(requirements):
             return
-        log("Installing AI Toolkit requirements...")
+        phase("Installing AI Toolkit requirements...")
         install_requirements_as_app(self.venv_dir, self._patched_requirements(requirements),
                                     timeout=1800)
         self._install_torchcodec()
@@ -397,7 +397,7 @@ class AIToolkitInstaller(AppInstaller):
         args = ["--no-deps", "torchcodec"]  # its only deps are test extras
         if index_url:
             args += ["--index-url", index_url]
-        log("Installing torchcodec (video/audio dataset support)...")
+        phase("Installing torchcodec (video/audio dataset support)...")
         try:
             pip_install(self.venv_dir, *args, timeout=600)
         except (CouldNotRun, UnsafePipInput):
@@ -456,7 +456,7 @@ class AIToolkitInstaller(AppInstaller):
         url = (f"https://nodejs.org/dist/v{NODE_VERSION}/"
                f"node-v{NODE_VERSION}-linux-{arch}.tar.xz")
         tarball = os.path.join(self.state.apps_dir, f"node-{arch}.tar.xz")
-        log(f"Downloading Node.js v{NODE_VERSION} ({arch})...")
+        phase(f"Downloading Node.js v{NODE_VERSION} ({arch})...")
         os.makedirs(self.state.apps_dir, exist_ok=True)
         run(["curl", "-fsSL", url, "-o", tarball], timeout=300)
         os.makedirs(self.node_dir, exist_ok=True)
@@ -488,12 +488,12 @@ class AIToolkitInstaller(AppInstaller):
             "PATH": self.node_bin + os.pathsep + os.environ.get("PATH", ""),
             "NEXT_TELEMETRY_DISABLED": "1",
         }
-        log("Installing UI dependencies (npm install)...")
+        phase("Installing UI dependencies (npm install)...")
         self._npm_install(npm, env)
         self._ensure_sqlite3(npm, env)
-        log("Setting up UI database (prisma)...")
+        phase("Setting up UI database (prisma)...")
         app_step([npm, "run", "update_db"], cwd=self.ui_dir, env=env, timeout=600)
-        log("Building UI (next build)...")
+        phase("Building UI (next build)...")
         # next build can exhaust the default Node heap
         build_env = {**env, "NODE_OPTIONS": "--max-old-space-size=4096"}
         app_step([npm, "run", "build"], cwd=self.ui_dir, env=build_env, timeout=1800)

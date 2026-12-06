@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 from dataclasses import dataclass
 
@@ -17,11 +18,25 @@ class SSHResult:
         return self.returncode == 0
 
 
+# The one option set for every ssh cloudgpu starts: ssh_run, ssh_interactive, sync.py's own ssh
+# calls and the ssh under its rsync (`-e`, rsync_remote_shell). BatchMode: never prompt on the
+# terminal (a passphrase, a password, a host key question); a key that needs a passphrase and isn't
+# in the agent is skipped. ServerAlive*: ssh asks the server every 15 s, so a dead or wedged
+# connection ends (exit 255) after about a minute, not after the OS's TCP keepalive (2 h idle on
+# macOS: phase3-v6's `up` waited out a dead install that way). No IdentitiesOnly/-i: hosts reached
+# through the person's own ssh config and agent keep working as they are.
 SSH_OPTIONS = [
     "-o", "StrictHostKeyChecking=accept-new",
     "-o", "ConnectTimeout=10",
     "-o", "BatchMode=yes",
+    "-o", "ServerAliveInterval=15",
+    "-o", "ServerAliveCountMax=4",
 ]
+
+
+def rsync_remote_shell() -> str:
+    """rsync's ``-e`` value: ssh with SSH_OPTIONS, quoted for the command line rsync splits."""
+    return shlex.join(["ssh", *SSH_OPTIONS])
 
 
 def ssh_run(

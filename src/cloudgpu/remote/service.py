@@ -35,7 +35,7 @@ from typing import Any, Callable
 from .frozen import resolve_as_app, write_frozen
 from .run_as_app import app_step
 from .utils import (APP_USER, LEGACY_SHARED_MARKER, PIP_GUARD_MODULE, PIP_GUARD_PTH,
-                    SEALED_MARKER, is_sealed, log, pip_install,
+                    SEALED_MARKER, is_sealed, log, phase, pip_install,
                     run, torch_index_url)
 
 
@@ -266,7 +266,7 @@ def ensure_torch(venv_dir: str, *, prepare: Callable[[str], None], check: Callab
     pip_install, so each step is the one it imports (and that its tests stub, in-process). Both
     installs run pip as cloudgpu-app (utils.pip_install), which ``prepare`` makes possible.
     """
-    log("Checking PyTorch CUDA availability...")
+    phase("Checking PyTorch CUDA availability...")
     prepare(venv_dir)
     if not check(venv_dir):
         log("PyTorch CUDA not available via system packages, installing...", "warn")
@@ -278,7 +278,7 @@ def ensure_torch(venv_dir: str, *, prepare: Callable[[str], None], check: Callab
         log("PyTorch with CUDA is available via system packages")
 
     # Always install torchvision/torchaudio into the venv so they match its torch.
-    log("Installing matching torchvision and torchaudio in venv...")
+    phase("Installing matching torchvision and torchaudio in venv...")
     install(venv_dir, "--no-deps", "torchvision", "torchaudio", timeout=600)
 
 

@@ -7,6 +7,7 @@ import pwd
 import stat
 import subprocess
 import sys
+import time
 
 # APP_USER: the unprivileged user that runs app services and app-venv code.
 from .run_as_app import APP_USER, CouldNotRun, app_step, run_stoppable
@@ -373,7 +374,7 @@ def pip_install_torch(venv_dir: str, timeout: int = 600) -> None:
     """Install PyTorch with CUDA support into a venv."""
     index_url = torch_index_url()
     if index_url:
-        log(f"Detected CUDA: {index_url.rsplit('/', 1)[1]}, "
+        phase(f"Detected CUDA: {index_url.rsplit('/', 1)[1]}, "
             f"installing PyTorch from CUDA index...")
         pip_install(
             venv_dir,
@@ -391,3 +392,26 @@ def log(msg: str, level: str = "info") -> None:
     """Print a log message to stderr."""
     prefix = {"info": ">>>", "warn": "!!!", "error": "ERR"}
     print(f"{prefix.get(level, '>>>')} {msg}", file=sys.stderr, flush=True)
+
+
+# When this process (one remote command, e.g. one app's install) started, for phase().
+_STARTED = time.monotonic()
+
+
+def elapsed_since_start() -> str:
+    """How long this remote command has run, as +12s, +3m05s or +1h02m03s."""
+    total = int(time.monotonic() - _STARTED)
+    hours, rest = divmod(total, 3600)
+    minutes, seconds = divmod(rest, 60)
+    if hours:
+        return f"+{hours}h{minutes:02d}m{seconds:02d}s"
+    if minutes:
+        return f"+{minutes}m{seconds:02d}s"
+    return f"+{seconds}s"
+
+
+def phase(msg: str) -> None:
+    """Log the start of an install phase with the UTC time and how long the command has run,
+    e.g. ``>>> [22:31:05Z +3m12s] Creating venv (for PyTorch)...``, so a slow install's log
+    shows where the time went (a quiet pip install prints nothing for minutes)."""
+    log(f"[{time.strftime('%H:%M:%SZ', time.gmtime())} {elapsed_since_start()}] {msg}")

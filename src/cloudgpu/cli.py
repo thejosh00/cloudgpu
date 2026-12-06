@@ -365,6 +365,10 @@ def _warn_marks_left(host: str, persistent_dir: str, config_name: str | None) ->
 # shell's 255 on as its own.
 SSH_CONNECT_FAILED = 255
 
+# One app install over one ssh session (it streams to the terminal); ssh's keepalive
+# (ssh.SSH_OPTIONS) ends a dead connection long before this.
+INSTALL_SSH_TIMEOUT = 3600
+
 
 def _unreachable(host: str) -> NoReturn:
     """Say in one sentence that the host didn't answer, and exit 1 (what was said before stays)."""
@@ -908,10 +912,23 @@ def _install_missing(host: str, persistent_dir: str, app_list: list[str], known:
             display.warn(f"Unknown app '{app}' in profile; skipping. Known: {', '.join(AVAILABLE_APPS)}")
             continue
         display.info(f"Installing {app}...")
-        result = ssh.ssh_run(
-            host, _remote_cmd(persistent_dir, "install", [f"--app {app}"]),
-            capture=False, timeout=3600,
-        )
+        # The filesystem records an app only when its installer finishes, so an install stopped
+        # here (any way) isn't recorded and the next `up` installs it again.
+        not_recorded = f"{app} isn't recorded as installed; run 'up' again to carry on from there."
+        try:
+            result = ssh.ssh_run(
+                host, _remote_cmd(persistent_dir, "install", [f"--app {app}"]),
+                capture=False, timeout=INSTALL_SSH_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            display.error(f"Installing {app} timed out after {INSTALL_SSH_TIMEOUT // 60} minutes "
+                          f"on {escape(host)}; {not_recorded}")
+            sys.exit(1)
+        if result.returncode == SSH_CONNECT_FAILED:
+            # ssh's own 255: the connection was lost (keepalive unanswered) or never made.
+            display.error(f"Lost the ssh connection to {escape(host)} while installing {app} "
+                          f"(ssh exit {SSH_CONNECT_FAILED}); {not_recorded}")
+            sys.exit(1)
         if not result.ok:
             display.error(f"Installing {app} failed (exit code {result.returncode})")
             sys.exit(1)

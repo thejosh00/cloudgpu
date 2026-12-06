@@ -31,7 +31,7 @@ import os
 import re
 import tempfile
 
-from .utils import log
+from .utils import log, phase
 
 REPO_LOCKS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "locks")
 
@@ -141,7 +141,7 @@ def choose_lock(app: str, arch: str, pins: dict[str, str], cloudgpu_dir: str,
             f"installing unlocked and recording a new lock; run `cloudgpu lock pull` to review it",
             "warn")
     if lock:
-        log(f"Installing {app} from its package lock {lock}")
+        phase(f"Installing {app} from its package lock {lock}")
     return lock
 
 

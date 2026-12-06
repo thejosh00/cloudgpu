@@ -16,7 +16,7 @@ from ..service import (app_status, ensure_torch, install_requirements_as_app, in
                        create_venv, discard_unsealed_venv)
 from ..utils import (run, pip_install, pip_install_torch, venv_python, check_torch_cuda,
                      checkout_pin_as_app, git_version_as_app, requirements_present, torch_cuda_status,
-                     torch_index_url, trust_repo_as_app, log)
+                     torch_index_url, trust_repo_as_app, log, phase)
 
 COMFYUI_PORT = 8188
 
@@ -48,7 +48,7 @@ class ComfyUIInstaller(AppInstaller):
 
     def install(self) -> None:
         """Install ComfyUI from scratch."""
-        log("Installing ComfyUI...")
+        phase("Installing ComfyUI...")
         self._migrate_flat_venv()
         self._discard_unsealed_venv()
 
@@ -58,7 +58,7 @@ class ComfyUIInstaller(AppInstaller):
         pin, manager_pin = get_pin("comfyui"), get_pin("comfyui-manager")
         fresh = needs_clone(self.app_dir, restored_names(COMFYUI_SYNC_PATHS, "comfyui"))
         if fresh:
-            log("Cloning ComfyUI...")
+            phase("Cloning ComfyUI...")
             os.makedirs(self.state.apps_dir, exist_ok=True)
             clone_repo(pin.repo, self.app_dir, run)
         prepare_app_dir(self.app_dir)
@@ -73,7 +73,7 @@ class ComfyUIInstaller(AppInstaller):
         lock = None
         created = not os.path.exists(self.venv_dir)
         if created:
-            log("Creating venv (for PyTorch)...")
+            phase("Creating venv (for PyTorch)...")
             create_venv(self.venv_dir, run=run, install=pip_install)
             lock = self._choose_lock()
         else:
@@ -87,14 +87,14 @@ class ComfyUIInstaller(AppInstaller):
             self._ensure_torch()
 
             # 4. Install requirements
-            log("Installing ComfyUI requirements...")
+            phase("Installing ComfyUI requirements...")
             self._install_requirements(self.app_dir, timeout=600)
 
         # 5. Clone ComfyUI-Manager
         custom_nodes = os.path.join(self.app_dir, "custom_nodes")
         manager_dir = self._manager_dir
         if not os.path.exists(manager_dir):
-            log("Cloning ComfyUI-Manager...")
+            phase("Cloning ComfyUI-Manager...")
             app_step(["mkdir", "-p", custom_nodes], timeout=60)
             app_step(["git", "clone", manager_pin.repo, manager_dir], timeout=600)
         else:
@@ -124,7 +124,7 @@ class ComfyUIInstaller(AppInstaller):
             "manager_commit": manager_commit,
         })
 
-        log("ComfyUI installed successfully!")
+        phase("ComfyUI installed successfully!")
 
     def verify(self) -> bool:
         """Verify ComfyUI installation."""
