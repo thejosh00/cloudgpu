@@ -15,6 +15,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -33,6 +34,7 @@ TEARDOWN_TIMEOUT = 1800
 GROUP_GRACE = 5  # seconds between SIGTERM and SIGKILL to a timed-out command's process group, and after
 # want.timed_out: the step passes only if the runner ended it at its timeout within this long after it.
 TIMEOUT_OVERRUN_LIMIT = 60
+LIVE_PREFIX = "    | "  # each line of a running step's output, as it is printed
 EXIT_FAILED = 1
 EXIT_TEARDOWN_FAILED = 3
 EXIT_INTERRUPTED = 130
@@ -93,6 +95,60 @@ class Teardown:
     still_billing: list[str] = field(default_factory=list)
 
 
+# --- live output -----------------------------------------------------------------------------
+
+# Where a running step's output goes, line by line, as it is printed (set by run(); None: nowhere).
+# Module-level so transports (and test fakes of them) keep their run(script, timeout) signature.
+_live = None
+
+
+class _Drain:
+    """Reads a process's output in a thread as it comes: every line is kept and passed to the live sink.
+    Stands in for communicate(), which shows nothing until the process ends."""
+
+    def __init__(self, stream, live=None):
+        self._parts: list[str] = []
+        self._thread = threading.Thread(target=self._read, args=(stream, live), daemon=True)
+        self._thread.start()
+
+    def _read(self, stream, live) -> None:
+        try:
+            for line in iter(stream.readline, ""):
+                self._parts.append(line)
+                if live:
+                    try:
+                        live(line)
+                    except Exception:  # noqa: BLE001 - showing it must never lose it
+                        pass
+        except (ValueError, OSError):  # the pipe was closed under us (_stop_group gave up on it)
+            pass
+
+    def text(self) -> str:
+        return "".join(self._parts)
+
+    def join(self, timeout: float | None) -> bool:
+        """Wait for the end of the output; whether it came within timeout."""
+        self._thread.join(timeout)
+        return not self._thread.is_alive()
+
+
+def _popen(cmd: list[str], live=None, **kw) -> tuple[subprocess.Popen, _Drain]:
+    """Start cmd in its own session and process group, output (stdout and stderr) drained by a _Drain."""
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, errors="replace", start_new_session=True, **kw)
+    return proc, _Drain(proc.stdout, live)
+
+
+def _communicate(proc: subprocess.Popen, drain: _Drain, timeout: float | None) -> str:
+    """As proc.communicate(timeout)[0]: the whole output, once the process has ended and its pipe closed.
+    TimeoutExpired (with the output so far) if either takes longer than timeout."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    proc.wait(timeout=timeout)
+    if not drain.join(None if deadline is None else max(0.0, deadline - time.monotonic())):
+        raise subprocess.TimeoutExpired(proc.args, timeout or 0, output=drain.text())
+    return drain.text()
+
+
 # --- transports ------------------------------------------------------------------------------
 
 
@@ -107,8 +163,7 @@ class SshTransport:
         from cloudgpu.local import ssh
 
         host, _ = _resolve_target(config_name=self.config_name)
-        result = ssh.ssh_run(host, "bash -c " + shlex.quote(script), timeout=int(timeout))
-        return result.returncode, result.stdout + result.stderr
+        return _run_streamed(["ssh", *ssh.SSH_OPTIONS, host, "bash -c " + shlex.quote(script)], timeout)
 
     def persistent_dir(self) -> str:
         from cloudgpu.cli import _resolve_target
@@ -127,18 +182,24 @@ class LocalBashTransport:
 
     def run(self, script: str, timeout: float) -> tuple[int, str]:
         self.sandbox.mkdir(parents=True, exist_ok=True)
-        proc = subprocess.Popen(["bash", "-c", script], cwd=self.sandbox, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True)
-        try:
-            out, _ = proc.communicate(timeout=timeout)
-        except BaseException:
-            proc.kill()
-            proc.communicate()
-            raise
-        return proc.returncode, out
+        return _run_streamed(["bash", "-c", script], timeout, cwd=self.sandbox)
 
     def persistent_dir(self) -> str:
         return str(self.sandbox)
+
+
+def _run_streamed(cmd: list[str], timeout: float, **kw) -> tuple[int, str]:
+    """Run cmd, its output shown live as it comes; (exit code, output). At the timeout its whole group is
+    stopped and TimeoutExpired raised with the output so far."""
+    proc, drain = _popen(cmd, _live, **kw)
+    try:
+        out = _communicate(proc, drain, timeout)
+    except subprocess.TimeoutExpired:
+        raise subprocess.TimeoutExpired(cmd, timeout, output=_stop_group(proc, drain)) from None
+    except BaseException:
+        _stop_group(proc, drain)
+        raise
+    return proc.returncode, out
 
 
 def make_transport(session: Session, out_dir: Path):
@@ -281,7 +342,7 @@ def _probe(step: Step, session: Session, clock: Clock) -> tuple[Outcome, str, st
     argv = ["forward", "-C", session.config, "-p", str(port), "--local-port", str(lport)]
     shown = f"cloudgpu {shlex.join(argv)}; GET http://localhost:{lport}{path}"
     # Its own process group, so killing it takes its ssh child (the tunnel) too.
-    proc = _start(argv)
+    proc, drain = _start(argv, live=None)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # localhost: never via a proxy
     status, body, last_error = None, "", ""
     deadline = time.monotonic() + step.timeout
@@ -300,7 +361,7 @@ def _probe(step: Step, session: Session, clock: Clock) -> tuple[Outcome, str, st
                 break
             time.sleep(0.5)
     finally:
-        forward_output = _kill_tunnel(proc)
+        forward_output = _stop_group(proc, drain)
     output = (f"HTTP {status}\n{body}" if status is not None else f"no answer: {last_error}") + \
         f"\n--- forward (killed) ---\n{forward_output}"
     if status != want_status:
@@ -311,44 +372,32 @@ def _probe(step: Step, session: Session, clock: Clock) -> tuple[Outcome, str, st
     return Outcome("pass" if ok else "fail", why, None, started=started, ended=clock.now()), shown, output
 
 
-def _kill_tunnel(proc: subprocess.Popen) -> str:
-    """Stop `forward` and its ssh child. Returns what it printed."""
-    return _stop_group(proc)
-
-
-def _start(argv: list[str]) -> subprocess.Popen:
+def _start(argv: list[str], live=None) -> tuple[subprocess.Popen, _Drain]:
     """`cloudgpu <argv>` in its own session and process group, so stopping it takes its children (ssh, pip on
-    the instance) too, with stdin closed so nothing it starts can stop to ask at the person's terminal."""
-    return subprocess.Popen(_cli_argv(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    the instance) too, with stdin closed so nothing it starts can stop to ask at the person's terminal.
+    Its output goes to live line by line as it comes, and is all kept by the returned _Drain."""
+    return _popen(_cli_argv(argv), live)
 
 
-def _text(out) -> str:
-    return out.decode(errors="replace") if isinstance(out, bytes) else (out or "")
-
-
-def _stop_group(proc: subprocess.Popen, grace: float = GROUP_GRACE) -> str:
+def _stop_group(proc: subprocess.Popen, drain: _Drain, grace: float = GROUP_GRACE) -> str:
     """SIGTERM to proc's whole process group, a short grace, then SIGKILL; returns what it printed.
 
     Bounded: if something outside the group still holds the pipe after that, stop waiting for it and keep
     what was read so far."""
-    output = ""
-    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, grace)):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(proc.pid, sig)
         except (ProcessLookupError, PermissionError):
             pass
         try:
-            return proc.communicate(timeout=wait)[0] or ""
-        except subprocess.TimeoutExpired as e:
-            output = _text(e.output) or output
-    if proc.stdout:
-        proc.stdout.close()
+            return _communicate(proc, drain, grace)
+        except subprocess.TimeoutExpired:
+            pass
     try:
         proc.wait(timeout=grace)
     except subprocess.TimeoutExpired:
         pass
-    return output
+    return drain.text()
 
 
 def _poll(step: Step, session: Session, transport, env_vars: dict[str, str], clock: Clock) -> tuple[Outcome, str, str]:
@@ -359,7 +408,7 @@ def _poll(step: Step, session: Session, transport, env_vars: dict[str, str], clo
     tries = 0
     while True:
         tries += 1
-        outcome, _, output = _once(step.poll, session, transport, env_vars, clock)
+        outcome, _, output = _once(step.poll, session, transport, env_vars, clock, show=False)
         if outcome.status == "pass":
             return (Outcome("pass", f"held on try {tries}", outcome.exit_code, started=started, ended=clock.now()),
                     _shown(step), output)
@@ -369,8 +418,17 @@ def _poll(step: Step, session: Session, transport, env_vars: dict[str, str], clo
         clock.sleep(step.every)
 
 
-def _once(step: Step, session: Session, transport, env_vars: dict[str, str], clock: Clock) -> tuple[Outcome, str, str]:
-    """One local or remote command, checked against its want."""
+def _once(step: Step, session: Session, transport, env_vars: dict[str, str], clock: Clock,
+          show: bool = True) -> tuple[Outcome, str, str]:
+    """One local or remote command, checked against its want. Its output is shown live unless show is False
+    (a poll's tries: only the poll's result is shown)."""
+    global _live
+    if not show:
+        saved, _live = _live, None
+        try:
+            return _once(step, session, transport, env_vars, clock)
+        finally:
+            _live = saved
     _now = clock.now  # noqa: N806
     started = _now()
     t0 = time.monotonic()  # real time, as the command's timeout is (a test clock only skips waits)
@@ -379,7 +437,7 @@ def _once(step: Step, session: Session, transport, env_vars: dict[str, str], clo
         shown = "cloudgpu " + shlex.join(argv)
         if step.kind == "interrupt":
             shown += f"  (Ctrl-C after {step.after or 0:.0f}s)"
-        proc = _start(argv)
+        proc, drain = _start(argv, _live)
         try:
             if step.kind == "interrupt":
                 # As tests/fake_lambda.run_cloudgpu's interrupt_when does: a SIGINT, as from a Ctrl-C.
@@ -388,13 +446,13 @@ def _once(step: Step, session: Session, transport, env_vars: dict[str, str], clo
                 except subprocess.TimeoutExpired:
                     proc.send_signal(signal.SIGINT)
                 else:
-                    output = proc.communicate()[0]
+                    output = _communicate(proc, drain, step.timeout)
                     return (Outcome("fail", f"exited {proc.returncode} before the Ctrl-C at {step.after:.0f}s",
                                     proc.returncode, started=started, ended=_now()), shown, output)
-            output, _ = proc.communicate(timeout=step.timeout)
+            output = _communicate(proc, drain, step.timeout)
             code = proc.returncode
         except subprocess.TimeoutExpired:
-            output = _stop_group(proc)
+            output = _stop_group(proc, drain)
             return _timed_out(step, t0, clock, started), shown, output
         except BaseException:
             # Ctrl-C reached us, not the child (it has its own process group): pass it on as a Ctrl-C, then
@@ -406,7 +464,7 @@ def _once(step: Step, session: Session, transport, env_vars: dict[str, str], clo
             except subprocess.TimeoutExpired:
                 pass
             finally:
-                _stop_group(proc)
+                _stop_group(proc, drain)
             raise
     else:
         exports = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env_vars.items())
@@ -480,13 +538,13 @@ def teardown(session: Session, out_dir: Path, redact) -> Teardown:
         argv = ["down", "-C", session.config, "-y", "--skip-sync"]
         if session.delete_filesystem:
             argv.append("--delete-filesystem")
-        proc = _start(argv)
+        proc, drain = _start(argv, _live)
         try:
-            output, code = proc.communicate(timeout=TEARDOWN_TIMEOUT)[0], proc.returncode
+            output, code = _communicate(proc, drain, TEARDOWN_TIMEOUT), proc.returncode
         except subprocess.TimeoutExpired:
-            output, code = _stop_group(proc), None
+            output, code = _stop_group(proc, drain), None
         except BaseException:
-            _stop_group(proc)
+            _stop_group(proc, drain)
             raise
         # Confirm, whatever `down` said.
         if td.instance_id:
@@ -547,6 +605,9 @@ def run(session: Session, out_dir: Path, echo=click.echo, clock: Clock | None = 
     interrupted = False
     crashed = ""
     td = Teardown()
+    global _live
+    saved_live = _live
+    _live = lambda line: echo(LIVE_PREFIX + redact(line.rstrip("\n")))
     try:
         stopped_by = None
         for n, step in enumerate(session.steps, 1):
@@ -602,6 +663,7 @@ def run(session: Session, out_dir: Path, echo=click.echo, clock: Clock | None = 
             td = teardown(session, out_dir, redact)
         finally:
             signal.signal(signal.SIGINT, previous)
+            _live = saved_live
     for o in outcomes.values():
         if interrupted and o.status == "not-run" and o.reason == "not reached":
             o.reason = "run interrupted"

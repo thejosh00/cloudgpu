@@ -1262,6 +1262,66 @@ def test_ctrl_c_mid_step_stops_the_steps_whole_group_before_teardown(tmp_path, m
     assert _gone(int(pidfile.read_text())), "the grandchild is still running"
 
 
+def test_a_steps_output_is_shown_while_it_runs_and_still_kept_whole(tmp_path, monkeypatch):
+    # phase3-v7: `up` printed nothing at the terminal for its whole run; its lines must show as they come.
+    import time
+
+    from cloudgpu.check import runner
+
+    gate = tmp_path / "gate"
+    _bash_cli(monkeypatch, f"echo first; while [ ! -e {gate} ]; do sleep 0.05; done; echo second")
+    shown: list[tuple[str, bool]] = []
+
+    def live(line):
+        shown.append((line, gate.exists()))
+        if line == "first\n":
+            gate.touch()  # the step can only go on once its first line has been shown
+
+    monkeypatch.setattr(runner, "_live", live)
+    t0 = time.monotonic()
+    outcome, _, output = runner._once(_local_step(10), _session(tmp_path), None, {}, runner.Clock())
+    assert time.monotonic() - t0 < 8, "the first line wasn't shown until the step ended"
+    assert shown == [("first\n", False), ("second\n", True)]
+    assert output == "first\nsecond\n" and outcome.exit_code == 0
+
+
+def test_a_remote_steps_output_is_shown_while_it_runs(tmp_path, monkeypatch):
+    from cloudgpu.check import runner
+
+    shown: list[str] = []
+    monkeypatch.setattr(runner, "_live", shown.append)
+    s = session_mod.load(_write(tmp_path, 'name = "t"\nconfig = "box"\n[[step]]\nid = "a"\n'
+                                          'remote = "echo one; echo two >&2"\n'))
+    outcome, _, output = runner._once(s.steps[0], s, runner.LocalBashTransport(tmp_path / "sb"), {}, runner.Clock())
+    assert shown == ["one\n", "two\n"] and output == "one\ntwo\n" and outcome.status == "pass"
+
+
+def test_a_polls_tries_are_not_shown_live(tmp_path, monkeypatch):
+    from cloudgpu.check import runner
+
+    shown: list[str] = []
+    monkeypatch.setattr(runner, "_live", shown.append)
+    s = session_mod.load(_write(tmp_path, 'name = "t"\nconfig = "box"\n[[step]]\nid = "a"\n'
+                                          'poll = { remote = "echo try", every = "1s", within = "5s" }\n'))
+    outcome, _, _ = runner.run_step(s.steps[0], s, runner.LocalBashTransport(tmp_path / "sb"), {}, FakeClock())
+    assert outcome.status == "pass" and shown == []
+    assert runner._live == shown.append  # put back after the poll
+
+
+def test_run_shows_live_lines_indented_and_redacted(tmp_path, monkeypatch):
+    from cloudgpu.check import runner
+
+    monkeypatch.setenv("SOME_API_TOKEN", "s3cr3t-value")
+    _bash_cli(monkeypatch, "echo token is s3cr3t-value")
+    s = session_mod.load(_write(tmp_path, 'name = "t"\nconfig = "box"\n[[step]]\nid = "a"\nlocal = ["status"]\n'))
+    monkeypatch.setattr(runner, "teardown", lambda *a: runner.Teardown(ok=True, detail="stub"))
+    lines: list[str] = []
+    runner.run(s, tmp_path / "out", echo=lambda t="", err=False: lines.append(t), clock=FakeClock())
+    live = [ln for ln in lines if ln.startswith(runner.LIVE_PREFIX)]
+    assert live and all("s3cr3t-value" not in ln for ln in live), lines
+    assert runner._live is None
+
+
 # --- phase02-v1 (+ v1b): Phase 0 and Phase 2 on an instance, two sessions ------------------------------------
 #
 # The real sessions/phase02-v1.toml and phase02-v1b.toml (v1b: section 14 on the second config, which lists its
