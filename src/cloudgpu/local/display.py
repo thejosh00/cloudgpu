@@ -195,8 +195,12 @@ def show_instances(instances: list[dict]) -> None:
 
     table = Table(title="Instances")
     table.add_column("Name", style="bold")
-    table.add_column("ID")
-    table.add_column("Status")
+    # The id and status are what scripts read (a check session's poll matches "<id> ... active"), so
+    # neither is ever cut short or wrapped, even at a pipe's 80 columns: the other columns give way.
+    ids = [str(inst.get("id", "?")) for inst in instances]
+    statuses = [str(inst.get("status", "?")) for inst in instances]
+    table.add_column("ID", no_wrap=True, min_width=max(len(i) for i in ids))
+    table.add_column("Status", no_wrap=True, min_width=max(len(s) for s in statuses))
     table.add_column("Type")
     table.add_column("Region")
     table.add_column("IP")

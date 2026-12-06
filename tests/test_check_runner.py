@@ -1433,3 +1433,159 @@ def test_phase02_v1_runs_against_the_fake(tmp_path, monkeypatch, part):
         assert not filesystems  # the teardown deleted the session's own filesystem (v2p02 on a real run)
     else:
         assert filesystems  # v1 keeps it for v1b
+
+
+# --- phase3-v8: phase3-v7 again, now that AI Toolkit's git requirement installs (4.4-vcs) -----------
+
+PHASE3_V8 = Path(__file__).parent.parent / "sessions" / "phase3-v8.toml"
+
+
+def test_phase3_v8_session_parses_and_dry_runs_clean():
+    from cloudgpu.check import runner
+
+    s = session_mod.load(PHASE3_V8)
+    lines: list[str] = []
+    assert runner.dry_run(s, echo=lambda t="", err=False: lines.append(t)) == 0, lines
+    assert lines[-1] == "Nothing was launched. No problems found."
+    assert s.name == "phase3-v8" and s.config.endswith("/sync-v8.toml") and s.delete_filesystem is True
+    steps = {st.id: st for st in s.steps}
+    assert steps["s1-up"].timeout == 90 * 60 and steps["s1-up"].want.exit == 0
+    assert steps["s5-restore-from-v4-prefix"].kind == "manual"
+    # Everything below the top comment is v8's own: no v7 filesystem, prefix or config is left.
+    assert not re.search(r"v2sync7|v2probe-v7|sync-v7|phase3-v7", PHASE3_V8.read_text().split("\nname =")[1])
+    # v7 is left as it was.
+    assert session_mod.load(PHASE3_V7).config.endswith("/sync-v7.toml")
+
+
+def _phase3_v8_up():
+    return next(st for st in session_mod.load(PHASE3_V8).steps if st.id == "s1-up")
+
+
+def test_phase3_v8_s1_up_wants_the_ai_toolkit_requirements_line():
+    # 4.4-vcs: s1-up passes only if `up` got as far as AI Toolkit's requirements, as aitoolkit.py prints it.
+    import io
+    from contextlib import redirect_stderr
+
+    from cloudgpu.check import runner
+    from cloudgpu.remote import utils
+    from cloudgpu.remote.apps import aitoolkit
+
+    source = Path(aitoolkit.__file__).read_text()
+    said = re.search(r'phase\("(Installing AI Toolkit requirements[^"]*)"\)', source).group(1)
+    buf = io.StringIO()
+    with redirect_stderr(buf):
+        utils.phase(said)
+    rest = "Setting up sync to b2:x\n0 restored, 5 with nothing in the bucket\nSync timer running.\n"
+    up = _phase3_v8_up()
+    assert runner.check_want(up, 0, rest + buf.getvalue()) == (True, ""), buf.getvalue()
+    stamp_only = rest + ">>> [12:00:00Z +5s] Installing ComfyUI requirements...\n"
+    assert runner.check_want(up, 0, stamp_only)[0] is False
+    refused = rest + buf.getvalue() + "cloudgpu.remote.frozen.NotFrozen: diffusers @ git+https://x is not frozen\n"
+    assert runner.check_want(up, 0, refused)[0] is False
+
+
+def test_phase3_v8_s1_up_absent_matches_cloudgpus_lost_connection_message():
+    # cli.py's own message when ssh drops during `up`'s install, built from its format string; v7's
+    # '(?i)connection (was )?lost' never matched it, so a dropped connection read as just a failed exit.
+    import ast
+
+    from cloudgpu import cli
+    from cloudgpu.check import runner
+
+    tree = ast.parse(Path(cli.__file__).read_text())
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr):
+            text = "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in node.values)
+            if text.startswith("Lost the ssh connection"):
+                found.append(text)
+    assert found, "cli.py no longer says 'Lost the ssh connection ...'"
+    rest = ("Setting up sync to b2:x\n0 restored, 5 with nothing in the bucket\nSync timer running.\n"
+            ">>> [12:00:00Z +5s] Installing AI Toolkit requirements...\n")
+    up = _phase3_v8_up()
+    assert runner.check_want(up, 0, rest) == (True, "")
+    for fmt in found:
+        message = fmt.replace("{}", "x", 1).replace("{}", "comfyui", 1).replace("{}", "255", 1).replace("{}", "y")
+        ok, why = runner.check_want(up, 0, rest + message + "\n")
+        assert ok is False, message
+    # No step anywhere in v8 still has only the old pattern.
+    for st in session_mod.load(PHASE3_V8).steps:
+        pats = (st.want.absent if st.want else None) or []
+        if "(?i)connection (was )?lost" in pats:
+            assert "(?i)lost the ssh connection" in pats, st.id
+
+
+def test_phase3_v8_every_step_names_the_line_it_proves():
+    lines = PHASE3_V8.read_text().splitlines()
+    starts = [n for n, line in enumerate(lines) if line.strip() == "[[step]]"]
+    assert len(starts) == len(session_mod.load(PHASE3_V8).steps)
+    bare = [lines[n + 1] for n in starts if n == 0 or not _LINE_COMMENT.match(lines[n - 1])]
+    assert not bare, f"steps with no line-naming comment directly above: {bare}"
+    assert '# 3.12 "down -C <cfg> -y --skip-sync --delete-filesystem"' in lines[:starts[0]]
+    up = starts[[lines[n + 1] for n in starts].index('id = "s1-up"')]
+    assert '# 4.4-vcs "a fresh up with AI Toolkit gets past Installing AI Toolkit requirements"' in lines[up - 4:up]
+
+
+def _instances_as_the_runner_captures(monkeypatch, instances):
+    # The runner reads `cloudgpu lambda instances` through a pipe: rich falls back to 80 columns there.
+    import io
+
+    from rich.console import Console
+
+    from cloudgpu.local import display
+
+    monkeypatch.delenv("COLUMNS", raising=False)
+    buf = io.StringIO()
+    monkeypatch.setattr(display, "console", Console(file=buf, width=80, force_terminal=False))
+    display.show_instances(instances)
+    return buf.getvalue()
+
+
+def test_phase3_v8_gone_poll_waits_while_the_instance_is_live_and_stops_once_terminated(monkeypatch):
+    # v7's s7-gone passed at once: at 80 columns the id was truncated, so `{instance_id}\W+(booting|...)`
+    # never matched a live instance and "absent" held from the first poll.
+    from cloudgpu.check import runner
+
+    iid = "0920582c7ff041399e34823a0be62549"
+    row = {"id": iid, "name": "cloudgpu-sync-v8-with-a-long-name", "instance_type": {"name": "gpu_1x_gh200"},
+           "region": {"name": "us-east-3"}, "ip": "192.222.123.45"}
+    other = {"id": "1" * 32, "name": "other", "status": "active", "instance_type": {"name": "gpu_1x_a10"},
+             "region": {"name": "us-west-1"}, "ip": "10.0.0.1"}
+    gone = next(st for st in session_mod.load(PHASE3_V8).steps if st.id == "s7-gone")
+    patterns = [p.replace("{instance_id}", iid) for p in gone.poll.want.absent]
+    for status in ("booting", "active", "unhealthy"):
+        out = _instances_as_the_runner_captures(monkeypatch, [other, dict(row, status=status)])
+        assert any(re.search(p, out) for p in patterns), (status, out)  # still there: the poll waits
+    for status in ("terminating", "terminated"):
+        out = _instances_as_the_runner_captures(monkeypatch, [other, dict(row, status=status)])
+        assert not any(re.search(p, out) for p in patterns), (status, out)
+    out = _instances_as_the_runner_captures(monkeypatch, [other])
+    assert not any(re.search(p, out) for p in patterns), out
+
+
+def test_phase3_v8_runs_against_the_fake(tmp_path, monkeypatch):
+    import dataclasses
+
+    # As v7's: the overrun step's 1m is 3s here. The fake's `up` installs no app, so prints neither the
+    # installer phase stamp nor AI Toolkit's requirements line: both are dropped from s1-up here, and
+    # test_phase3_v8_s1_up_wants_the_ai_toolkit_requirements_line covers them.
+    def adapt(st):
+        if st.id == "s1-overrun-timeout":
+            return dataclasses.replace(st, timeout=3.0)
+        if st.id == "s1-up":
+            drop = [p for p in st.want.output if p.startswith(">>> \\[") or p.startswith("Installing AI Toolkit")]
+            assert len(drop) == 2, st.want.output
+            return dataclasses.replace(st, want=dataclasses.replace(
+                st.want, output=[p for p in st.want.output if p not in drop]))
+        return st
+
+    rc, verdict, calls, wall = _run_phase3_against_the_fake(tmp_path, monkeypatch, "phase3-v8", "v2probe-v8", adapt)
+    steps = {st["id"]: st for st in verdict["steps"]}
+    assert rc == 0, [(st["id"], st.get("reason")) for st in verdict["steps"] if st["status"] == "fail"]
+    assert {st["status"] for st in verdict["steps"]} == {"pass", "manual"}
+    assert sum(st["status"] == "pass" for st in verdict["steps"]) == 25  # v7's steps, unchanged
+    assert steps["s1-overrun-timeout"]["reason"].startswith("timed out after 3s, as wanted")
+    assert steps["s1-after-timeout"]["status"] == "pass" and steps["s7-gone"]["status"] == "pass"
+    assert wall < 300, f"the session took {wall:.0f}s: the overrun step ran on"
+    assert verdict["teardown"]["ok"] is True, verdict["teardown"]
+    assert any(" datasync restore" in c for c in calls) and any("--hours 0.1 " in c for c in calls)
