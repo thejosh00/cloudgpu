@@ -128,7 +128,7 @@ def test_legacy_shared_venv_is_wiped_for_rebuild_not_chmoded(tmp_path, calls):
     (venv / "lib").mkdir(parents=True)
     (venv / service.SHARED_MARKER).write_text("")
     os.chmod(venv, 0o2775)
-    assert service.discard_unsealed_venv(str(venv)) is True
+    assert service.discard_unsealed_venv(str(venv), unit="comfyui") is True
     flat = [" ".join(c) for c in calls.run]
     assert any(c == f"sudo rm -rf {venv}" for c in flat), flat
     assert not any("chmod" in c for c in flat), flat
@@ -136,12 +136,12 @@ def test_legacy_shared_venv_is_wiped_for_rebuild_not_chmoded(tmp_path, calls):
 
 def test_sealed_venv_is_kept_quick_up(tmp_path, calls):
     venv = sealed_venv(tmp_path)
-    assert service.discard_unsealed_venv(str(venv)) is False
+    assert service.discard_unsealed_venv(str(venv), unit="comfyui") is False
     assert calls.run == []
 
 
 def test_missing_venv_is_not_discarded(tmp_path, calls):
-    assert service.discard_unsealed_venv(str(tmp_path / "nope")) is False
+    assert service.discard_unsealed_venv(str(tmp_path / "nope"), unit="comfyui") is False
     assert calls.run == []
 
 

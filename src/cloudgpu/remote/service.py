@@ -197,7 +197,8 @@ def install_pip_guard(venv_dir: str, *, owner: str, group: str,
                 os.unlink(tmp)
 
 
-def discard_unsealed_venv(venv_dir: str, *, wipe: Callable[[str], None] | None = None) -> bool:
+def discard_unsealed_venv(venv_dir: str, *, unit: str,
+                          wipe: Callable[..., None] | None = None) -> bool:
     """Remove a venv this version didn't seal, so it is rebuilt; True if one was removed.
 
     A venv an earlier version left shared read/write with cloudgpu-app (or the 4.1 migration
@@ -208,7 +209,7 @@ def discard_unsealed_venv(venv_dir: str, *, wipe: Callable[[str], None] | None =
         return False
     log(f"{venv_dir} isn't sealed against cloudgpu-app (an earlier version shared it); "
         f"rebuilding it", "warn")
-    (wipe or globals()["wipe_venv"])(venv_dir)  # the installer's own, as its tests stub it
+    (wipe or globals()["wipe_venv"])(venv_dir, unit=unit)  # the installer's own, as its tests stub it
     return True
 
 
@@ -287,17 +288,52 @@ def ensure_torch(venv_dir: str, *, prepare: Callable[[str], None], check: Callab
     install(venv_dir, "--no-deps", "torchvision", "torchaudio", timeout=600)
 
 
-def wipe_venv(venv_dir: str) -> None:
-    """Remove a venv so it can be rebuilt, or raise.
+def wipe_venv(venv_dir: str, *, unit: str) -> None:
+    """Stop the app's service ``unit``, then remove its venv so it can be rebuilt, or raise.
+
+    The service is stopped first (0.7-fix2): the venvs are on NFS, where a file a running process
+    still holds open becomes a `.nfs*` file when deleted and can't be removed, so rm fails and
+    leaves the venv half-deleted under a process still running from it. `systemctl stop` returns
+    once the unit's processes have exited (or its stop timeout killed them). A unit that doesn't
+    exist yet (a fresh instance) or is already stopped is fine. install/recover start the service
+    again afterwards (_setup_service).
 
     It's root's rm because neither user can be relied on: cloudgpu-app can't write the venvs
     directory, and ubuntu may not have the group yet on a new instance (`usermod -aG` doesn't
     reach a process that's already running).
     rm runs nothing from the venv, and doesn't follow symlinks in it.
     """
-    run(["sudo", "rm", "-rf", venv_dir], timeout=1800)
-    if os.path.lexists(venv_dir):
-        raise RuntimeError(f"Couldn't remove {venv_dir}")
+    stop_service(unit)
+    result = run(["sudo", "rm", "-rf", venv_dir], timeout=1800, check=False, capture=True)
+    if result.returncode != 0 or os.path.lexists(venv_dir):
+        raise RuntimeError(_wipe_failure(venv_dir, unit, result.stderr or ""))
+
+
+# systemctl stop's exit status for a unit that isn't loaded (doesn't exist yet).
+_UNIT_NOT_LOADED = 5
+
+
+def stop_service(name: str) -> None:
+    """Stop the service ``name`` and wait for its processes to exit; a missing or already
+    stopped unit is not an error. Anything else is logged: the rm that follows says what's left."""
+    result = run(["sudo", "systemctl", "stop", name], check=False, capture=True)
+    if result.returncode not in (0, _UNIT_NOT_LOADED):
+        detail = (result.stderr or "").strip()
+        log(f"Couldn't stop service '{name}' (exit {result.returncode}){': ' + detail if detail else ''}",
+            "warn")
+
+
+def _wipe_failure(venv_dir: str, unit: str, stderr: str, shown: int = 10) -> str:
+    """What a failed wipe says: which files rm couldn't remove, and what may still hold them."""
+    left = [line.split("'")[1] for line in stderr.splitlines()
+            if line.startswith("rm: cannot remove '") and line.count("'") >= 2]
+    message = f"Couldn't remove {venv_dir}"
+    if left:
+        message += f": {len(left)} path(s) could not be removed, including " + \
+            ", ".join(left[:shown]) + (" ..." if len(left) > shown else "")
+    return (message + f". Something may still hold them open: a process still running from this "
+            f"venv after service '{unit}' was stopped (on NFS a deleted file that is still open "
+            f"stays behind as .nfs*).")
 
 
 def install_service(spec: dict[str, Any]) -> None:

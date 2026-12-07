@@ -70,7 +70,7 @@ class Host:
             self.events.append("run " + " ".join(cmd))
         return MagicMock(returncode=0, stdout="")
 
-    def wipe(self, venv_dir):
+    def wipe(self, venv_dir, **_):
         shutil.rmtree(venv_dir, ignore_errors=True)
         self.events.append("wipe")
 

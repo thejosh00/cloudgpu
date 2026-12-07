@@ -263,7 +263,7 @@ def test_pre_part3_sealed_venv_is_rebuilt(tmp_path):
     (venv / utils.SEALED_MARKER).write_text("")
     os.chmod(venv / utils.SEALED_MARKER, 0o644)
     wiped: list[str] = []
-    assert service.discard_unsealed_venv(str(venv), wipe=wiped.append) is True
+    assert service.discard_unsealed_venv(str(venv), unit="comfyui", wipe=lambda v, **_: wiped.append(v)) is True
     assert wiped == [str(venv)]
 
 

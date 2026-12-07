@@ -119,7 +119,7 @@ class AIToolkitInstaller(AppInstaller):
         """Install AI Toolkit from scratch."""
         phase("Installing AI Toolkit...")
         self._migrate_flat_venv()
-        if discard_unsealed_venv(self.venv_dir, wipe=wipe_venv):  # shared by an earlier version: rebuilt
+        if discard_unsealed_venv(self.venv_dir, unit=self.name, wipe=wipe_venv):  # shared by an earlier version: rebuilt
             self.state.mark_reprovision(self.name)
 
         # 1. Clone repo. The first clone stays ubuntu's: apps_dir isn't cloudgpu-app's to write,
@@ -199,7 +199,7 @@ class AIToolkitInstaller(AppInstaller):
         """Recover AI Toolkit on a new instance."""
         log("Recovering AI Toolkit...")
         self._migrate_flat_venv()
-        if discard_unsealed_venv(self.venv_dir, wipe=wipe_venv):  # shared by an earlier version: rebuilt
+        if discard_unsealed_venv(self.venv_dir, unit=self.name, wipe=wipe_venv):  # shared by an earlier version: rebuilt
             self.state.mark_reprovision(self.name)
 
         if needs_clone(self.app_dir, restored_names(AITOOLKIT_SYNC_PATHS, "ai-toolkit")):
@@ -316,7 +316,7 @@ class AIToolkitInstaller(AppInstaller):
         self.state.mark_reprovision(self.name)
         prepare_app_dir(self.app_dir)
         if wipe:
-            wipe_venv(self.venv_dir)
+            wipe_venv(self.venv_dir, unit=self.name)  # stops the service first (0.7-fix2)
         self._create_venv()
         self._fill_new_venv()
 

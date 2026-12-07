@@ -108,7 +108,7 @@ class Host:
                 seal_test_venv(os.path.dirname(cmd[-1]))  # seal_venv's last step: the marker
             return MagicMock(returncode=0, stdout="")
 
-        def wipe(venv):
+        def wipe(venv, **_):
             self.wiped.append(venv)
             shutil.rmtree(venv)
 

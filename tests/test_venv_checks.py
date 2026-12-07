@@ -306,7 +306,7 @@ class TestInstallAndRecovery:
         installer, module = app
         with patch(f"{module}.run", return_value=MagicMock(returncode=1, stdout="")) as run:
             with (patch(f"{module}.check_torch_cuda", side_effect=[False, True]),
-                  patch(f"{module}.wipe_venv", side_effect=shutil.rmtree)):
+                  patch(f"{module}.wipe_venv", side_effect=lambda venv, **_: shutil.rmtree(venv))):
                 installer.recover()
         assert not (Path(installer.venv_dir) / GOOD_VENV).exists()
         assert any(c.args[0][:3] == ["python3", "-m", "venv"] for c in run.call_args_list)

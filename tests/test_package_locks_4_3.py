@@ -403,12 +403,12 @@ def test_g_a_flat_venv_migrated_into_its_arch_slot_is_rebuilt_from_the_lock(box)
     box.state.set_app(app, {"status": "installed", "app_dir": box.app_dir(app), "venv_dir": flat})
 
     import shutil
-    with patch("cloudgpu.remote.apps.comfyui.wipe_venv", side_effect=shutil.rmtree) as wipe:
+    with patch("cloudgpu.remote.apps.comfyui.wipe_venv", side_effect=lambda venv, **_: shutil.rmtree(venv)) as wipe:
         box.run(app, "recover")
 
     assert os.path.islink(flat)  # moved (4.1), the old path left as a link
     assert box.state.get_app(app).get("reprovision")  # what profiles put in it is gone
-    wipe.assert_called_once_with(box.venv(app))  # the migrated venv, in its arch slot
+    wipe.assert_called_once_with(box.venv(app), unit=app)  # the migrated venv, in its arch slot
     assert os.path.isfile(os.path.join(box.venv(app), SEALED_MARKER))
     assert locked_install_cmd(box, app, lock) in box.pip_cmds()
     assert r_installs(box) == []
