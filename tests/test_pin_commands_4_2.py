@@ -6,8 +6,8 @@ copy, and `status` reads a canned remote answer (its ssh and rsync are monkeypat
 
 from __future__ import annotations
 
+import cloudgpu.local.forwarding
 import cloudgpu.local.lambda_api
-import cloudgpu.cli._connect
 import cloudgpu.cli._host
 import cloudgpu.cli._lock
 import cloudgpu.local.provisioning
@@ -170,10 +170,10 @@ def test_pin_upgrade_uses_git_ls_remote_only(pins_file, upstream, monkeypatch):
 
 def _status(monkeypatch, apps: dict) -> str:
     """`cloudgpu status HOST` over a canned remote answer, rendered with a wide console."""
-    for _mod in (cloudgpu.cli._connect, cloudgpu.cli._lock, cloudgpu.cli._host, cloudgpu.local.status_view):
+    for _mod in (cloudgpu.cli._host, cloudgpu.cli._lock, cloudgpu.local.forwarding, cloudgpu.local.status_view):
         monkeypatch.setattr(_mod, "_resolve_target", lambda h, c: ("ubuntu@1.2.3.4", "/lambda/nfs/x"))
     monkeypatch.setattr(sync, "sync_remote", lambda *a, **k: None)
-    for _mod in (cloudgpu.cli._lock, cloudgpu.local.targets, cloudgpu.local.status_view, cloudgpu.local.provisioning, cloudgpu.local.sync_steps):
+    for _mod in (cloudgpu.cli._lock, cloudgpu.local.provisioning, cloudgpu.local.status_view, cloudgpu.local.sync_steps, cloudgpu.local.targets):
         monkeypatch.setattr(_mod, "_remote_run",
                         lambda *a, **k: json.dumps({"detection": {}, "apps": apps}))
     monkeypatch.setattr(display, "console", Console(width=200, force_terminal=False))

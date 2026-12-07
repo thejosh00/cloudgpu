@@ -9,9 +9,9 @@ and the Lambda API fail the test if anything reaches them.
 
 from __future__ import annotations
 
+import cloudgpu.local.forwarding
 import cloudgpu.local.lambda_api
 import subprocess as _subprocess_mod
-import cloudgpu.cli._connect
 import cloudgpu.cli._host
 import cloudgpu.cli._lock
 import cloudgpu.local.provisioning
@@ -84,10 +84,10 @@ class Box:
         self.reads: list[str] = []
         self.synced = 0
 
-        for _mod in (cloudgpu.cli._connect, cloudgpu.cli._lock, cloudgpu.cli._host, cloudgpu.local.status_view):
+        for _mod in (cloudgpu.cli._host, cloudgpu.cli._lock, cloudgpu.local.forwarding, cloudgpu.local.status_view):
             monkeypatch.setattr(_mod, "_resolve_target", self._resolve)
         monkeypatch.setattr(sync, "sync_remote", self._sync)
-        for _mod in (cloudgpu.cli._lock, cloudgpu.local.targets, cloudgpu.local.status_view, cloudgpu.local.provisioning, cloudgpu.local.sync_steps):
+        for _mod in (cloudgpu.cli._lock, cloudgpu.local.provisioning, cloudgpu.local.status_view, cloudgpu.local.sync_steps, cloudgpu.local.targets):
             monkeypatch.setattr(_mod, "_remote_run", self._remote_run)
         monkeypatch.setattr(ssh, "ssh_run", lambda *a, **k: pytest.fail(f"ssh_run reached: {a}"))
         monkeypatch.setattr(_subprocess_mod, "run", lambda *a, **k: pytest.fail(f"subprocess reached: {a}"))
@@ -325,7 +325,7 @@ def test_lock_pull_refuses_when_the_config_has_no_running_instance_and_starts_no
     (tmp_path / "configs").mkdir()
     (tmp_path / "configs" / "gh.toml").write_text('ssh_key = "k"\ngpu = ["gh200"]\n')
     monkeypatch.setattr(sync, "sync_remote", lambda *a, **k: pytest.fail("synced"))
-    for _mod in (cloudgpu.cli._lock, cloudgpu.local.targets, cloudgpu.local.status_view, cloudgpu.local.provisioning, cloudgpu.local.sync_steps):
+    for _mod in (cloudgpu.cli._lock, cloudgpu.local.provisioning, cloudgpu.local.status_view, cloudgpu.local.sync_steps, cloudgpu.local.targets):
         monkeypatch.setattr(_mod, "_remote_run", lambda *a, **k: pytest.fail("remote tool run"))
     monkeypatch.setattr(cloudgpu.local.lambda_api, "_request", lambda *a, **k: pytest.fail("Lambda API used"))
     monkeypatch.setattr(_subprocess_mod, "run", lambda *a, **k: pytest.fail(f"subprocess reached: {a}"))
