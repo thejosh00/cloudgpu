@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import json
 
 import click
 
-from cloudgpu.local import display, lambda_api
+from cloudgpu.local.lambda_cmds import run_lambda_instances, run_lambda_instance_types, run_lambda_launch, run_lambda_restart, run_lambda_terminate, run_lambda_filesystems, run_lambda_create_filesystem, run_lambda_delete_filesystem
 from cloudgpu.cli._group import JSON_OPTION_HELP, cli
-from cloudgpu.local.status_view import _print_json
-from cloudgpu.local.targets import _api_call
 
 
 @cli.group(name="lambda")
@@ -25,18 +22,14 @@ def lambda_instances(as_json: bool) -> None:
 
     With --json: Lambda's own list of instances (GET /instances "data"), unformatted.
     """
-    instances = _api_call(lambda_api.list_instances)
-    if as_json:
-        _print_json(instances)
-    else:
-        display.show_instances(instances)
+    return run_lambda_instances(as_json=as_json)
 
 
 @lambda_group.command(name="instance-types")
 @click.option("--available", is_flag=True, help="Only show types with capacity available.")
 def lambda_instance_types(available: bool) -> None:
     """List available instance types and their pricing/capacity."""
-    display.show_instance_types(_api_call(lambda_api.list_instance_types), available_only=available)
+    return run_lambda_instance_types(available=available)
 
 
 @lambda_group.command(name="launch")
@@ -53,28 +46,14 @@ def lambda_launch(
     name: str | None,
 ) -> None:
     """Launch a new instance."""
-    result = _api_call(
-        lambda_api.launch_instance,
-        region_name=region_name,
-        instance_type_name=instance_type_name,
-        ssh_key_names=list(ssh_keys),
-        file_system_names=list(filesystems) or None,
-        name=name,
-    )
-    ids = _extract_instance_ids(result)
-    if ids:
-        display.success("Launched instance(s): " + ", ".join(ids))
-    else:
-        display.success("Launch request accepted.")
-        display.info(json.dumps(result, indent=2))
+    return run_lambda_launch(region_name=region_name, instance_type_name=instance_type_name, ssh_keys=ssh_keys, filesystems=filesystems, name=name)
 
 
 @lambda_group.command(name="restart")
 @click.argument("instance_ids", nargs=-1, required=True)
 def lambda_restart(instance_ids: tuple[str, ...]) -> None:
     """Restart one or more instances by id."""
-    _api_call(lambda_api.restart_instances, list(instance_ids))
-    display.success("Restart requested for: " + ", ".join(instance_ids))
+    return run_lambda_restart(instance_ids=instance_ids)
 
 
 @lambda_group.command(name="terminate")
@@ -82,13 +61,7 @@ def lambda_restart(instance_ids: tuple[str, ...]) -> None:
 @click.option("--yes", "-y", is_flag=True, help="Skip the confirmation prompt.")
 def lambda_terminate(instance_ids: tuple[str, ...], yes: bool) -> None:
     """Terminate one or more instances by id."""
-    if not yes:
-        click.confirm(
-            f"Terminate {len(instance_ids)} instance(s): {', '.join(instance_ids)}?",
-            abort=True,
-        )
-    _api_call(lambda_api.terminate_instances, list(instance_ids))
-    display.success("Termination requested for: " + ", ".join(instance_ids))
+    return run_lambda_terminate(instance_ids=instance_ids, yes=yes)
 
 
 @lambda_group.command(name="filesystems")
@@ -98,11 +71,7 @@ def lambda_filesystems(as_json: bool) -> None:
 
     With --json: Lambda's own list of filesystems (GET /file-systems "data"), unformatted.
     """
-    filesystems = _api_call(lambda_api.list_filesystems)
-    if as_json:
-        _print_json(filesystems)
-    else:
-        display.show_filesystems(filesystems)
+    return run_lambda_filesystems(as_json=as_json)
 
 
 @lambda_group.command(name="create-filesystem")
@@ -110,9 +79,7 @@ def lambda_filesystems(as_json: bool) -> None:
 @click.option("--region", "region", required=True, help="Region, e.g. us-tx-1")
 def lambda_create_filesystem(name: str, region: str) -> None:
     """Create a filesystem named NAME in REGION."""
-    fs = _api_call(lambda_api.create_filesystem, name, region)
-    fs_id = fs.get("id") if isinstance(fs, dict) else None
-    display.success(f"Created filesystem '{name}'" + (f" (id: {fs_id})" if fs_id else ""))
+    return run_lambda_create_filesystem(name=name, region=region)
 
 
 @lambda_group.command(name="delete-filesystem")
@@ -120,19 +87,6 @@ def lambda_create_filesystem(name: str, region: str) -> None:
 @click.option("--yes", "-y", is_flag=True, help="Skip the confirmation prompt.")
 def lambda_delete_filesystem(filesystem_id: str, yes: bool) -> None:
     """Delete a filesystem by FILESYSTEM_ID."""
-    if not yes:
-        click.confirm(f"Delete filesystem {filesystem_id}?", abort=True)
-    _api_call(lambda_api.delete_filesystem, filesystem_id)
-    display.success(f"Deleted filesystem {filesystem_id}")
+    return run_lambda_delete_filesystem(filesystem_id=filesystem_id, yes=yes)
 
 
-def _extract_instance_ids(launch_result) -> list[str]:
-    """Pull instance ids out of a launch response (shape varies by API version)."""
-    if isinstance(launch_result, dict):
-        if isinstance(launch_result.get("instance_ids"), list):
-            return [str(i) for i in launch_result["instance_ids"]]
-        if launch_result.get("id"):
-            return [str(launch_result["id"])]
-    elif isinstance(launch_result, list):
-        return [str(i.get("id")) for i in launch_result if isinstance(i, dict) and i.get("id")]
-    return []
