@@ -5,6 +5,9 @@ instance."""
 
 from __future__ import annotations
 
+import cloudgpu.local.ssh
+import cloudgpu.local.sync
+import cloudgpu.local.provisioning
 import json
 import os
 
@@ -278,9 +281,9 @@ def test_the_remote_tool_passes_the_idle_window(tmp_path, monkeypatch, extra, ex
 
 def _capture_remote(monkeypatch):
     monkeypatch.setenv("LAMBDA_API_KEY", "secret_abc")
-    monkeypatch.setattr(cli.sync, "copy_file", lambda *a, **k: None)
+    monkeypatch.setattr(cloudgpu.local.sync, "copy_file", lambda *a, **k: None)
     captured = {}
-    monkeypatch.setattr(cli.ssh, "ssh_run",
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_run",
                         lambda host, command, **k: captured.update(command=command)
                         or ssh.SSHResult(0, "", ""))
     return captured
@@ -288,7 +291,7 @@ def _capture_remote(monkeypatch):
 
 def test_up_passes_the_idle_window_when_arming(monkeypatch):
     captured = _capture_remote(monkeypatch)
-    cli._configure_auto_terminate({"auto_terminate_hours": 8, "idle_terminate_minutes": 45},
+    cloudgpu.local.provisioning._configure_auto_terminate({"auto_terminate_hours": 8, "idle_terminate_minutes": 45},
                                   "ubuntu@h", "i-123", "/lambda/nfs/p")
     assert "--idle-minutes 45" in captured["command"]
 
@@ -299,7 +302,7 @@ def test_up_without_an_idle_window_arms_it_off(monkeypatch, idle):
     cfg = {"auto_terminate_hours": 8}
     if idle is not None:
         cfg["idle_terminate_minutes"] = idle
-    cli._configure_auto_terminate(cfg, "ubuntu@h", "i-123", "/lambda/nfs/p")
+    cloudgpu.local.provisioning._configure_auto_terminate(cfg, "ubuntu@h", "i-123", "/lambda/nfs/p")
     assert "--hours 8" in captured["command"]
     assert "--idle-minutes" not in captured["command"]
 

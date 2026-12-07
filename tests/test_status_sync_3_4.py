@@ -8,6 +8,7 @@ timer and `cat` of the last-success file.
 
 from __future__ import annotations
 
+import cloudgpu.local.targets
 import argparse
 import contextlib
 import io
@@ -106,7 +107,7 @@ def _client(tmp_path, monkeypatch, *, with_sync=True, canned: str | None = None)
 
     def ssh_run(host, command, **kw):
         commands.append(command)
-        assert command == cli._remote_cmd("/lambda/nfs/prof", "status"), command
+        assert command == cloudgpu.local.targets._remote_cmd("/lambda/nfs/prof", "status"), command
         if canned is not None:
             return ssh.SSHResult(0, canned, "")
         return ssh.SSHResult(0, json.dumps(remote_status(fs)), "")
@@ -201,7 +202,7 @@ def test_an_old_last_success_warns_with_its_age(tmp_path, monkeypatch, interval,
     warned = "newer work is only on the instance" in out
     assert warned == stale, out
     if stale:
-        assert f"{cli._overdue_for(age)} ago" in out
+        assert f"{cloudgpu.local.targets._overdue_for(age)} ago" in out
 
 
 def test_an_inactive_timer_warns_even_with_a_recent_success(tmp_path, monkeypatch):

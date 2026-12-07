@@ -6,6 +6,8 @@ Lambda with ssh and rsync shimmed; `down` and `status` run in-process with the A
 
 from __future__ import annotations
 
+import cloudgpu.local.ssh
+import cloudgpu.local.sync
 import json
 
 import pytest
@@ -270,9 +272,9 @@ def test_down_still_works_when_a_config_profile_is_missing(tmp_path, monkeypatch
 def test_status_still_works_when_a_config_profile_is_missing(tmp_path, monkeypatch):
     """Catches: a typo in `profiles` making `status` refuse to look at the instance."""
     _repo_with_missing_profile(tmp_path, monkeypatch)
-    monkeypatch.setattr(cli.sync, "sync_remote", lambda *a, **k: None)
-    monkeypatch.setattr(cli.ssh, "ssh_run",
-                        lambda host, command, **k: cli.ssh.SSHResult(0, json.dumps({"apps": COMFY}), ""))
+    monkeypatch.setattr(cloudgpu.local.sync, "sync_remote", lambda *a, **k: None)
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_run",
+                        lambda host, command, **k: cloudgpu.local.ssh.SSHResult(0, json.dumps({"apps": COMFY}), ""))
 
     result = CliRunner().invoke(cli.status, ["-C", "c"])
     assert result.exit_code == 0, result.output
@@ -320,7 +322,7 @@ def test_provision_still_requires_dash_p(tmp_path, monkeypatch):
     """Catches: `cloudgpu provision -C c` quietly starting to provision the config's list."""
     _write_config(tmp_path, "c", BASE + AB)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(cli.ssh, "ssh_run", lambda *a, **k: pytest.fail("must not reach the instance"))
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_run", lambda *a, **k: pytest.fail("must not reach the instance"))
     result = CliRunner().invoke(cli.provision, ["-C", "c"])
     assert result.exit_code == 2, result.output
     assert "--profile" in result.output

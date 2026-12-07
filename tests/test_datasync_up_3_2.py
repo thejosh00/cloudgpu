@@ -9,6 +9,7 @@ ssh that also records its whole argv and environment before handing over to the 
 
 from __future__ import annotations
 
+import cloudgpu.local.sync_steps
 import json
 import os
 import stat
@@ -168,7 +169,7 @@ def test_up_without_sync_removes_it_and_installs_nothing(tmp_path, way):
         result = _up(fake, tmp_path, way, config_extra="")
     assert result.returncode == 0, result.output
     assert _datasync(result) == ["remove"], result.output
-    assert not _sent(result, cli.SYNC_KEY_TRANSFER) and not _sent(result, cli.SYNC_REQUEST_TRANSFER)
+    assert not _sent(result, cloudgpu.local.sync_steps.SYNC_KEY_TRANSFER) and not _sent(result, cloudgpu.local.sync_steps.SYNC_REQUEST_TRANSFER)
     assert _steps(result) == PLAN_ORDER, result.output
     assert "Config 'box' is up" in result.output
     assert "bucket sync" not in result.output and "Sync timer" not in result.output, result.output  # quiet
@@ -211,10 +212,10 @@ def test_only_the_remotes_section_travels_and_the_key_is_in_no_command(tmp_path,
         result = _up(fake, tmp_path, way)
     assert result.returncode == 0, result.output
     assert _steps(result) == PLAN_ORDER, result.output
-    sent = _sent_text(result, cli.SYNC_KEY_TRANSFER)
+    sent = _sent_text(result, cloudgpu.local.sync_steps.SYNC_KEY_TRANSFER)
     assert sent == f"[b2]\ntype = b2\naccount = {KEY_ID}\nkey = {KEY}\nHardDelete = false\n"
     assert "other" not in sent and OTHER_KEY not in sent
-    [call] = _sent(result, cli.SYNC_KEY_TRANSFER)
+    [call] = _sent(result, cloudgpu.local.sync_steps.SYNC_KEY_TRANSFER)
     assert call["mode"] == "0o600" and call["dir_mode"] == "0o700", call
     assert not os.path.exists(call["source"]) and not os.path.exists(os.path.dirname(call["source"]))
     # Nothing else that was sent holds a key either, and no call names one.
@@ -226,9 +227,9 @@ def test_only_the_remotes_section_travels_and_the_key_is_in_no_command(tmp_path,
     # The setup names the transferred files, and runs after both arrived.
     commands = [c.get("destination") or c["command"] for c in result.shim_calls]
     [setup] = [c for c in commands if " datasync setup" in c]
-    assert f"--key-file {cli.SYNC_KEY_TRANSFER}" in setup and f"--spec-file {cli.SYNC_REQUEST_TRANSFER}" in setup
-    assert commands.index(cli.SYNC_KEY_TRANSFER) < commands.index(setup)
-    assert commands.index(cli.SYNC_REQUEST_TRANSFER) < commands.index(setup)
+    assert f"--key-file {cloudgpu.local.sync_steps.SYNC_KEY_TRANSFER}" in setup and f"--spec-file {cloudgpu.local.sync_steps.SYNC_REQUEST_TRANSFER}" in setup
+    assert commands.index(cloudgpu.local.sync_steps.SYNC_KEY_TRANSFER) < commands.index(setup)
+    assert commands.index(cloudgpu.local.sync_steps.SYNC_REQUEST_TRANSFER) < commands.index(setup)
 
 
 def test_the_local_copy_of_the_key_is_removed_when_sending_it_fails(tmp_path):
@@ -236,9 +237,9 @@ def test_the_local_copy_of_the_key_is_removed_when_sending_it_fails(tmp_path):
     shown as a traceback or without the billing reminder."""
     _rclone_conf(tmp_path)
     with FakeLambda() as fake:
-        result = _up(fake, tmp_path, FAKE_RSYNC_FAIL_ON=cli.SYNC_KEY_TRANSFER)
+        result = _up(fake, tmp_path, FAKE_RSYNC_FAIL_ON=cloudgpu.local.sync_steps.SYNC_KEY_TRANSFER)
     _assert_stopped_still_billing(result, "Could not set up the bucket sync")
-    [call] = _sent(result, cli.SYNC_KEY_TRANSFER)
+    [call] = _sent(result, cloudgpu.local.sync_steps.SYNC_KEY_TRANSFER)
     assert not os.path.exists(call["source"]) and not os.path.exists(os.path.dirname(call["source"]))
     assert _datasync(result) == [], result.output
     _assert_no_secret_anywhere(result, tmp_path)
@@ -272,7 +273,7 @@ def test_the_instance_gets_exactly_sync_paths_for_the_config_apps_and_profiles(t
     with FakeLambda() as fake:
         result = _up(fake, tmp_path, config_extra=extra)
     assert result.returncode == 0, result.output
-    request = json.loads(_sent_text(result, cli.SYNC_REQUEST_TRANSFER))
+    request = json.loads(_sent_text(result, cloudgpu.local.sync_steps.SYNC_REQUEST_TRANSFER))
     monkeypatch.chdir(tmp_path)
     cfg, prof = configs.load_config("box"), profiles.load_profile("gen")
     expected = apps.sync_paths(cfg, ["comfyui"], [prof])
@@ -288,7 +289,7 @@ def test_paths_cover_profiles_already_on_the_filesystem_and_default_interval(tmp
     with FakeLambda() as fake:
         result = _up(fake, tmp_path, state={"provisioned_profiles": ["train"]})
     assert result.returncode == 0, result.output
-    request = json.loads(_sent_text(result, cli.SYNC_REQUEST_TRANSFER))
+    request = json.loads(_sent_text(result, cloudgpu.local.sync_steps.SYNC_REQUEST_TRANSFER))
     assert request["interval_minutes"] == 5
     assert request["paths"] == [*apps.APPS["ai-toolkit"].sync_paths, "notes"]
 
@@ -301,13 +302,13 @@ def test_a_path_that_leaves_the_persistent_dir_stops_up_before_launch(monkeypatc
     for bad in ("/etc", "a/../../b", "~/x"):
         monkeypatch.setattr(apps, "sync_paths", lambda *a, bad=bad: ["ok/path", bad])
         with pytest.raises(SystemExit) as stop:
-            cli._plan_sync(cfg, {}, [])
+            cloudgpu.local.sync_steps._plan_sync(cfg, {}, [])
         assert stop.value.code == 1
         err = " ".join(capsys.readouterr().err.split())
         assert f"'{bad}'" in err and "Nothing was launched" in err, err
     monkeypatch.setattr(apps, "sync_paths", lambda *a: ["ok/path"])
-    assert cli._plan_sync(cfg, {}, []) == {"remote": "b2:bkt", "paths": ["ok/path"], "interval_minutes": 5}
-    assert cli._plan_sync({"sync": None}, {}, []) is None
+    assert cloudgpu.local.sync_steps._plan_sync(cfg, {}, []) == {"remote": "b2:bkt", "paths": ["ok/path"], "interval_minutes": 5}
+    assert cloudgpu.local.sync_steps._plan_sync({"sync": None}, {}, []) is None
 
 
 # (9)
@@ -326,10 +327,10 @@ def test_a_second_up_converges_again_and_removing_sync_takes_it_away(tmp_path):
         assert _steps(result) == PLAN_ORDER, result.output
     assert launches == 1
     assert _datasync(first) == ["setup", "restore", "start"] and _datasync(second) == ["setup", "restore", "start"]
-    assert _sent_text(second, cli.SYNC_KEY_TRANSFER) == _sent_text(first, cli.SYNC_KEY_TRANSFER)
-    assert _sent_text(second, cli.SYNC_REQUEST_TRANSFER) == _sent_text(first, cli.SYNC_REQUEST_TRANSFER)
+    assert _sent_text(second, cloudgpu.local.sync_steps.SYNC_KEY_TRANSFER) == _sent_text(first, cloudgpu.local.sync_steps.SYNC_KEY_TRANSFER)
+    assert _sent_text(second, cloudgpu.local.sync_steps.SYNC_REQUEST_TRANSFER) == _sent_text(first, cloudgpu.local.sync_steps.SYNC_REQUEST_TRANSFER)
     assert _datasync(third) == ["remove"], third.output
-    assert not _sent(third, cli.SYNC_KEY_TRANSFER)
+    assert not _sent(third, cloudgpu.local.sync_steps.SYNC_KEY_TRANSFER)
 
 
 # (10)

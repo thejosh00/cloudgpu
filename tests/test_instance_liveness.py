@@ -6,6 +6,7 @@ subprocess. PACE divides its timeouts and retry delays, so nothing really sleeps
 
 from __future__ import annotations
 
+import cloudgpu.local.down_flow
 import json
 
 import pytest
@@ -359,14 +360,14 @@ def test_wait_terminated_on_errors_alone_does_not_return_true(monkeypatch):
         raise lambda_api.LambdaAPIError("Lambda API request failed (HTTP 503)")
 
     monkeypatch.setattr(lambda_api, "get_instance", fail)
-    assert cli_module._wait_terminated("i-1", timeout=60, poll=10) is False
+    assert cloudgpu.local.down_flow._wait_terminated("i-1", timeout=60, poll=10) is False
 
 
 def test_wait_terminated_true_on_terminated(monkeypatch):
     """Catches: never recognising the end of the wait."""
     Clock(monkeypatch)
     monkeypatch.setattr(lambda_api, "get_instance", lambda _: {"status": "terminated"})
-    assert cli_module._wait_terminated("i-1", timeout=60, poll=10) is True
+    assert cloudgpu.local.down_flow._wait_terminated("i-1", timeout=60, poll=10) is True
 
 
 def test_wait_terminated_true_on_published_not_found(tmp_path, monkeypatch):
@@ -375,7 +376,7 @@ def test_wait_terminated_true_on_published_not_found(tmp_path, monkeypatch):
     with FakeLambda(instance_reads_then="not_found") as fake:
         monkeypatch.setenv("CLOUDGPU_TEST_LAMBDA_API_BASE", fake.base_url)
         monkeypatch.setenv("LAMBDA_API_KEY", "dummy-key-not-real")
-        assert cli_module._wait_terminated("i-1", timeout=60, poll=10) is True
+        assert cloudgpu.local.down_flow._wait_terminated("i-1", timeout=60, poll=10) is True
 
 
 def test_wait_terminated_keeps_polling_past_a_status_that_is_not_gone(monkeypatch):
@@ -383,4 +384,4 @@ def test_wait_terminated_keeps_polling_past_a_status_that_is_not_gone(monkeypatc
     Clock(monkeypatch)
     answers = iter([{"status": "terminating"}, {"status": "terminating"}, {"status": "terminated"}])
     monkeypatch.setattr(lambda_api, "get_instance", lambda _: next(answers))
-    assert cli_module._wait_terminated("i-1", timeout=60, poll=10) is True
+    assert cloudgpu.local.down_flow._wait_terminated("i-1", timeout=60, poll=10) is True

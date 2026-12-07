@@ -6,6 +6,7 @@ local bash in a sandbox dir, so `want` matching, transcripts and teardown are te
 
 from __future__ import annotations
 
+import cloudgpu.local.provisioning
 import json
 import re
 from pathlib import Path
@@ -1518,7 +1519,7 @@ def test_phase3_v8_s1_up_absent_matches_cloudgpus_lost_connection_message():
     from cloudgpu import cli
     from cloudgpu.check import runner
 
-    tree = ast.parse(Path(cli.__file__).read_text())
+    tree = ast.parse(Path(cloudgpu.local.provisioning.__file__).read_text())
     found = []
     for node in ast.walk(tree):
         if isinstance(node, ast.JoinedStr):

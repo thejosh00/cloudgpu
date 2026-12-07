@@ -164,14 +164,14 @@ class SshTransport:
         self.config_name = config_name
 
     def run(self, script: str, timeout: float) -> tuple[int, str]:
-        from cloudgpu.cli import _resolve_target  # lazy: cli imports this package
+        from cloudgpu.local.targets import _resolve_target  # lazy: cli imports this package
         from cloudgpu.local import ssh
 
         host, _ = _resolve_target(config_name=self.config_name)
         return _run_streamed(["ssh", *ssh.SSH_OPTIONS, host, "bash -c " + shlex.quote(script)], timeout)
 
     def persistent_dir(self) -> str:
-        from cloudgpu.cli import _resolve_target
+        from cloudgpu.local.targets import _resolve_target
 
         try:
             return _resolve_target(config_name=self.config_name)[1]

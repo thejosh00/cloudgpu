@@ -9,6 +9,12 @@ in process, with the remote `status` answer faked (as tests/test_status_unreacha
 
 from __future__ import annotations
 
+import cloudgpu.local.sync
+import cloudgpu.cli._lock
+import cloudgpu.local.provisioning
+import cloudgpu.local.status_view
+import cloudgpu.local.sync_steps
+import cloudgpu.local.targets
 import json
 import os
 import subprocess
@@ -232,8 +238,9 @@ def test_status_json_includes_the_sync_the_instance_reports(tmp_path, monkeypatc
                  "last_success": "2026-01-01T00:00:00Z", "age_seconds": 120}
     write_config(tmp_path, "c", {"host": HOST, "persistent_dir": "/lambda/nfs/p"})
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(cli.sync, "sync_remote", lambda host, pdir: None)
-    monkeypatch.setattr(cli, "_remote_run", lambda *a, **k: json.dumps(
+    monkeypatch.setattr(cloudgpu.local.sync, "sync_remote", lambda host, pdir: None)
+    for _mod in (cloudgpu.cli._lock, cloudgpu.local.targets, cloudgpu.local.status_view, cloudgpu.local.provisioning, cloudgpu.local.sync_steps):
+        monkeypatch.setattr(_mod, "_remote_run", lambda *a, **k: json.dumps(
         {"detection": {"persistent_dir": "/lambda/nfs/p"}, "apps": {}, "sync": sync_info}))
     r = CliRunner().invoke(cli.cli, ["status", "-C", "c", "--json"])
     assert r.exit_code == 0, r.output

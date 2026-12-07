@@ -10,6 +10,16 @@ The profile under test lives outside any `profiles/` folder and is only ever giv
 
 from __future__ import annotations
 
+import cloudgpu.local.ssh
+import cloudgpu.local.sync
+import cloudgpu.cli._connect
+import cloudgpu.cli._host
+import cloudgpu.cli._lock
+import cloudgpu.local.provisioning
+import cloudgpu.local.status_view
+import cloudgpu.local.sync_steps
+import cloudgpu.local.targets
+import cloudgpu.local.up_flow
 import json
 import shutil
 
@@ -113,12 +123,14 @@ def test_provision_records_a_profile_given_by_path_by_its_resolved_path(tmp_path
 
     def ssh_run(host, command, **kwargs):
         out = json.dumps({"apps": COMFY}) if command.endswith(" status") else ""
-        return cli.ssh.SSHResult(0, out, "")
+        return cloudgpu.local.ssh.SSHResult(0, out, "")
 
-    monkeypatch.setattr(cli.sync, "sync_remote", lambda *a, **k: None)
-    monkeypatch.setattr(cli.ssh, "ssh_run", ssh_run)
-    monkeypatch.setattr(cli, "_run_provision", lambda *a, **k: True)
-    monkeypatch.setattr(cli, "_restart_services", lambda *a, **k: None)
+    monkeypatch.setattr(cloudgpu.local.sync, "sync_remote", lambda *a, **k: None)
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_run", ssh_run)
+    for _mod in (cloudgpu.local.provisioning, cloudgpu.local.up_flow):
+        monkeypatch.setattr(_mod, "_run_provision", lambda *a, **k: True)
+    for _mod in (cloudgpu.local.provisioning, cloudgpu.local.up_flow):
+        monkeypatch.setattr(_mod, "_restart_services", lambda *a, **k: None)
     r = CliRunner().invoke(cli.provision, ["-C", "c", "-P", "../outside/pathprof"])
     assert r.exit_code == 0, r.output
     state = json.loads((repo / "configs" / "c.state.json").read_text())
@@ -186,7 +198,7 @@ def test_sync_paths_include_the_recorded_path_profile(tmp_path):
     second = _up(repo, state={**first.state, "instance_id": "reuse"}, config_extra=CAP + SYNC,
                  shim=_shim_env(repo, FAKE_SHIM_APPS=json.dumps(COMFY)))
     assert second.returncode == 0, second.output
-    request = json.loads(_sent_text(second, cli.SYNC_REQUEST_TRANSFER))
+    request = json.loads(_sent_text(second, cloudgpu.local.sync_steps.SYNC_REQUEST_TRANSFER))
     assert request["paths"] == [*apps.APPS["comfyui"].sync_paths, "pathprof-notes"], request
 
 
@@ -231,14 +243,15 @@ def _forward_repo(tmp_path, monkeypatch, provisioned):
     (repo / "configs" / "c.state.json").write_text(json.dumps({
         "host": "ubuntu@1.2.3.4", "persistent_dir": "/lambda/nfs/p", "provisioned_profiles": provisioned}))
     monkeypatch.chdir(repo)
-    monkeypatch.setattr(cli, "_resolve_target", lambda host=None, config_name=None: ("ubuntu@1.2.3.4", "/lambda/nfs/p"))
+    for _mod in (cloudgpu.cli._connect, cloudgpu.cli._lock, cloudgpu.cli._host, cloudgpu.local.status_view):
+        monkeypatch.setattr(_mod, "_resolve_target", lambda host=None, config_name=None: ("ubuntu@1.2.3.4", "/lambda/nfs/p"))
     captured = {}
 
     def fake(host, command=None, *, ssh_args=None):
         captured.update(host=host, command=command, ssh_args=ssh_args)
         return 0
 
-    monkeypatch.setattr(cli.ssh, "ssh_interactive", fake)
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_interactive", fake)
     return repo, captured
 
 
@@ -267,8 +280,9 @@ def test_forward_warns_naming_a_missing_recorded_profile_and_forwards_the_rest(t
 
 def _status(tmp_path, monkeypatch, provisioned):
     repo, _ = _forward_repo(tmp_path, monkeypatch, provisioned)
-    monkeypatch.setattr(cli.sync, "sync_remote", lambda *a, **k: None)
-    monkeypatch.setattr(cli, "_remote_run", lambda *a, **k: json.dumps(STATUS))
+    monkeypatch.setattr(cloudgpu.local.sync, "sync_remote", lambda *a, **k: None)
+    for _mod in (cloudgpu.cli._lock, cloudgpu.local.targets, cloudgpu.local.status_view, cloudgpu.local.provisioning, cloudgpu.local.sync_steps):
+        monkeypatch.setattr(_mod, "_remote_run", lambda *a, **k: json.dumps(STATUS))
     return repo, CliRunner().invoke(cli.status, ["-C", "c"])
 
 
@@ -313,14 +327,15 @@ def test_a_plain_names_state_file_loads_and_behaves_as_before(tmp_path, monkeypa
     assert "http://localhost:8188" in out and "http://localhost:8675" in out, out
     assert "can't be loaded" not in out, out
     assert result.state["provisioned_profiles"] == ["gen", "lora"]
-    request = json.loads(_sent_text(result, cli.SYNC_REQUEST_TRANSFER))
+    request = json.loads(_sent_text(result, cloudgpu.local.sync_steps.SYNC_REQUEST_TRANSFER))
     assert "gen-notes" in request["paths"]
     assert all(p in request["paths"] for p in apps.APPS["ai-toolkit"].sync_paths), request
 
     monkeypatch.chdir(repo)
-    monkeypatch.setattr(cli, "_resolve_target", lambda host=None, config_name=None: ("h", "/p"))
+    for _mod in (cloudgpu.cli._connect, cloudgpu.cli._lock, cloudgpu.cli._host, cloudgpu.local.status_view):
+        monkeypatch.setattr(_mod, "_resolve_target", lambda host=None, config_name=None: ("h", "/p"))
     cap = {}
-    monkeypatch.setattr(cli.ssh, "ssh_interactive", lambda host, command=None, *, ssh_args=None: cap.update(a=ssh_args) or 0)
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_interactive", lambda host, command=None, *, ssh_args=None: cap.update(a=ssh_args) or 0)
     r = CliRunner().invoke(cli.forward, ["-C", "box", "--no-reconnect"])  # one ssh, its exit code (8.3)
     assert r.exit_code == 0, r.output
     assert cap["a"] == ["-o", "ExitOnForwardFailure=yes", "-L", "8188:localhost:8188", "-L", "8675:localhost:8675", "-N"]

@@ -4,6 +4,7 @@ Lambda, liveness and the clock are faked: no network, nothing really slept."""
 
 from __future__ import annotations
 
+import cloudgpu.local.down_flow
 from click.testing import CliRunner
 
 from cloudgpu import cli
@@ -110,7 +111,7 @@ def test_in_use_for_the_whole_bound_keeps_the_filesystem_and_says_why(tmp_path, 
     result = _down()
     assert result.exit_code == 1, result.output
     assert fake.deleted == []
-    assert cli.FILESYSTEM_WAIT_SECONDS <= fake.clock.now - start <= cli.FILESYSTEM_WAIT_SECONDS + MIN
+    assert cloudgpu.local.down_flow.FILESYSTEM_WAIT_SECONDS <= fake.clock.now - start <= cloudgpu.local.down_flow.FILESYSTEM_WAIT_SECONDS + MIN
     out = _flat(result)
     assert "Filesystem 'prof' was kept: it was NOT deleted and is still billing" in out
     assert "'cloudgpu down -C myconf --delete-filesystem'" in out

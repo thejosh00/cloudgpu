@@ -6,6 +6,14 @@ copy, and `status` reads a canned remote answer (its ssh and rsync are monkeypat
 
 from __future__ import annotations
 
+import cloudgpu.local.lambda_api
+import cloudgpu.cli._connect
+import cloudgpu.cli._host
+import cloudgpu.cli._lock
+import cloudgpu.local.provisioning
+import cloudgpu.local.status_view
+import cloudgpu.local.sync_steps
+import cloudgpu.local.targets
 import json
 import re
 import shutil
@@ -152,7 +160,7 @@ def test_pin_upgrade_uses_git_ls_remote_only(pins_file, upstream, monkeypatch):
         return real(cmd, *a, **kw)
 
     monkeypatch.setattr(pins.subprocess, "run", spy)
-    monkeypatch.setattr(cli.lambda_api, "_request", lambda *a, **k: pytest.fail("Lambda API used"))
+    monkeypatch.setattr(cloudgpu.local.lambda_api, "_request", lambda *a, **k: pytest.fail("Lambda API used"))
     result = CliRunner().invoke(cli.cli, ["pin", "upgrade", "comfyui"])
     assert result.exit_code == 0, result.output
     assert calls and all(c[:2] == [pins.GIT, "ls-remote"] for c in calls), calls
@@ -162,9 +170,11 @@ def test_pin_upgrade_uses_git_ls_remote_only(pins_file, upstream, monkeypatch):
 
 def _status(monkeypatch, apps: dict) -> str:
     """`cloudgpu status HOST` over a canned remote answer, rendered with a wide console."""
-    monkeypatch.setattr(cli, "_resolve_target", lambda h, c: ("ubuntu@1.2.3.4", "/lambda/nfs/x"))
+    for _mod in (cloudgpu.cli._connect, cloudgpu.cli._lock, cloudgpu.cli._host, cloudgpu.local.status_view):
+        monkeypatch.setattr(_mod, "_resolve_target", lambda h, c: ("ubuntu@1.2.3.4", "/lambda/nfs/x"))
     monkeypatch.setattr(sync, "sync_remote", lambda *a, **k: None)
-    monkeypatch.setattr(cli, "_remote_run",
+    for _mod in (cloudgpu.cli._lock, cloudgpu.local.targets, cloudgpu.local.status_view, cloudgpu.local.provisioning, cloudgpu.local.sync_steps):
+        monkeypatch.setattr(_mod, "_remote_run",
                         lambda *a, **k: json.dumps({"detection": {}, "apps": apps}))
     monkeypatch.setattr(display, "console", Console(width=200, force_terminal=False))
     result = CliRunner().invoke(cli.cli, ["status", "ubuntu@1.2.3.4"])

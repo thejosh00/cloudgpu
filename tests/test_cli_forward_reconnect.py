@@ -5,6 +5,8 @@ A fake ssh stands in for ``ssh.ssh_interactive``; a fake clock and sleep keep it
 
 from __future__ import annotations
 
+import cloudgpu.local.config
+import cloudgpu.local.ssh
 import json
 
 from click.testing import CliRunner
@@ -59,7 +61,7 @@ def _ssh(monkeypatch, clock, results):
             raise r
         return r
 
-    monkeypatch.setattr(cli.ssh, "ssh_interactive", fake)
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_interactive", fake)
     return calls
 
 
@@ -115,7 +117,7 @@ def test_explicit_host_is_kept(tmp_path, monkeypatch):
             return 255
         return KeyboardInterrupt
 
-    monkeypatch.setattr(cli.config, "get_persistent_dir", lambda: "/lambda/nfs/p")
+    monkeypatch.setattr(cloudgpu.local.config, "get_persistent_dir", lambda: "/lambda/nfs/p")
     calls = _ssh(monkeypatch, clock, results)
     r = CliRunner().invoke(cli.forward, ["-H", "ubuntu@9.9.9.9", "-C", "c", "-p", "8188"])
     assert r.exit_code == 130, r.output

@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import cloudgpu.local.ssh
+import cloudgpu.local.sync
+import cloudgpu.local.provisioning
 import os
 import time
 
@@ -20,13 +23,13 @@ def test_arm_transfers_key_as_content_and_runs_remote(monkeypatch):
     copied = {}
     def fake_copy_file(local, host, remote):
         copied.update(local=local, remote=remote, content=open(local).read())
-    monkeypatch.setattr(cli.sync, "copy_file", fake_copy_file)
+    monkeypatch.setattr(cloudgpu.local.sync, "copy_file", fake_copy_file)
     captured = {}
-    monkeypatch.setattr(cli.ssh, "ssh_run",
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_run",
                         lambda host, command, **k: captured.update(command=command) or ssh.SSHResult(0, "", ""))
 
     before = time.time()
-    deadline = cli._configure_auto_terminate({"auto_terminate_hours": 8}, "ubuntu@h", "i-123", "/lambda/nfs/p")
+    deadline = cloudgpu.local.provisioning._configure_auto_terminate({"auto_terminate_hours": 8}, "ubuntu@h", "i-123", "/lambda/nfs/p")
 
     assert deadline is not None
     assert before + 8 * 3600 - 5 <= deadline <= time.time() + 8 * 3600 + 5
@@ -40,36 +43,36 @@ def test_arm_transfers_key_as_content_and_runs_remote(monkeypatch):
 
 
 def test_hours_zero_disarms_without_key_transfer(monkeypatch):
-    monkeypatch.setattr(cli.sync, "copy_file", lambda *a, **k: pytest.fail("no key to copy"))
+    monkeypatch.setattr(cloudgpu.local.sync, "copy_file", lambda *a, **k: pytest.fail("no key to copy"))
     captured = {}
-    monkeypatch.setattr(cli.ssh, "ssh_run",
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_run",
                         lambda host, command, **k: captured.update(command=command) or ssh.SSHResult(0, "", ""))
-    assert cli._configure_auto_terminate({"auto_terminate_hours": 0}, "ubuntu@h", "i-123", "/lambda/nfs/p") is None
+    assert cloudgpu.local.provisioning._configure_auto_terminate({"auto_terminate_hours": 0}, "ubuntu@h", "i-123", "/lambda/nfs/p") is None
     assert "autoterminate --hours 0" in captured["command"]
 
 
 def test_unknown_instance_id_skips_with_warning(monkeypatch):
     monkeypatch.setenv("LAMBDA_API_KEY", "secret_abc")
-    monkeypatch.setattr(cli.sync, "copy_file", lambda *a, **k: pytest.fail("must not copy"))
-    monkeypatch.setattr(cli.ssh, "ssh_run", lambda *a, **k: pytest.fail("must not run"))
-    assert cli._configure_auto_terminate({"auto_terminate_hours": 8}, "ubuntu@h", None, "/lambda/nfs/p") is None
+    monkeypatch.setattr(cloudgpu.local.sync, "copy_file", lambda *a, **k: pytest.fail("must not copy"))
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_run", lambda *a, **k: pytest.fail("must not run"))
+    assert cloudgpu.local.provisioning._configure_auto_terminate({"auto_terminate_hours": 8}, "ubuntu@h", None, "/lambda/nfs/p") is None
 
 
 def test_missing_api_key_skips_with_warning(monkeypatch):
     monkeypatch.delenv("LAMBDA_API_KEY", raising=False)
-    monkeypatch.setattr(cli.sync, "copy_file", lambda *a, **k: pytest.fail("must not copy"))
-    monkeypatch.setattr(cli.ssh, "ssh_run", lambda *a, **k: pytest.fail("must not run"))
-    assert cli._configure_auto_terminate({"auto_terminate_hours": 8}, "ubuntu@h", "i-123", "/lambda/nfs/p") is None
+    monkeypatch.setattr(cloudgpu.local.sync, "copy_file", lambda *a, **k: pytest.fail("must not copy"))
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_run", lambda *a, **k: pytest.fail("must not run"))
+    assert cloudgpu.local.provisioning._configure_auto_terminate({"auto_terminate_hours": 8}, "ubuntu@h", "i-123", "/lambda/nfs/p") is None
 
 
 def test_remote_failure_fails_up(monkeypatch):
     monkeypatch.setenv("LAMBDA_API_KEY", "secret_abc")
-    monkeypatch.setattr(cli.sync, "copy_file", lambda *a, **k: None)
+    monkeypatch.setattr(cloudgpu.local.sync, "copy_file", lambda *a, **k: None)
     def boom(host, command, **k):
         raise ssh.SSHError("exit 1")
-    monkeypatch.setattr(cli.ssh, "ssh_run", boom)
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_run", boom)
     with pytest.raises(SystemExit):
-        cli._configure_auto_terminate({"auto_terminate_hours": 8}, "ubuntu@h", "i-123", "/lambda/nfs/p")
+        cloudgpu.local.provisioning._configure_auto_terminate({"auto_terminate_hours": 8}, "ubuntu@h", "i-123", "/lambda/nfs/p")
 
 
 # --- the `cloudgpu autoterminate` command --------------------------------------
@@ -87,8 +90,8 @@ def _repo(tmp_path, monkeypatch, hours=8, *, with_state=True):
 
 def _mock_remote(monkeypatch):
     captured = {}
-    monkeypatch.setattr(cli.sync, "copy_file", lambda *a, **k: None)
-    monkeypatch.setattr(cli.ssh, "ssh_run",
+    monkeypatch.setattr(cloudgpu.local.sync, "copy_file", lambda *a, **k: None)
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_run",
                         lambda host, command, **k: captured.update(command=command) or ssh.SSHResult(0, "", ""))
     return captured
 

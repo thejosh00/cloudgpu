@@ -10,6 +10,8 @@ Lambda with ssh and rsync shimmed.
 
 from __future__ import annotations
 
+import cloudgpu.local.ssh
+import cloudgpu.local.provisioning
 import json
 import re
 import shlex
@@ -156,9 +158,9 @@ def test_install_that_times_out_fails_in_one_line_naming_the_app(monkeypatch, ca
     def ssh_run(host, command, **kwargs):
         raise subprocess.TimeoutExpired(["ssh", host, command], kwargs.get("timeout", 0))
 
-    monkeypatch.setattr(cli.ssh, "ssh_run", ssh_run)
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_run", ssh_run)
     with pytest.raises(SystemExit) as exit_info:
-        cli._install_missing("ubuntu@h", "/lambda/nfs/fs", ["ai-toolkit"], {})
+        cloudgpu.local.provisioning._install_missing("ubuntu@h", "/lambda/nfs/fs", ["ai-toolkit"], {})
     assert exit_info.value.code not in (0, None)
     err = capsys.readouterr().err
     lines = [line for line in err.splitlines() if "ai-toolkit" in line]

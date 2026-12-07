@@ -8,6 +8,8 @@ temp path that doesn't exist. Every subprocess is recorded and refused, so nothi
 
 from __future__ import annotations
 
+import cloudgpu.local.ssh
+import cloudgpu.local.targets
 import inspect
 import json
 import os
@@ -175,7 +177,7 @@ def wire(monkeypatch, tmp_config_dir):
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(sync.subprocess, "run", fake_subprocess_run)
-    monkeypatch.setattr(cli.ssh, "ssh_test", lambda host: True)
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_test", lambda host: True)
 
     def fake_ssh_run(host, command, **kwargs):
         events.append(command)
@@ -183,7 +185,7 @@ def wire(monkeypatch, tmp_config_dir):
             return ssh.SSHResult(0, json.dumps({"mounts": ["fs"]}), "")
         return ssh.SSHResult(0, json.dumps({}), "")
 
-    monkeypatch.setattr(cli.ssh, "ssh_run", fake_ssh_run)
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_run", fake_ssh_run)
     config.save_host("ubuntu@1.2.3.4", "/lambda/nfs/fs")
     return events
 
@@ -212,7 +214,7 @@ def test_sync_remote_writes_marker():
 
 
 def test_setup_host_writes_marker_before_remote_tool(wire):
-    cli._setup_host("ubuntu@1.2.3.4", "fs")
+    cloudgpu.local.targets._setup_host("ubuntu@1.2.3.4", "fs")
     assert _marker_index(wire) < _remote_index(wire, "detect")
 
 

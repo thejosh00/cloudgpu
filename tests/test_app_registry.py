@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import cloudgpu.cli._init
 import json
 import os
 
@@ -51,7 +52,7 @@ def test_a_fake_app_in_the_registry_alone_is_in_every_view(fake_app, tmp_path, m
     # Catches: a list that names apps by hand instead of reading the registry, so an app added
     # to the registry is missing from it (the bug 8.4 removes: five lists kept in step by hand).
     assert list(apps.AVAILABLE_APPS) == ["comfyui", "ai-toolkit", "fakeapp"]
-    assert "fakeapp" in cli.AVAILABLE_APPS
+    assert "fakeapp" in cloudgpu.cli._init.AVAILABLE_APPS
     r = CliRunner().invoke(cli.init, [str(tmp_path / "prof"), "--apps", "fakeapp"])
     assert r.exit_code == 0, r.output
 
@@ -101,7 +102,7 @@ def test_the_real_apps_views_are_what_they_were(monkeypatch, tmp_path):
     # Catches: the registry changing an app's order (comfyui is install's default), port,
     # service flag, templates, sync paths, installer, pins or activity sources.
     assert list(apps.AVAILABLE_APPS) == B52_AVAILABLE_APPS
-    assert list(cli.AVAILABLE_APPS) == B52_AVAILABLE_APPS
+    assert list(cloudgpu.cli._init.AVAILABLE_APPS) == B52_AVAILABLE_APPS
     assert list(apps.APPS) == B52_AVAILABLE_APPS
     for name, spec in apps.APPS.items():
         assert spec.name == name and spec.ports == B52_PORTS[name]

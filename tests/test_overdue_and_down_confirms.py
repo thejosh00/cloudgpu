@@ -7,6 +7,7 @@ section is in-process on a fake clock, to pin the real 60 seconds.
 
 from __future__ import annotations
 
+import cloudgpu.local.down_flow
 import json
 import subprocess
 import sys
@@ -207,8 +208,8 @@ def test_wait_terminated_without_going_still_needs_gone(monkeypatch):
     """Catches: the filesystem wait starting to accept 'terminating', when the filesystem is still mounted."""
     clock = _Clock(monkeypatch)
     monkeypatch.setattr(lambda_api, "get_instance", lambda _: {"status": "terminating"})
-    assert cli_module._wait_terminated("i-1", timeout=30, poll=10) is False
-    assert cli_module._wait_terminated("i-1", timeout=30, poll=10, going=True) is True
+    assert cloudgpu.local.down_flow._wait_terminated("i-1", timeout=30, poll=10) is False
+    assert cloudgpu.local.down_flow._wait_terminated("i-1", timeout=30, poll=10, going=True) is True
     assert clock.slept == [10, 10, 10]
 
 

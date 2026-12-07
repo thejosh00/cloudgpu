@@ -13,6 +13,11 @@ the CLI tests stub ssh/rsync in-process, and the `up` test uses the fake Lambda 
 
 from __future__ import annotations
 
+import cloudgpu.local.ssh
+import cloudgpu.local.sync
+import cloudgpu.cli._host
+import cloudgpu.local.provisioning
+import cloudgpu.local.up_flow
 import json
 import os
 import shutil
@@ -211,8 +216,8 @@ def box(tmp_path, tmp_config_dir, monkeypatch):
         b.commands.append(command)
         if command.endswith(" status"):
             apps = b.after if any(c.endswith(" recover") for c in b.commands) else UNMARKED
-            return cli.ssh.SSHResult(0, json.dumps({"apps": apps}), "")
-        return cli.ssh.SSHResult(0, "", "")
+            return cloudgpu.local.ssh.SSHResult(0, json.dumps({"apps": apps}), "")
+        return cloudgpu.local.ssh.SSHResult(0, "", "")
 
     def run_provision(prof, host, pd):
         b.commands.append(f"provision {prof['name']}")
@@ -221,11 +226,13 @@ def box(tmp_path, tmp_config_dir, monkeypatch):
         b.provisioned.append(prof["name"])
         return True
 
-    monkeypatch.setattr(cli.sync, "sync_remote", lambda *a, **k: None)
-    monkeypatch.setattr(cli.ssh, "ssh_run", ssh_run)
-    monkeypatch.setattr(cli, "_run_provision", run_provision)
-    monkeypatch.setattr(cli, "_restart_services", lambda *a, **k: None)
-    monkeypatch.setattr(cli, "_record_launch_info", lambda *a, **k: {})
+    monkeypatch.setattr(cloudgpu.local.sync, "sync_remote", lambda *a, **k: None)
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_run", ssh_run)
+    for _mod in (cloudgpu.local.provisioning, cloudgpu.local.up_flow):
+        monkeypatch.setattr(_mod, "_run_provision", run_provision)
+    for _mod in (cloudgpu.local.provisioning, cloudgpu.local.up_flow):
+        monkeypatch.setattr(_mod, "_restart_services", lambda *a, **k: None)
+    monkeypatch.setattr(cloudgpu.cli._host, "_record_launch_info", lambda *a, **k: {})
     return b
 
 

@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import cloudgpu.local.ssh
+import cloudgpu.cli._connect
+import cloudgpu.cli._host
+import cloudgpu.cli._lock
+import cloudgpu.local.status_view
 import json
 
 import pytest
@@ -34,7 +39,8 @@ def _repo(tmp_path, monkeypatch, *, profiles_apps: dict[str, str], provisioned: 
 @pytest.fixture(autouse=True)
 def _fake_target(monkeypatch):
     # forward needs a resolved host; skip the real "is it running" check.
-    monkeypatch.setattr(cli, "_resolve_target",
+    for _mod in (cloudgpu.cli._connect, cloudgpu.cli._lock, cloudgpu.cli._host, cloudgpu.local.status_view):
+        monkeypatch.setattr(_mod, "_resolve_target",
                         lambda host=None, config_name=None: ("ubuntu@1.2.3.4", "/lambda/nfs/p"))
 
 
@@ -47,7 +53,7 @@ def _capture_ssh(monkeypatch):
             raise KeyboardInterrupt  # a held tunnel reconnects until Ctrl-C: end it there
         return 0
 
-    monkeypatch.setattr(cli.ssh, "ssh_interactive", fake)
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_interactive", fake)
     return captured
 
 

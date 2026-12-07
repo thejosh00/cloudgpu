@@ -6,6 +6,9 @@ that omits the key still loads with 0, so existing configs behave as before.
 
 from __future__ import annotations
 
+import cloudgpu.local.ssh
+import cloudgpu.local.sync
+import cloudgpu.local.provisioning
 import tomllib
 
 from click.testing import CliRunner
@@ -59,12 +62,12 @@ def test_config_without_the_key_still_loads_with_no_cap(tmp_path):
 
 def test_scaffolded_config_arms_the_guard_with_the_cap(tmp_path, monkeypatch):
     monkeypatch.setenv("LAMBDA_API_KEY", "secret_abc")
-    monkeypatch.setattr(cli.sync, "copy_file", lambda *a, **k: None)
+    monkeypatch.setattr(cloudgpu.local.sync, "copy_file", lambda *a, **k: None)
     commands = []
-    monkeypatch.setattr(cli.ssh, "ssh_run",
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_run",
                         lambda host, command, **k: commands.append(command) or ssh.SSHResult(0, "", ""))
     cfg = configs.load_config(_scaffold(tmp_path))
-    deadline = cli._configure_auto_terminate(cfg, "ubuntu@h", "i-123", "/lambda/nfs/p")
+    deadline = cloudgpu.local.provisioning._configure_auto_terminate(cfg, "ubuntu@h", "i-123", "/lambda/nfs/p")
     assert deadline is not None
     hours = f"--hours {configs.DEFAULT_AUTO_TERMINATE_HOURS:g}"
     assert any("autoterminate" in c and hours in c for c in commands), commands

@@ -7,6 +7,10 @@ remote `status` with it, and FAKE_SHIM_RECOVER_EXIT is the remote `recover`'s ex
 
 from __future__ import annotations
 
+import cloudgpu.local.ssh
+import cloudgpu.local.sync
+import cloudgpu.local.provisioning
+import cloudgpu.local.up_flow
 import json
 
 from click.testing import CliRunner
@@ -113,12 +117,14 @@ def test_provision_still_recovers_before_installing(tmp_path, tmp_config_dir, mo
     def ssh_run(host, command, **kwargs):
         commands.append(command)
         out = json.dumps({"apps": RECORDED}) if command.endswith(" status") else ""
-        return cli.ssh.SSHResult(0, out, "")
+        return cloudgpu.local.ssh.SSHResult(0, out, "")
 
-    monkeypatch.setattr(cli.sync, "sync_remote", lambda *a, **k: None)
-    monkeypatch.setattr(cli.ssh, "ssh_run", ssh_run)
-    monkeypatch.setattr(cli, "_run_provision", lambda *a, **k: True)
-    monkeypatch.setattr(cli, "_restart_services", lambda *a, **k: None)
+    monkeypatch.setattr(cloudgpu.local.sync, "sync_remote", lambda *a, **k: None)
+    monkeypatch.setattr(cloudgpu.local.ssh, "ssh_run", ssh_run)
+    for _mod in (cloudgpu.local.provisioning, cloudgpu.local.up_flow):
+        monkeypatch.setattr(_mod, "_run_provision", lambda *a, **k: True)
+    for _mod in (cloudgpu.local.provisioning, cloudgpu.local.up_flow):
+        monkeypatch.setattr(_mod, "_restart_services", lambda *a, **k: None)
 
     r = CliRunner().invoke(cli.provision, ["-C", "c", "-P", "gen"])
     assert r.exit_code == 0, r.output

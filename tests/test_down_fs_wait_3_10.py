@@ -3,6 +3,7 @@ says plainly what to do when the wait still runs out. Lambda and the clock are f
 
 from __future__ import annotations
 
+import cloudgpu.local.down_flow
 import pytest
 from click.testing import CliRunner
 
@@ -82,7 +83,7 @@ def test_an_instance_that_never_goes_stops_at_the_bound_and_keeps_the_filesystem
     assert result.exit_code != 0
     assert deleted == []
     waited = clock.now - start
-    assert cli.FILESYSTEM_WAIT_SECONDS <= waited <= cli.FILESYSTEM_WAIT_SECONDS + 60
+    assert cloudgpu.local.down_flow.FILESYSTEM_WAIT_SECONDS <= waited <= cloudgpu.local.down_flow.FILESYSTEM_WAIT_SECONDS + 60
     out = " ".join(result.output.split())
     assert "'cloudgpu down -C myconf --delete-filesystem'" in out
     assert "NOT deleted" in out and "still billing" in out
@@ -91,7 +92,7 @@ def test_an_instance_that_never_goes_stops_at_the_bound_and_keeps_the_filesystem
 
 def test_the_bound_is_long_enough_for_what_lambda_was_seen_to_take():
     """Catches: the bound drifting back under the ~5m15s seen in session v3."""
-    assert cli.FILESYSTEM_WAIT_SECONDS >= 10 * 60
+    assert cloudgpu.local.down_flow.FILESYSTEM_WAIT_SECONDS >= 10 * 60
 
 
 def test_a_long_wait_prints_progress_with_the_elapsed_time(tmp_path, monkeypatch):

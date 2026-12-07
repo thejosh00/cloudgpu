@@ -10,6 +10,11 @@ step if the code keeps it out. It does apply sudo's default umask of 022.
 
 from __future__ import annotations
 
+import cloudgpu.local.configs
+import cloudgpu.local.ssh
+import cloudgpu.local.sync
+import cloudgpu.local.provisioning
+import cloudgpu.local.up_flow
 import os
 import shutil
 import stat
@@ -413,12 +418,12 @@ class TestProvisioningPath:
         d.mkdir()
         (d / "cloudgpu.toml").write_text('gpu = ["gh200"]\nssh_key = "mini"\n')
         (d / "provision.py").write_text("print('hi')\n")
-        monkeypatch.setattr(cli.sync, "copy_dir", lambda *a, **k: None)
+        monkeypatch.setattr(cloudgpu.local.sync, "copy_dir", lambda *a, **k: None)
         captured = {}
-        monkeypatch.setattr(cli.ssh, "ssh_run",
+        monkeypatch.setattr(cloudgpu.local.ssh, "ssh_run",
                             lambda host, command, **k: captured.update(command=command)
                             or ssh.SSHResult(0, "", ""))
-        cli._run_provision(profiles.load_profile(d), "ubuntu@h", "/lambda/nfs/p")
+        cloudgpu.local.provisioning._run_provision(profiles.load_profile(d), "ubuntu@h", "/lambda/nfs/p")
         assert "CLOUDGPU_RUN_AS_APP=/lambda/nfs/p/cloudgpu/remote/run_as_app.py " in captured["command"]
 
     def test_helper_is_in_the_directory_that_gets_synced(self):
@@ -430,13 +435,15 @@ class TestProvisioningPath:
     def test_apps_are_ensured_before_any_provisioning(self, monkeypatch):
         # Installing or recovering an app is what creates cloudgpu-app, on `up` and `provision`.
         order = []
-        monkeypatch.setattr(cli, "_ensure_apps", lambda *a: order.append("ensure apps"))
-        monkeypatch.setattr(cli, "_run_provision", lambda *a: order.append("provision"))
-        monkeypatch.setattr(cli, "_restart_services", lambda *a: None)
-        monkeypatch.setattr(cli.configs, "save_state", lambda *a: None)
+        monkeypatch.setattr(cloudgpu.local.provisioning, "_ensure_apps", lambda *a: order.append("ensure apps"))
+        for _mod in (cloudgpu.local.provisioning, cloudgpu.local.up_flow):
+            monkeypatch.setattr(_mod, "_run_provision", lambda *a: order.append("provision"))
+        for _mod in (cloudgpu.local.provisioning, cloudgpu.local.up_flow):
+            monkeypatch.setattr(_mod, "_restart_services", lambda *a: None)
+        monkeypatch.setattr(cloudgpu.local.configs, "save_state", lambda *a: None)
         # As load_profile gives it: the state records each profile by its folder ("dir").
         lora = {"name": "lora", "apps": ["ai-toolkit"], "dir": profiles.profile_dir("lora")}
-        cli._provision_profiles("c", {}, "ubuntu@h", "/p", [lora])
+        cloudgpu.local.provisioning._provision_profiles("c", {}, "ubuntu@h", "/p", [lora])
         assert order == ["ensure apps", "provision"]
 
 

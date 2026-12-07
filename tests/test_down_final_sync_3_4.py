@@ -7,6 +7,10 @@ tests/test_cli_down.py does. Every Lambda and ssh call is recorded in one list s
 
 from __future__ import annotations
 
+import click as _click_mod
+import time as _time_mod
+import cloudgpu.local.down_flow
+import cloudgpu.local.targets
 import subprocess
 
 import pytest
@@ -62,7 +66,7 @@ def _fakes(monkeypatch, *, status="active", ssh_result=None, ssh_raises=None, in
     monkeypatch.setattr(lambda_api, "list_filesystems", lambda: [{"name": "prof", "id": "fs-1"}])
     monkeypatch.setattr(lambda_api, "delete_filesystem", lambda fid: calls.append(("delete_filesystem", fid)))
     monkeypatch.setattr(ssh, "ssh_run", ssh_run)
-    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    monkeypatch.setattr(_time_mod, "sleep", lambda s: None)
     return calls
 
 
@@ -97,20 +101,20 @@ def test_final_sync_runs_once_before_terminate_and_after_confirmation(tmp_path, 
     _repo(tmp_path, monkeypatch)
     calls = _fakes(monkeypatch)
     seen_at_confirm = []
-    real_confirm = cli.click.confirm
+    real_confirm = _click_mod.confirm
 
     def confirm(text, **kw):
         seen_at_confirm.append(list(_kinds(calls)))
         return real_confirm(text, **kw)
 
-    monkeypatch.setattr(cli.click, "confirm", confirm)
+    monkeypatch.setattr(_click_mod, "confirm", confirm)
     result = CliRunner().invoke(cli.down, ["-C", "c"], input="y\n")
     assert result.exit_code == 0, result.output
     assert seen_at_confirm == [[]]  # nothing synced or terminated before the question
     assert _kinds(calls) == ["ssh", "terminate"]
     ssh_call = next(c for c in calls if c[0] == "ssh")
     assert ssh_call[1] == "ubuntu@1.2.3.4"
-    assert ssh_call[2] == cli._remote_cmd("/lambda/nfs/prof", "datasync", ["final"])
+    assert ssh_call[2] == cloudgpu.local.targets._remote_cmd("/lambda/nfs/prof", "datasync", ["final"])
     out = _flat(result)
     assert "Final sync to b2:bkt" in out
     assert "Final sync finished at 2026-11-26T20:00:00Z" in out
@@ -128,14 +132,14 @@ def test_declining_the_confirmation_does_nothing(tmp_path, monkeypatch):
 
 
 def test_ssh_wait_covers_the_instance_wait_twice():
-    assert cli.FINAL_SYNC_SSH_TIMEOUT > 2 * datasync_setup.FINAL_WAIT_SECONDS
+    assert cloudgpu.local.down_flow.FINAL_SYNC_SSH_TIMEOUT > 2 * datasync_setup.FINAL_WAIT_SECONDS
 
 
 def test_ssh_wait_passed_to_ssh(tmp_path, monkeypatch):
     _repo(tmp_path, monkeypatch)
     calls = _fakes(monkeypatch)
     CliRunner().invoke(cli.down, ["-y", "-C", "c"])
-    assert next(c for c in calls if c[0] == "ssh")[3] == cli.FINAL_SYNC_SSH_TIMEOUT
+    assert next(c for c in calls if c[0] == "ssh")[3] == cloudgpu.local.down_flow.FINAL_SYNC_SSH_TIMEOUT
 
 
 FAILURES = {

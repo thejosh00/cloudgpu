@@ -8,6 +8,15 @@ started. The overdue case fakes `liveness.read_instance` with an active instance
 
 from __future__ import annotations
 
+import cloudgpu.local.liveness
+import cloudgpu.local.sync
+import cloudgpu.cli._connect
+import cloudgpu.cli._host
+import cloudgpu.cli._lock
+import cloudgpu.local.provisioning
+import cloudgpu.local.status_view
+import cloudgpu.local.sync_steps
+import cloudgpu.local.targets
 import json
 import subprocess
 import time
@@ -61,14 +70,16 @@ def _status(tmp_path, monkeypatch, run, *, overdue=False):
     state = {"host": HOST, "persistent_dir": PDIR, "provisioned_profiles": ["gone-by-name"]}
     if overdue:
         state.update(instance_id="old-1", auto_terminate_at=int(time.time() - 3 * 3600))
-        monkeypatch.setattr(cli.liveness, "read_instance", lambda i: liveness.Answer(
+        monkeypatch.setattr(cloudgpu.local.liveness, "read_instance", lambda i: liveness.Answer(
             liveness.Kind.ALIVE, {"id": i, "status": "active"}))
     (repo / "configs" / "c.state.json").write_text(json.dumps(state))
     monkeypatch.chdir(repo)
-    monkeypatch.setattr(cli, "_resolve_target", lambda host=None, config_name=None: (HOST, PDIR))
-    monkeypatch.setattr(cli.sync.subprocess, "run", run)
+    for _mod in (cloudgpu.cli._connect, cloudgpu.cli._lock, cloudgpu.cli._host, cloudgpu.local.status_view):
+        monkeypatch.setattr(_mod, "_resolve_target", lambda host=None, config_name=None: (HOST, PDIR))
+    monkeypatch.setattr(cloudgpu.local.sync.subprocess, "run", run)
     remote = []
-    monkeypatch.setattr(cli, "_remote_run", lambda *a, **k: remote.append(a) or "{}")
+    for _mod in (cloudgpu.cli._lock, cloudgpu.local.targets, cloudgpu.local.status_view, cloudgpu.local.provisioning, cloudgpu.local.sync_steps):
+        monkeypatch.setattr(_mod, "_remote_run", lambda *a, **k: remote.append(a) or "{}")
     r = CliRunner().invoke(cli.status, ["-C", "c"])
     return r, remote
 
