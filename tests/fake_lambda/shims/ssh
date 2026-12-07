@@ -103,6 +103,16 @@ if fail_on and fail_on in command:
             time.sleep(60)
         sys.exit(int(os.environ.get("FAKE_SHIM_FAIL_EXIT") or 1))
 
+# FAKE_SHIM_SSH_DOWN_TRIES: sshd isn't answering yet. The first N `echo ok` tests this run fail as an
+# unreachable host does (exit 255); "always" fails every one.
+down = os.environ.get("FAKE_SHIM_SSH_DOWN_TRIES")
+if down and command == "echo ok":
+    with open(os.environ["FAKE_SHIM_LOG"]) as log:
+        tries = sum(1 for line in log if json.loads(line).get("command") == "echo ok")  # this one included
+    if down == "always" or tries <= int(down):
+        print(f"ssh: connect to host {host} port 22: Connection refused", file=sys.stderr)
+        sys.exit(255)
+
 filesystem = os.environ["FAKE_SHIM_FILESYSTEM"]
 detection = {"persistent_dir": f"/lambda/nfs/{filesystem}", "gpu": {"available": False}}
 if command == "echo ok":

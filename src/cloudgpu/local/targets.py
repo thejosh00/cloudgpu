@@ -137,6 +137,47 @@ def _pick_persistent_dir(mounts: list[str], filesystem: str) -> str:
     sys.exit(1)
 
 
+# How long `up` keeps trying ssh before giving up (item 2.2-fix). Lambda reports an instance
+# `active` before its sshd accepts connections; on a real launch the first try failed and the same
+# host answered later. Five minutes covers a slow sshd start several times over, while a host
+# that is truly unreachable (wrong key, firewall, gone) still fails within one coffee break.
+SSH_WAIT_SECONDS = 300
+# The pause between tries: short, so `up` goes on soon after sshd starts answering. Each try
+# itself can take up to ssh.ssh_test's 15 s timeout.
+SSH_RETRY_PAUSE = 5
+
+
+def _wait_for_ssh(host: str) -> None:
+    """Return once ssh to ``host`` answers; exit 1 if it hasn't within SSH_WAIT_SECONDS.
+
+    A host that answers the first try returns at once, with no pause. Every `up` path (launched,
+    reused, adopted) reaches this through _setup_host. A Ctrl-C during the wait stops `up` as it
+    does anywhere else in its steps (the KeyboardInterrupt is not caught here).
+    """
+    with console.status("Testing SSH connection..."):
+        if ssh.ssh_test(host):
+            return
+    pace = lambda_api.pace()
+    started = time.monotonic()
+    deadline = started + SSH_WAIT_SECONDS / pace
+    tries = 1
+    display.info(
+        f"SSH to {escape(host)} isn't answering yet (sshd may still be starting); "
+        f"waiting up to {SSH_WAIT_SECONDS // 60} minutes for it..."
+    )
+    with console.status(f"Waiting for ssh on {escape(host)}..."):
+        while time.monotonic() < deadline:
+            time.sleep(SSH_RETRY_PAUSE / pace)
+            tries += 1
+            if ssh.ssh_test(host):
+                return
+    waited = int(round((time.monotonic() - started) * pace))
+    took = f"{waited // 60}m{waited % 60:02d}s" if waited >= 60 else f"{waited}s"
+    display.error(f"Cannot connect to {escape(host)} via SSH after waiting {took} ({tries} tries).")
+    display.info("Make sure you can run: ssh " + host)
+    sys.exit(1)
+
+
 def _setup_host(host: str, filesystem: str) -> tuple[str, dict]:
     """SSH-test, detect the persistent dir, sync the remote tool, run full detection.
 
@@ -144,12 +185,8 @@ def _setup_host(host: str, filesystem: str) -> tuple[str, dict]:
     Returns (persistent_dir, detection). Exits the process with a clear message on SSH
     failure or a missing persistent directory. Used by `up`.
     """
-    # 1. Test SSH
-    with console.status("Testing SSH connection..."):
-        if not ssh.ssh_test(host):
-            display.error(f"Cannot connect to {host} via SSH.")
-            display.info("Make sure you can run: ssh " + host)
-            sys.exit(1)
+    # 1. Test SSH, waiting for sshd if the instance has only just turned active
+    _wait_for_ssh(host)
     display.success(f"SSH connection to {host} OK")
 
     # 2. List mounted filesystems (standalone one-liner, before the tool is synced)
