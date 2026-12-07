@@ -9,11 +9,11 @@ and the Lambda API fail the test if anything reaches them.
 
 from __future__ import annotations
 
+import cloudgpu.local.host_cmds
 import cloudgpu.local.lock_cmds
 import cloudgpu.local.forwarding
 import cloudgpu.local.lambda_api
 import subprocess as _subprocess_mod
-import cloudgpu.cli._host
 import cloudgpu.local.provisioning
 import cloudgpu.local.status_view
 import cloudgpu.local.sync_steps
@@ -84,7 +84,7 @@ class Box:
         self.reads: list[str] = []
         self.synced = 0
 
-        for _mod in (cloudgpu.cli._host, cloudgpu.local.forwarding, cloudgpu.local.lock_cmds, cloudgpu.local.status_view):
+        for _mod in (cloudgpu.local.forwarding, cloudgpu.local.host_cmds, cloudgpu.local.lock_cmds, cloudgpu.local.status_view):
             monkeypatch.setattr(_mod, "_resolve_target", self._resolve)
         monkeypatch.setattr(sync, "sync_remote", self._sync)
         for _mod in (cloudgpu.local.lock_cmds, cloudgpu.local.provisioning, cloudgpu.local.status_view, cloudgpu.local.sync_steps, cloudgpu.local.targets):

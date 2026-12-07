@@ -10,11 +10,11 @@ The profile under test lives outside any `profiles/` folder and is only ever giv
 
 from __future__ import annotations
 
+import cloudgpu.local.host_cmds
 import cloudgpu.local.lock_cmds
 import cloudgpu.local.forwarding
 import cloudgpu.local.ssh
 import cloudgpu.local.sync
-import cloudgpu.cli._host
 import cloudgpu.local.provisioning
 import cloudgpu.local.status_view
 import cloudgpu.local.sync_steps
@@ -243,7 +243,7 @@ def _forward_repo(tmp_path, monkeypatch, provisioned):
     (repo / "configs" / "c.state.json").write_text(json.dumps({
         "host": "ubuntu@1.2.3.4", "persistent_dir": "/lambda/nfs/p", "provisioned_profiles": provisioned}))
     monkeypatch.chdir(repo)
-    for _mod in (cloudgpu.cli._host, cloudgpu.local.forwarding, cloudgpu.local.lock_cmds, cloudgpu.local.status_view):
+    for _mod in (cloudgpu.local.forwarding, cloudgpu.local.host_cmds, cloudgpu.local.lock_cmds, cloudgpu.local.status_view):
         monkeypatch.setattr(_mod, "_resolve_target", lambda host=None, config_name=None: ("ubuntu@1.2.3.4", "/lambda/nfs/p"))
     captured = {}
 
@@ -332,7 +332,7 @@ def test_a_plain_names_state_file_loads_and_behaves_as_before(tmp_path, monkeypa
     assert all(p in request["paths"] for p in apps.APPS["ai-toolkit"].sync_paths), request
 
     monkeypatch.chdir(repo)
-    for _mod in (cloudgpu.cli._host, cloudgpu.local.forwarding, cloudgpu.local.lock_cmds, cloudgpu.local.status_view):
+    for _mod in (cloudgpu.local.forwarding, cloudgpu.local.host_cmds, cloudgpu.local.lock_cmds, cloudgpu.local.status_view):
         monkeypatch.setattr(_mod, "_resolve_target", lambda host=None, config_name=None: ("h", "/p"))
     cap = {}
     monkeypatch.setattr(cloudgpu.local.ssh, "ssh_interactive", lambda host, command=None, *, ssh_args=None: cap.update(a=ssh_args) or 0)

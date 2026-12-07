@@ -13,9 +13,9 @@ the CLI tests stub ssh/rsync in-process, and the `up` test uses the fake Lambda 
 
 from __future__ import annotations
 
+import cloudgpu.local.host_cmds
 import cloudgpu.local.ssh
 import cloudgpu.local.sync
-import cloudgpu.cli._host
 import cloudgpu.local.provisioning
 import cloudgpu.local.up_flow
 import json
@@ -232,7 +232,7 @@ def box(tmp_path, tmp_config_dir, monkeypatch):
         monkeypatch.setattr(_mod, "_run_provision", run_provision)
     for _mod in (cloudgpu.local.provisioning, cloudgpu.local.up_flow):
         monkeypatch.setattr(_mod, "_restart_services", lambda *a, **k: None)
-    monkeypatch.setattr(cloudgpu.cli._host, "_record_launch_info", lambda *a, **k: {})
+    monkeypatch.setattr(cloudgpu.local.host_cmds, "_record_launch_info", lambda *a, **k: {})
     return b
 
 

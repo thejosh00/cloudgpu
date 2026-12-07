@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import cloudgpu.local.host_cmds
 import cloudgpu.local.lock_cmds
 import cloudgpu.local.forwarding
 import cloudgpu.local.ssh
-import cloudgpu.cli._host
 import cloudgpu.local.status_view
 import json
 
@@ -39,7 +39,7 @@ def _repo(tmp_path, monkeypatch, *, profiles_apps: dict[str, str], provisioned: 
 @pytest.fixture(autouse=True)
 def _fake_target(monkeypatch):
     # forward needs a resolved host; skip the real "is it running" check.
-    for _mod in (cloudgpu.cli._host, cloudgpu.local.forwarding, cloudgpu.local.lock_cmds, cloudgpu.local.status_view):
+    for _mod in (cloudgpu.local.forwarding, cloudgpu.local.host_cmds, cloudgpu.local.lock_cmds, cloudgpu.local.status_view):
         monkeypatch.setattr(_mod, "_resolve_target",
                         lambda host=None, config_name=None: ("ubuntu@1.2.3.4", "/lambda/nfs/p"))
 
