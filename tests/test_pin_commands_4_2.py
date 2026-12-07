@@ -169,15 +169,15 @@ def test_pin_upgrade_uses_git_ls_remote_only(pins_file, upstream, monkeypatch):
 # status
 
 def _status(monkeypatch, apps: dict) -> str:
-    """`cloudgpu status HOST` over a canned remote answer, rendered with a wide console."""
+    """`cloudgpu status -C c` over a canned remote answer, rendered with a wide console."""
     for _mod in (cloudgpu.local.forwarding, cloudgpu.local.host_cmds, cloudgpu.local.lock_cmds, cloudgpu.local.status_view):
-        monkeypatch.setattr(_mod, "_resolve_target", lambda h, c: ("ubuntu@1.2.3.4", "/lambda/nfs/x"))
+        monkeypatch.setattr(_mod, "_resolve_target", lambda c: ("ubuntu@1.2.3.4", "/lambda/nfs/x"))
     monkeypatch.setattr(sync, "sync_remote", lambda *a, **k: None)
     for _mod in (cloudgpu.local.lock_cmds, cloudgpu.local.provisioning, cloudgpu.local.status_view, cloudgpu.local.sync_steps, cloudgpu.local.targets):
         monkeypatch.setattr(_mod, "_remote_run",
                         lambda *a, **k: json.dumps({"detection": {}, "apps": apps}))
     monkeypatch.setattr(display, "console", Console(width=200, force_terminal=False))
-    result = CliRunner().invoke(cli.cli, ["status", "ubuntu@1.2.3.4"])
+    result = CliRunner().invoke(cli.cli, ["status", "-C", "c"])
     assert result.exit_code == 0, result.output
     return result.output
 

@@ -20,7 +20,7 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10
 
 # Subcommand paths a local step may run (M1). Everything else is refused at parse time.
 ALLOWED_LOCAL = {
-    ("up",), ("status",), ("autoterminate",), ("install",), ("recover",), ("provision",),
+    ("up",), ("status",), ("autoterminate",), ("install",), ("provision",),
     ("capacity", "report"),
     ("lambda", "instances"), ("lambda", "filesystems"), ("lambda", "instance-types"),
 }

@@ -22,7 +22,7 @@ import pytest
 from click.testing import CliRunner
 
 from cloudgpu import cli
-from cloudgpu.local import config, ssh, sync
+from cloudgpu.local import ssh, sync
 try:
     from cloudgpu.remote import instance
 except ImportError:  # base code, before the guard existed: let each test fail on its own
@@ -79,7 +79,7 @@ def test_refuses_without_marker_and_runs_nothing(cls, method, state, commands, n
     with pytest.raises(instance.NotOnInstance) as e:
         getattr(installer, method)()
     assert no_marker in str(e.value)
-    assert "cloudgpu setup" in str(e.value)
+    assert "cloudgpu up -C" in str(e.value)
     assert commands == []
     assert not os.path.exists(installer.app_dir)
     assert not os.path.exists(state.apps_dir)
@@ -168,7 +168,7 @@ def test_remote_module_as_process_refuses(tmp_path):
 # --- the local side writes the marker before any installer runs ------------------------------
 
 @pytest.fixture
-def wire(monkeypatch, tmp_config_dir):
+def wire(monkeypatch, tmp_config_dir, tmp_path):
     """Fake the SSH layer and rsync; record everything sent, in order."""
     events: list[str] = []
 
@@ -186,7 +186,12 @@ def wire(monkeypatch, tmp_config_dir):
         return ssh.SSHResult(0, json.dumps({}), "")
 
     monkeypatch.setattr(cloudgpu.local.ssh, "ssh_run", fake_ssh_run)
-    config.save_host("ubuntu@1.2.3.4", "/lambda/nfs/fs")
+    repo = tmp_path / "repo"
+    (repo / "configs").mkdir(parents=True)
+    (repo / "configs" / "box.toml").write_text('gpu = ["gh200"]\nssh_key = "mini"\nfilesystem = "fs"\n')
+    (repo / "configs" / "box.state.json").write_text(
+        json.dumps({"host": "ubuntu@1.2.3.4", "persistent_dir": "/lambda/nfs/fs"}))
+    monkeypatch.chdir(repo)
     return events
 
 
@@ -218,8 +223,7 @@ def test_setup_host_writes_marker_before_remote_tool(wire):
     assert _marker_index(wire) < _remote_index(wire, "detect")
 
 
-@pytest.mark.parametrize("args,sub", [(["install", "ubuntu@1.2.3.4", "--app", "comfyui"], "install"),
-                                      (["recover", "ubuntu@1.2.3.4"], "recover")])
+@pytest.mark.parametrize("args,sub", [(["install", "-C", "box", "--app", "comfyui"], "install")])
 def test_cli_writes_marker_before_installer(wire, args, sub):
     result = CliRunner().invoke(cli.cli, args)
     assert result.exit_code == 0, result.output

@@ -117,7 +117,6 @@ def test_explicit_host_is_kept(tmp_path, monkeypatch):
             return 255
         return KeyboardInterrupt
 
-    monkeypatch.setattr(cloudgpu.local.config, "get_persistent_dir", lambda: "/lambda/nfs/p")
     calls = _ssh(monkeypatch, clock, results)
     r = CliRunner().invoke(cli.forward, ["-H", "ubuntu@9.9.9.9", "-C", "c", "-p", "8188"])
     assert r.exit_code == 130, r.output

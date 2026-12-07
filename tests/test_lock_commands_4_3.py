@@ -95,7 +95,7 @@ class Box:
         monkeypatch.setattr(display, "error_console", Console(stderr=True, width=300, force_terminal=False))
         self.config = None
 
-    def _resolve(self, host, config_name):
+    def _resolve(self, config_name):
         self.config = config_name
         return HOST, str(self.fs)
 

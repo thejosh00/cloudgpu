@@ -41,7 +41,7 @@ def _fake_target(monkeypatch):
     # forward needs a resolved host; skip the real "is it running" check.
     for _mod in (cloudgpu.local.forwarding, cloudgpu.local.host_cmds, cloudgpu.local.lock_cmds, cloudgpu.local.status_view):
         monkeypatch.setattr(_mod, "_resolve_target",
-                        lambda host=None, config_name=None: ("ubuntu@1.2.3.4", "/lambda/nfs/p"))
+                        lambda config_name=None: ("ubuntu@1.2.3.4", "/lambda/nfs/p"))
 
 
 def _capture_ssh(monkeypatch):

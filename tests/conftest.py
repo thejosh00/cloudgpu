@@ -24,7 +24,6 @@ def tmp_config_dir(tmp_path, monkeypatch):
     config_dir = tmp_path / "config"
     config_dir.mkdir()
     monkeypatch.setattr("cloudgpu.local.config.CONFIG_DIR", config_dir)
-    monkeypatch.setattr("cloudgpu.local.config.CONFIG_FILE", config_dir / "config.json")
     return config_dir
 
 

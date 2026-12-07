@@ -17,19 +17,16 @@ from cloudgpu.local.targets import SSH_CONNECT_FAILED, _load_state, _overdue_for
 console = Console()
 
 
-def _status(host: str | None, config_name: str | None, *, as_json: bool) -> None:
-    explicit_host = host
-    host, persistent_dir = _resolve_target(host, config_name)
-    doc: dict = {"config": config_name if not explicit_host else None, "host": host,
+def _status(config_name: str | None, *, as_json: bool) -> None:
+    host, persistent_dir = _resolve_target(config_name)
+    doc: dict = {"config": config_name, "host": host,
                  "persistent_dir": persistent_dir, "reachable": False, "detection": None, "apps": None,
                  "sync": None, "overdue": False, "auto_terminate_at": None, "unloadable_profiles": []}
     # Before the ssh, so it is said even if the instance can't be reached.
-    overdue = False
-    if config_name and not explicit_host:
-        state = _load_state(config_name)
-        overdue = bool(_report_overdue(config_name, state))
-        _recorded_profiles(state, warn=True, unloadable=doc["unloadable_profiles"])
-        doc.update(overdue=overdue, auto_terminate_at=_utc_iso(state.get("auto_terminate_at")))
+    state = _load_state(config_name)
+    overdue = bool(_report_overdue(config_name, state))
+    _recorded_profiles(state, warn=True, unloadable=doc["unloadable_profiles"])
+    doc.update(overdue=overdue, auto_terminate_at=_utc_iso(state.get("auto_terminate_at")))
 
     try:
         with console.status("Syncing remote tool..."):

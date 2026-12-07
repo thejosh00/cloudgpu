@@ -11,22 +11,20 @@ from cloudgpu.cli._group import cli
 
 
 @cli.command(name="ssh", context_settings={"ignore_unknown_options": True})
-@click.option("--host", "-H", default=None, help="SSH host (uses saved host if omitted)")
 @click.option("--config", "-C", "config_name", default=None, help="Config name (resolves the instance to act on)")
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
-def ssh_cmd(host: str | None, config_name: str | None, command: tuple[str, ...]) -> None:
+def ssh_cmd(config_name: str | None, command: tuple[str, ...]) -> None:
     """Open SSH to instance, optionally running a command.
 
     Examples:
         cloudgpu ssh -C qwen-image
         cloudgpu ssh -C qwen-image -- comfyui
-        cloudgpu ssh -H my-host -- nvidia-smi
     """
-    return run_ssh_cmd(host=host, config_name=config_name, command=command)
+    return run_ssh_cmd(config_name=config_name, command=command)
 
 
 @cli.command(name="forward")
-@click.option("--host", "-H", default=None, help="SSH host (bypasses the config; requires --port)")
+@click.option("--host", "-H", default=None, help="SSH host (bypasses the config's instance; needs --port or -C for the ports; not with --run)")
 @click.option("--port", "-p", "port", default=None, type=int, help="Forward a specific remote port (default: the config's app ports)")
 @click.option("--local-port", "local_port", default=None, type=int, help="Local port (single-port mode; defaults to --port)")
 @click.option(
@@ -58,6 +56,7 @@ def forward(
         cloudgpu forward -C qwen-image      # forward the config's app ports
         cloudgpu forward -C qwen-image -p 8888
         cloudgpu forward -C qwen-image --run nvidia-smi
+        cloudgpu forward -H ubuntu@1.2.3.4 -p 8188   # any host, one port, no config
     """
     return run_forward(host=host, port=port, local_port=local_port, run_cmd=run_cmd, config_name=config_name, no_reconnect=no_reconnect)
 

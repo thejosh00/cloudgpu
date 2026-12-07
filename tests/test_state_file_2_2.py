@@ -191,7 +191,6 @@ COMMANDS = {
     "forward -C": ["forward", "-C", "box"],
     "forward -C -p": ["forward", "-C", "box", "-p", "8188"],
     "install -C": ["install", "-C", "box", "--app", "comfyui"],
-    "recover -C": ["recover", "-C", "box"],
     "ssh -C": ["ssh", "-C", "box"],
 }
 

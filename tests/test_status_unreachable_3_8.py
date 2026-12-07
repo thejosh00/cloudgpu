@@ -75,7 +75,7 @@ def _status(tmp_path, monkeypatch, run, *, overdue=False):
     (repo / "configs" / "c.state.json").write_text(json.dumps(state))
     monkeypatch.chdir(repo)
     for _mod in (cloudgpu.local.forwarding, cloudgpu.local.host_cmds, cloudgpu.local.lock_cmds, cloudgpu.local.status_view):
-        monkeypatch.setattr(_mod, "_resolve_target", lambda host=None, config_name=None: (HOST, PDIR))
+        monkeypatch.setattr(_mod, "_resolve_target", lambda config_name=None: (HOST, PDIR))
     monkeypatch.setattr(cloudgpu.local.sync.subprocess, "run", run)
     remote = []
     for _mod in (cloudgpu.local.lock_cmds, cloudgpu.local.provisioning, cloudgpu.local.status_view, cloudgpu.local.sync_steps, cloudgpu.local.targets):

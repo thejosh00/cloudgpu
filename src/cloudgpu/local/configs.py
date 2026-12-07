@@ -10,7 +10,7 @@ can name them (``profiles = [...]``), and every ``cloudgpu up`` then provisions 
   configs/<name>.state.json   — tool-written runtime state (which instance is up); gitignored.
 
 Note the distinction from ``config.py`` (singular): that module is the global
-``~/.config/cloudgpu`` app cache (single-host setup, secrets dir). This module
+``~/.config/cloudgpu`` directory (app cache, secrets) and ``ConfigError``. This module
 (``configs.py``, plural) is the per-machine hardware configs under the repo's
 ``configs/`` folder.
 """

@@ -44,8 +44,8 @@ def _hold_tunnel(
     sys.exit(tunnel.hold(resolve, args))
 
 
-def run_ssh_cmd(host: str | None, config_name: str | None, command: tuple[str, ...]) -> None:
-    host, persistent_dir = _resolve_target(host, config_name)
+def run_ssh_cmd(config_name: str | None, command: tuple[str, ...]) -> None:
+    host, persistent_dir = _resolve_target(config_name)
 
     cmd = None
     if command:
@@ -62,7 +62,17 @@ def run_forward(
     config_name: str | None, no_reconnect: bool,
 ) -> None:
     explicit_host = host
-    host, persistent_dir = _resolve_target(host, config_name)
+    if host:
+        # A bare host carries no persistent dir: it can forward ports, not run the instance's tools.
+        if run_cmd:
+            raise click.UsageError("--run needs -C <config>, not --host (it runs from the instance's "
+                                   "persistent dir); run 'cloudgpu ls' to see your configs.")
+        if port is None and not config_name:
+            raise click.UsageError("With --host, pass --port <n>, or -C <config> for the config's app ports "
+                                   "(run 'cloudgpu ls' to see your configs).")
+        persistent_dir = None
+    else:
+        host, persistent_dir = _resolve_target(config_name)
 
     # Single-port mode: explicit --port, or --run (a command needs one port).
     if port is not None or run_cmd:

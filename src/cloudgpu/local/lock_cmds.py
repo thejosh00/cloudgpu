@@ -51,7 +51,7 @@ def run_lock_pull(config_name: str, app: str) -> None:
         locks.wanted_pins(app)  # an unknown app or unreadable pins stop before any ssh
     except locks.LockError as e:
         _lock_fail(e)
-    host, persistent_dir = _resolve_target(None, config_name)
+    host, persistent_dir = _resolve_target(config_name)
     try:
         with console.status("Syncing remote tool..."):
             sync.sync_remote(host, persistent_dir)

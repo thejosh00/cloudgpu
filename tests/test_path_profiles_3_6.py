@@ -244,7 +244,7 @@ def _forward_repo(tmp_path, monkeypatch, provisioned):
         "host": "ubuntu@1.2.3.4", "persistent_dir": "/lambda/nfs/p", "provisioned_profiles": provisioned}))
     monkeypatch.chdir(repo)
     for _mod in (cloudgpu.local.forwarding, cloudgpu.local.host_cmds, cloudgpu.local.lock_cmds, cloudgpu.local.status_view):
-        monkeypatch.setattr(_mod, "_resolve_target", lambda host=None, config_name=None: ("ubuntu@1.2.3.4", "/lambda/nfs/p"))
+        monkeypatch.setattr(_mod, "_resolve_target", lambda config_name=None: ("ubuntu@1.2.3.4", "/lambda/nfs/p"))
     captured = {}
 
     def fake(host, command=None, *, ssh_args=None):
@@ -333,7 +333,7 @@ def test_a_plain_names_state_file_loads_and_behaves_as_before(tmp_path, monkeypa
 
     monkeypatch.chdir(repo)
     for _mod in (cloudgpu.local.forwarding, cloudgpu.local.host_cmds, cloudgpu.local.lock_cmds, cloudgpu.local.status_view):
-        monkeypatch.setattr(_mod, "_resolve_target", lambda host=None, config_name=None: ("h", "/p"))
+        monkeypatch.setattr(_mod, "_resolve_target", lambda config_name=None: ("h", "/p"))
     cap = {}
     monkeypatch.setattr(cloudgpu.local.ssh, "ssh_interactive", lambda host, command=None, *, ssh_args=None: cap.update(a=ssh_args) or 0)
     r = CliRunner().invoke(cli.forward, ["-C", "box", "--no-reconnect"])  # one ssh, its exit code (8.3)

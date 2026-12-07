@@ -96,109 +96,53 @@ def _report_overdue(config_name: str, state: dict) -> bool:
     return True
 
 
-def _resolve_target(host: str | None = None, config_name: str | None = None) -> tuple[str, str]:
-    """Resolve the (host, persistent_dir) to operate on.
+NO_CONFIG = "No config given. Pass -C <config> (run 'cloudgpu ls' to see your configs)."
 
-    Precedence:
-      1. An explicit ``host`` argument/flag (persistent_dir from config.json).
-      2. A config (``--config``) — uses its configs/<name>.state.json.
-      3. The global single-host config saved by ``cloudgpu setup``.
+
+def _resolve_target(config_name: str | None) -> tuple[str, str]:
+    """Resolve the (host, persistent_dir) of the config's instance, from its configs/<name>.state.json.
+
+    Every command acts on a config: with none given this stops with a usage error naming -C.
     """
-    if not host and config_name:
-        try:
-            configs.find_config(config_name)  # validate it exists
-        except config.ConfigError as e:
-            raise click.UsageError(str(e)) from e
-        state = _load_state(config_name)
-        if state.get("host") and state.get("persistent_dir"):
-            return state["host"], state["persistent_dir"]
-        if state.get("instance_id") and not state.get("host"):
-            raise click.UsageError(
-                f"Config '{config_name}' tracks instance {state['instance_id']}, which isn't set up yet "
-                "(it may still be booting, and is billed while it runs). Run "
-                f"'cloudgpu up -C {config_name}' to finish, or 'cloudgpu down -C {config_name}' to terminate it."
-            )
-        raise click.UsageError(
-            f"Config '{config_name}' has no running instance yet. Run 'cloudgpu up --config {config_name}' first."
-        )
+    if not config_name:
+        raise click.UsageError(NO_CONFIG)
     try:
-        host = config.get_host(host)
-        persistent_dir = config.get_persistent_dir()
+        configs.find_config(config_name)  # validate it exists
     except config.ConfigError as e:
         raise click.UsageError(str(e)) from e
-    return host, persistent_dir
-
-
-def _record_launch_info(host: str, persistent_dir: str) -> dict:
-    """Save how to recover this deployment, enriching via the Lambda API if possible.
-
-    The filesystem (tail of persistent_dir) is always recorded. region,
-    instance_type, and ssh_key are best-effort: they need LAMBDA_API_KEY and the
-    instance to be findable, so any API failure is swallowed silently.
-    """
-    filesystem = persistent_dir.rstrip("/").split("/")[-1]
-    instance_type = region = ssh_key = None
-    try:
-        ip = host.split("@")[-1]
-        for inst in lambda_api.list_instances():
-            if inst.get("ip") == ip:
-                instance_type = (inst.get("instance_type") or {}).get("name")
-                region = (inst.get("region") or {}).get("name")
-                names = inst.get("ssh_key_names") or []
-                ssh_key = names[0] if names else None
-                break
-        if region is None:  # instance not matched; derive region from the filesystem
-            for fs in lambda_api.list_filesystems():
-                if fs.get("name") == filesystem:
-                    r = fs.get("region") or {}
-                    region = r.get("name") if isinstance(r, dict) else r
-                    break
-    except Exception:
-        pass  # best-effort enrichment: still record the filesystem below
-
-    config.save_launch_info(
-        filesystem, instance_type=instance_type, ssh_key=ssh_key, region=region
+    state = _load_state(config_name)
+    if state.get("host") and state.get("persistent_dir"):
+        return state["host"], state["persistent_dir"]
+    if state.get("instance_id") and not state.get("host"):
+        raise click.UsageError(
+            f"Config '{config_name}' tracks instance {state['instance_id']}, which isn't set up yet "
+            "(it may still be booting, and is billed while it runs). Run "
+            f"'cloudgpu up -C {config_name}' to finish, or 'cloudgpu down -C {config_name}' to terminate it."
+        )
+    raise click.UsageError(
+        f"Config '{config_name}' has no running instance yet. Run 'cloudgpu up --config {config_name}' first."
     )
-    return {
-        "filesystem": filesystem,
-        "instance_type": instance_type,
-        "region": region,
-        "ssh_key": ssh_key,
-    }
 
 
-def _pick_persistent_dir(mounts: list[str], filesystem: str | None) -> str:
-    """Choose the persistent dir from the filesystems mounted under /lambda/nfs.
+def _pick_persistent_dir(mounts: list[str], filesystem: str) -> str:
+    """The persistent dir: the mount, under /lambda/nfs, of the config's filesystem.
 
-    With ``filesystem`` (the profile flow) the matching mount is required — installing
-    onto any other filesystem would silently strand the profile's data. Without it (the
-    manual ``setup`` flow) a single mount is unambiguous; anything else needs
-    --filesystem. Exits with a clear message when no safe choice exists.
+    The matching mount is required — installing onto any other filesystem would silently
+    strand the config's data. Exits with a clear message when it isn't mounted.
     """
-    if filesystem:
-        if filesystem in mounts:
-            return f"/lambda/nfs/{filesystem}"
-        display.error(f"Filesystem '{filesystem}' is not mounted on this instance.")
-        display.info(f"Mounted under /lambda/nfs: {', '.join(mounts) or '(none)'}")
-        sys.exit(1)
-    if not mounts:
-        display.error("No persistent directory found at /lambda/nfs/")
-        display.info("Make sure a filesystem is attached to this instance.")
-        sys.exit(1)
-    if len(mounts) > 1:
-        display.error(f"Multiple filesystems mounted: {', '.join(mounts)}.")
-        display.info("Pass --filesystem <name> to pick the one to use.")
-        sys.exit(1)
-    return f"/lambda/nfs/{mounts[0]}"
+    if filesystem in mounts:
+        return f"/lambda/nfs/{filesystem}"
+    display.error(f"Filesystem '{filesystem}' is not mounted on this instance.")
+    display.info(f"Mounted under /lambda/nfs: {', '.join(mounts) or '(none)'}")
+    sys.exit(1)
 
 
-def _setup_host(host: str, filesystem: str | None = None) -> tuple[str, dict]:
+def _setup_host(host: str, filesystem: str) -> tuple[str, dict]:
     """SSH-test, detect the persistent dir, sync the remote tool, run full detection.
 
-    ``filesystem`` (when known, e.g. from the profile) names the mount that must back
-    the persistent dir. Returns (persistent_dir, detection). Exits the process with a
-    clear message on SSH failure or a missing persistent directory. Shared by `setup`
-    and `up`.
+    ``filesystem`` (the config's) names the mount that must back the persistent dir.
+    Returns (persistent_dir, detection). Exits the process with a clear message on SSH
+    failure or a missing persistent directory. Used by `up`.
     """
     # 1. Test SSH
     with console.status("Testing SSH connection..."):
@@ -236,25 +180,6 @@ def _setup_host(host: str, filesystem: str | None = None) -> tuple[str, dict]:
     display.show_detection(detection)
 
     return persistent_dir, detection
-
-
-def _warn_marks_left(host: str, persistent_dir: str, config_name: str | None) -> None:
-    """After `recover`: name the apps whose venv a rebuild emptied, and the command that
-    re-provisions their profiles and clears the mark. `recover` provisions nothing itself."""
-    try:
-        known = json.loads(_remote_run(host, persistent_dir, "status")).get("apps", {})
-    except (ssh.SSHError, ValueError) as e:
-        display.warn(f"Couldn't check for apps whose profiles must be provisioned again: {e}")
-        return
-    marked = _marked_apps(known)
-    if not marked:
-        return
-    command = f"cloudgpu up -C {config_name}" if config_name else "cloudgpu up -C <this instance's config>"
-    apps_list = ", ".join(marked)
-    display.warn(
-        f"Recovery rebuilt the venv of {apps_list}, so what its profiles installed there is gone. "
-        f"{apps_list} stays marked for re-provisioning until you run '{command}', which provisions "
-        "those profiles again and clears the mark.")
 
 
 # ssh's exit status when it couldn't connect (refused, no route, ...); rsync passes its remote

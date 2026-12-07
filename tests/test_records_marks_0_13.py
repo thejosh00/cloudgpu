@@ -232,32 +232,11 @@ def box(tmp_path, tmp_config_dir, monkeypatch):
         monkeypatch.setattr(_mod, "_run_provision", run_provision)
     for _mod in (cloudgpu.local.provisioning, cloudgpu.local.up_flow):
         monkeypatch.setattr(_mod, "_restart_services", lambda *a, **k: None)
-    monkeypatch.setattr(cloudgpu.local.host_cmds, "_record_launch_info", lambda *a, **k: {})
     return b
 
 
 def _flat(output: str) -> str:
     return " ".join(output.split())
-
-
-def test_recover_that_leaves_a_mark_names_the_app_and_the_command(box):
-    """Catches: `cloudgpu recover` setting a ComfyUI mark (venv rebuilt) and saying nothing."""
-    box.recorded("a", "b")
-    r = CliRunner().invoke(cli.cli, ["recover", "-C", "c"])
-    assert r.exit_code == 0, r.output
-    out = _flat(r.output)
-    assert "comfyui" in out and "cloudgpu up -C c" in out, r.output
-    assert "marked" in out
-    assert box.clears() == [], "recover provisions nothing, so it mustn't clear the mark"
-
-
-def test_recover_without_a_mark_says_nothing_about_one(box):
-    """Guard: a healthy recover doesn't ask for re-provisioning."""
-    box.recorded("a", "b")
-    box.after = UNMARKED
-    r = CliRunner().invoke(cli.cli, ["recover", "-C", "c"])
-    assert r.exit_code == 0, r.output
-    assert "marked" not in r.output and "cloudgpu up" not in r.output
 
 
 def test_provision_one_profile_also_provisions_the_others_using_the_marked_app_then_clears(box):

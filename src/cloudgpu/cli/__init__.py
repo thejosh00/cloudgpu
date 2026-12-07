@@ -1,4 +1,4 @@
-"""Click CLI: init, up, provision, down, setup, install, recover, status, ls, ssh, forward, autoterminate, pin, lock.
+"""Click CLI: init, up, provision, down, install, status, ls, ssh, forward, autoterminate, pin, lock.
 
 A run is composed of a *config* (hardware — which machine to launch; ``configs/<name>.toml``,
 loaded via ``cloudgpu.local.configs``) and zero or more *profiles* (provisioning — what to
@@ -13,7 +13,7 @@ Importing the command modules registers their commands on the group.
 """
 
 from cloudgpu.cli._group import cli
-from cloudgpu.cli._host import install, recover, setup
+from cloudgpu.cli._host import install
 from cloudgpu.cli._status import ls, status
 from cloudgpu.cli._connect import forward, ssh_cmd
 from cloudgpu.cli._up import autoterminate, provision, up
@@ -25,5 +25,5 @@ from cloudgpu.cli import _lock  # noqa: F401  (registers the lock group)
 from cloudgpu.cli import _check  # noqa: F401  (registers check)
 from cloudgpu.cli import _lambda  # noqa: F401  (registers the lambda group)
 
-__all__ = ["cli", "install", "recover", "setup", "ls", "status", "forward", "ssh_cmd",
+__all__ = ["cli", "install", "ls", "status", "forward", "ssh_cmd",
            "autoterminate", "provision", "up", "down", "init"]

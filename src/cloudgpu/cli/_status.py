@@ -13,22 +13,21 @@ from cloudgpu.local.status_view import _status
 
 
 @cli.command()
-@click.argument("host", required=False)
 @click.option("--config", "-C", "config_name", default=None, help="Config name (resolves the instance to act on)")
 @click.option("--json", "as_json", is_flag=True, help=JSON_OPTION_HELP)
-def status(host: str | None, config_name: str | None, as_json: bool) -> None:
+def status(config_name: str | None, as_json: bool) -> None:
     """Show what's installed and their health. Exits 1 if the instance is past its auto-terminate deadline.
 
-    With --json: an object with "config" (null with a bare host), "host", "persistent_dir",
+    With --json: an object with "config", "host", "persistent_dir",
     "reachable", what the instance reports ("detection", "apps", "sync"; null when not reached or not
     reported), "overdue", "auto_terminate_at" (UTC ISO) and "unloadable_profiles"; printed even when
     it exits 1 for an overdue or unreachable instance.
     """
     if not as_json:
-        _status(host, config_name, as_json=False)
+        _status(config_name, as_json=False)
         return
     with display.human_output_to_stderr(status_view, targets):
-        _status(host, config_name, as_json=True)
+        _status(config_name, as_json=True)
 
 
 @cli.command(name="ls")

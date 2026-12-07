@@ -14,7 +14,6 @@ import pytest
 from click.testing import CliRunner
 
 import cloudgpu.cli
-import cloudgpu.local.host_cmds
 import cloudgpu.local.provisioning
 import cloudgpu.local.rearm
 import cloudgpu.local.targets
@@ -75,12 +74,6 @@ def test_pick_persistent_dir_patched_in_targets_is_hit_by_setup_host(monkeypatch
     monkeypatch.setattr(cloudgpu.local.targets, "_pick_persistent_dir", _raise)
     with pytest.raises(Sentinel):
         cloudgpu.local.targets._setup_host("ubuntu@1.2.3.4", "fs")
-
-
-def test_setup_host_patched_in_host_cmds_is_hit_by_setup_command(monkeypatch):
-    monkeypatch.setattr(cloudgpu.local.host_cmds, "_setup_host", _raise)
-    result = CliRunner().invoke(cloudgpu.cli.cli, ["setup", "ubuntu@1.2.3.4"])
-    assert isinstance(result.exception, Sentinel), result.output
 
 
 def test_plan_sync_patched_in_up_flow_is_hit_by_up_locked(monkeypatch):

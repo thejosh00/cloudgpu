@@ -4,7 +4,7 @@ The real installers change the host they run on (``useradd``, systemd units, ven
 directories), so they refuse to run anywhere that isn't a cloudgpu instance. An instance is
 recognised by REAL_MARKER, an empty root-owned file the local tool writes over SSH (with
 ``sudo -n``) every time it syncs the remote tool (``cloudgpu.local.sync.sync_remote``, which
-``setup``, ``up``, ``install``, ``recover`` and ``provision`` all run first).
+``up``, ``install`` and ``provision`` all run first).
 
 Why /var/lib/cloudgpu/instance:
 - It is on the instance's own root disk, not on the persistent filesystem, so it belongs to
@@ -43,6 +43,6 @@ def require_instance() -> None:
             f"Refusing to install or recover apps: this host is not a cloudgpu instance (missing marker {MARKER}). "
             "The installers change the host (create the cloudgpu-app user, systemd units, venvs), "
             "so they only run on an instance prepared from your machine: run "
-            "`cloudgpu setup <host>` (or `cloudgpu up`, `install`, `recover`), which writes the "
+            "`cloudgpu up -C <config>` (or `install -C`, `provision -C`), which writes the "
             "marker over SSH."
         )

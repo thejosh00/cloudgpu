@@ -1,4 +1,4 @@
-"""Tests for host setup / persistent-dir detection. Mocked SSH/rsync."""
+"""Tests for `up`'s host setup / persistent-dir detection. Mocked SSH/rsync."""
 
 from __future__ import annotations
 
@@ -25,17 +25,6 @@ class TestPickPersistentDir:
         with pytest.raises(SystemExit):
             cloudgpu.local.targets._pick_persistent_dir([], "my-comfy")
 
-    def test_no_filesystem_single_mount(self):
-        assert cloudgpu.local.targets._pick_persistent_dir(["only-fs"], None) == "/lambda/nfs/only-fs"
-
-    def test_no_filesystem_no_mounts_exits(self):
-        with pytest.raises(SystemExit):
-            cloudgpu.local.targets._pick_persistent_dir([], None)
-
-    def test_no_filesystem_multiple_mounts_is_ambiguous(self):
-        with pytest.raises(SystemExit):
-            cloudgpu.local.targets._pick_persistent_dir(["aaa", "bbb"], None)
-
 
 class TestSetupHost:
     """The detect one-liner's mounts must flow into _pick_persistent_dir."""
@@ -61,8 +50,3 @@ class TestSetupHost:
         self._wire(monkeypatch, ["zz-other"])
         with pytest.raises(SystemExit):
             cloudgpu.local.targets._setup_host("ubuntu@1.2.3.4", "my-comfy")
-
-    def test_manual_flow_single_mount(self, monkeypatch):
-        self._wire(monkeypatch, ["only-fs"])
-        persistent_dir, _ = cloudgpu.local.targets._setup_host("ubuntu@1.2.3.4")
-        assert persistent_dir == "/lambda/nfs/only-fs"
