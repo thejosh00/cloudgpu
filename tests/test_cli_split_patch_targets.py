@@ -8,13 +8,15 @@ these names is left on ``cloudgpu.cli`` as a stale re-export (a patch there woul
 
 from __future__ import annotations
 
+import contextlib
+
 import pytest
 from click.testing import CliRunner
 
 import cloudgpu.cli
 import cloudgpu.cli._host
-import cloudgpu.cli._up
 import cloudgpu.local.provisioning
+import cloudgpu.local.rearm
 import cloudgpu.local.targets
 import cloudgpu.local.up_flow
 from cloudgpu.local import configs, profiles, ssh
@@ -39,18 +41,31 @@ def test_run_provision_patched_in_provisioning_is_hit_by_provision_profiles(monk
         cloudgpu.local.provisioning._provision_profiles("c", {}, "ubuntu@h", "/p", [lora])
 
 
-def test_configure_auto_terminate_patched_in_cli_up_is_hit_by_autoterminate(monkeypatch):
+def test_configure_auto_terminate_patched_in_rearm_is_hit_by_autoterminate(monkeypatch):
     monkeypatch.setattr(configs, "load_config", lambda name: {"auto_terminate_hours": 8})
-    monkeypatch.setattr(cloudgpu.cli._up, "_load_state",
+    monkeypatch.setattr(cloudgpu.local.rearm, "_load_state",
                         lambda name: {"host": "ubuntu@h", "persistent_dir": "/p", "instance_id": "i-1"})
-    monkeypatch.setattr(cloudgpu.cli._up, "_report_overdue", lambda *a: False)
-    monkeypatch.setattr(cloudgpu.cli._up, "_configure_auto_terminate", _raise)
+    monkeypatch.setattr(cloudgpu.local.rearm, "_report_overdue", lambda *a: False)
+    monkeypatch.setattr(cloudgpu.local.rearm, "_configure_auto_terminate", _raise)
     result = CliRunner().invoke(cloudgpu.cli.cli, ["autoterminate", "-C", "c"])
     assert isinstance(result.exception, Sentinel), result.output
 
 
-def test_configure_auto_terminate_patched_in_up_flow_is_looked_up_there():
-    assert "_configure_auto_terminate" in vars(cloudgpu.local.up_flow)
+def test_configure_auto_terminate_patched_in_up_flow_is_hit_by_up(monkeypatch, tmp_config_dir):
+    # `up` runs to its "arm the cap" step on fakes: no launch, no ssh, no state written.
+    monkeypatch.setattr(configs, "load_config", lambda name: {"name": "c", "filesystem": "fs"})
+    monkeypatch.setattr(configs, "save_state", lambda *a: None)
+    monkeypatch.setattr(configs, "hold_up_lock", lambda name: contextlib.nullcontext())
+    monkeypatch.setattr(cloudgpu.local.up_flow, "_load_state", lambda name: {})
+    monkeypatch.setattr(cloudgpu.local.up_flow, "_report_overdue", lambda *a: False)
+    monkeypatch.setattr(cloudgpu.local.up_flow, "_recorded_profiles", lambda *a, **k: [])
+    monkeypatch.setattr(cloudgpu.local.up_flow, "_plan_sync", lambda *a: None)
+    monkeypatch.setattr(cloudgpu.local.up_flow, "_find_or_launch",
+                        lambda name, cfg, state: {"host": "ubuntu@h", "instance_id": "i-1"})
+    monkeypatch.setattr(cloudgpu.local.up_flow, "_setup_host", lambda host, fs: ("/lambda/nfs/fs", {}))
+    monkeypatch.setattr(cloudgpu.local.up_flow, "_configure_auto_terminate", _raise)
+    result = CliRunner().invoke(cloudgpu.cli.cli, ["up", "-C", "c"])
+    assert isinstance(result.exception, Sentinel), result.output
 
 
 def test_pick_persistent_dir_patched_in_targets_is_hit_by_setup_host(monkeypatch):

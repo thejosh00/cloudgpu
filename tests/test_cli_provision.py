@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import cloudgpu.local.bringup
 import cloudgpu.local.ssh
 import cloudgpu.local.sync
-import cloudgpu.cli._up
 import cloudgpu.local.provisioning
 import cloudgpu.local.up_flow
 import pytest
@@ -156,7 +156,7 @@ def test_provision_command_records_profiles(tmp_path, tmp_config_dir, monkeypatc
 
     ensured, provisioned = [], []
     monkeypatch.setattr(cloudgpu.local.sync, "sync_remote", lambda *a, **k: None)
-    for _mod in (cloudgpu.cli._up, cloudgpu.local.provisioning, cloudgpu.local.up_flow):
+    for _mod in (cloudgpu.local.bringup, cloudgpu.local.provisioning, cloudgpu.local.up_flow):
         monkeypatch.setattr(_mod, "_recover_recorded", lambda host, pd: {})  # nothing recorded, no marks
     monkeypatch.setattr(cloudgpu.local.provisioning, "_ensure_apps", lambda host, pd, app_list, known=None: ensured.append(app_list))
     for _mod in (cloudgpu.local.provisioning, cloudgpu.local.up_flow):
