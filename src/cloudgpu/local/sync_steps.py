@@ -53,12 +53,9 @@ def _plan_sync(cfg: dict, state: dict, profile_list: list[dict]) -> dict | None:
 
 
 def _stop_sync_failed(config_name: str, runtime: dict, what: str, e: Exception) -> NoReturn:
-    """Sync the person asked for must never be silently absent: stop, and say what is billing."""
-    display.error(
-        f"{what}: {escape(str(e))}\n"
-        f"Instance {runtime.get('instance_id') or '?'} is still running and billing. "
-        f"'cloudgpu down -C {config_name}' stops it; 'cloudgpu up -C {config_name}' tries again."
-    )
+    """Sync the person asked for must never be silently absent: stop. `up` then says what is billing
+    (up_flow._up_stopped, once for every stop after step 1)."""
+    display.error(f"{what}: {escape(str(e))}")
     sys.exit(1)
 
 
@@ -191,11 +188,8 @@ def _verify_services(config_name: str, runtime: dict, persistent_dir: str, servi
 
 
 def _stop_not_verified(config_name: str, runtime: dict) -> NoReturn:
-    """Verify failed: nothing is forgotten or terminated, so say what is still billing."""
-    display.error(
-        f"Instance {runtime.get('instance_id') or '?'} is still running and billing. "
-        f"'cloudgpu down -C {config_name}' stops it; 'cloudgpu up -C {config_name}' tries again."
-    )
+    """Verify failed: nothing is forgotten or terminated. `up` then says what is still billing
+    (up_flow._up_stopped, once for every stop after step 1)."""
     sys.exit(1)
 
 

@@ -9,7 +9,7 @@ from rich.markup import escape
 from cloudgpu.local import apps, config, configs, display, sync
 from cloudgpu.local.provisioning import _clear_reprovision, _config_profiles, _each_once, _parse_profiles, _provision_profiles, _recorded_profiles, _recover_recorded, _reprovision
 from cloudgpu.local.targets import _load_state
-from cloudgpu.local.up_flow import _step_done, _up_locked
+from cloudgpu.local.up_flow import _step_done, _up_locked, _up_stopped
 
 console = Console()
 
@@ -36,8 +36,8 @@ def run_up(config_name: str, profile_csv: str | None) -> None:
     with lock:
         try:
             _up_locked(config_name, cfg, profile_list)
-        except BaseException:
-            _step_done(stopped=True)
+        except BaseException as stop:
+            _up_stopped(config_name, stop)
             raise
         _step_done()
 

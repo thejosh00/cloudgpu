@@ -80,6 +80,30 @@ def _step_done(*, stopped: bool = False) -> None:
     display.info(f"Step {number} {'stopped after' if stopped else 'done in'} {took}.")
 
 
+# The instance this `up`'s step 1 found or launched (None until then), so a stop after it can say
+# what is still billing (item 2.3-fix). A stop in or before step 1 says its own thing or has no instance.
+_up_instance: dict = {"found": False, "id": None}
+
+
+def _still_billing(config_name: str, instance_id: str | None) -> str:
+    return (f"Instance {instance_id or '?'} is still running and billing. "
+            f"'cloudgpu down -C {config_name}' stops it; 'cloudgpu up -C {config_name}' tries again.")
+
+
+def _up_stopped(config_name: str, stop: BaseException) -> None:
+    """Every way `_up_locked` ends other than success comes through here (run_up), once.
+
+    Says how long the step that stopped took, then, if step 1 had found or launched the instance and
+    the stop is not a clean exit, which instance is still running and billing and what to run. This is
+    the one place that sentence is said for a stopped `up`, so it is said exactly once, and last.
+    """
+    _step_done(stopped=True)
+    code = stop.code if isinstance(stop, SystemExit) else 1
+    if code in (0, None) or not _up_instance["found"]:
+        return
+    display.error(escape(_still_billing(config_name, _up_instance["id"])))
+
+
 def _step(name: str) -> None:
     """Say which of UP_STEPS starts now, after how long the one before it took."""
     _step_done()
@@ -89,6 +113,7 @@ def _step(name: str) -> None:
 
 def _up_locked(config_name: str, cfg: dict, profile_list: list[dict]) -> None:
     filesystem = cfg["filesystem"]
+    _up_instance.update(found=False, id=None)
     # Read before anything else: a state file that can't be used stops `up` here.
     state = _load_state(config_name)
     _report_overdue(config_name, state)  # reports only; this `up` is about to set a new deadline
@@ -98,6 +123,7 @@ def _up_locked(config_name: str, cfg: dict, profile_list: list[dict]) -> None:
 
     _step("find or launch the instance")
     state = _find_or_launch(config_name, cfg, state)
+    _up_instance.update(found=True, id=state.get("instance_id"))
     host = state["host"]
 
     # The config's filesystem must back the persistent dir, never whatever else is mounted.
