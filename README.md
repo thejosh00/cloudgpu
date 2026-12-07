@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-Declaratively manage GPU machines on Lambda Cloud. Describe the machine you want in a profile — GPU preference order, a persistent filesystem, and optionally some apps — and `cloudgpu up` finds capacity, launches it, sets it up, and installs (or recovers) your apps. Because data lives on the persistent filesystem, a terminated instance is routine: re-run `cloudgpu up` and everything comes back on a fresh GPU.
+Declaratively manage GPU machines on Lambda Cloud. Describe the machine you want in a config — GPU preference order and a persistent filesystem — and what to install on it in profiles, and `cloudgpu up` finds capacity, launches it, sets it up, and installs (or recovers) your apps. Because data lives on the persistent filesystem, a terminated instance is routine: re-run `cloudgpu up` and everything comes back on a fresh GPU.
 
 ## Install
 
@@ -17,8 +17,10 @@ This makes `cloudgpu` available globally. Requires Python 3.10+ locally. No depe
 
 ## Quick Start
 
-A **profile is a folder** anywhere on disk. It holds the machine definition
-(`cloudgpu.toml`), its provisioning, and its state. You `cd` into it and run `cloudgpu up`.
+The machine is a **config** (`configs/<name>.toml`: hardware) and what goes on it is one or more
+**profiles** (`profiles/<name>/`: a folder with a `cloudgpu.toml`, and its provisioning). Run
+`cloudgpu` from the directory that holds `configs/` and `profiles/` (names resolve under it; `-P`
+also takes a path to a profile folder anywhere on disk).
 
 ```bash
 # 0. Export your Lambda Cloud API key (create one at https://cloud.lambda.ai/api-keys)
@@ -94,8 +96,9 @@ as `ubuntu`. Before install or recovery has created that user, `status` shows th
 Apps that need extra setup drop a `provision.py` (and helpers like `comfylib.py`) into the
 profile folder at `cloudgpu init` time. On every `up` (and on `cloudgpu provision`), the
 **whole profile folder** is rsynced to the instance — into its own
-`cloudgpu/provision/<profile>` dir, excluding state, `secrets.env`, and VCS/cache files — and
-`provision.py` (or `provision.sh`) runs from inside it. Use it to download models, install
+`<persistent dir>/cloudgpu/provision/<profile>` dir on the filesystem, excluding `*.state.json`,
+`secrets.env`, `.git`, `__pycache__` and `*.pyc` — and `provision.py` (run with `python3`; else
+`provision.sh`, run with `bash`) runs from inside it. Use it to download models, install
 custom nodes, etc. — make it **idempotent** (download a model only if missing; `comfylib`
 does this for you) and write data **under the filesystem** so it persists across
 terminations. A profile with no provision script just skips this step.
@@ -109,9 +112,11 @@ configs/my-box.toml       # hardware: gpu, ssh_key, filesystem, auto_terminate
 configs/my-box.state.json # tool-written state (gitignored, never rsynced)
 ```
 
-The entry point runs with the folder as CWD and these env vars (plus `cloudgpu/bin` on
-`PATH`): `CLOUDGPU_PROVISION_DIR` (where the files landed), `CLOUDGPU_PERSISTENT_DIR`,
-`CLOUDGPU_APPS_DIR`, `CLOUDGPU_VENVS_DIR`, `CLOUDGPU_BIN_DIR`, `CLOUDGPU_RUN_AS_APP`. Venvs are
+The entry point runs as `ubuntu` with `umask 002`, with that synced folder as CWD and these env
+vars (plus `<persistent dir>/cloudgpu/bin` on `PATH`): `CLOUDGPU_PROVISION_DIR` (where the files
+landed), `CLOUDGPU_PERSISTENT_DIR`, `CLOUDGPU_APPS_DIR` (`<persistent dir>/apps`),
+`CLOUDGPU_VENVS_DIR` (`<persistent dir>/venvs`), `CLOUDGPU_BIN_DIR`, `CLOUDGPU_RUN_AS_APP`
+(`<persistent dir>/cloudgpu/remote/run_as_app.py`). Venvs are
 per architecture: `$CLOUDGPU_VENVS_DIR/<arch>/<app>`, where `<arch>` is `arm64` (GH200) or `x64`. Raise the
 time budget with `provision_timeout = 7200` (seconds) in the profile's `cloudgpu.toml`.
 
@@ -207,6 +212,17 @@ session). Setting it to `0` (or removing it) disarms on the next `up`. The API k
 command line) and stored root-only on the instance's ephemeral disk, not the shared
 filesystem.
 
+Set `idle_terminate_minutes` as well (it needs `auto_terminate_hours > 0`; a config with only
+the idle setting fails to load) and the instance also terminates itself sooner, once it has
+been idle that long. The guard checks every few minutes and counts as activity GPU utilisation
+(`nvidia-smi`), ComfyUI's queue (`/queue` on loopback) and running ai-toolkit jobs (its job
+database, read-only); which apps it reads comes from the app registry. Any active source makes
+the instance active. With none active but one it couldn't read, the reading is unknown: that
+neither counts as idle nor resets the clock, so while it can't tell only the hard cap applies.
+Each `up` restarts the idle clock along with the deadline. `0` (the default) turns it off. Each
+termination the guard makes, and which rule fired, is appended to
+`<persistent dir>/cloudgpu/guard.log` on the filesystem.
+
 A second machine is just another config (with its own filesystem); it runs concurrently:
 
 ```bash
@@ -223,6 +239,7 @@ ssh_key = "my-key"            # required: Lambda SSH key name (matching key in ~
 poll_seconds = 20             # capacity poll interval
 max_hours = 12                # give up after this long
 auto_terminate_hours = 8      # billing cap: self-terminate this long after the last 'up' (0 = off)
+# idle_terminate_minutes = 30 # ...or sooner, after this long with no GPU, ComfyUI or ai-toolkit activity (0 = off)
 ```
 
 A **profile** (`profiles/<name>/cloudgpu.toml`) is the provisioning:
@@ -232,52 +249,49 @@ apps = ["comfyui"]            # apps to install on the instance
 provision_timeout = 3600      # seconds; cap on the provision script
 ```
 
-## Manual workflow (low-level)
+## Lower-level commands
 
-The individual steps `up` orchestrates are also available on their own:
+`up` does all of this for you; these act on the config's running instance on their own:
 
 ```bash
-# 1. Set up a new instance (tests SSH, detects persistent storage, syncs tool)
-cloudgpu setup ubuntu@<instance-ip>
+# Provision profile(s) onto the running instance (add one, or re-run provisioning)
+cloudgpu provision -C my-box -P my-comfy
 
-# 2. Install ComfyUI (also sets up + starts the systemd service)
-cloudgpu install --app comfyui
+# Install one app (interactive selection if no --app; also sets up + starts its service)
+cloudgpu install -C my-box --app comfyui
 
-# 3. Reach the UI over an SSH tunnel (the service is already running on 127.0.0.1:8188)
-cloudgpu forward --port 8188
-# then open http://localhost:8188
-# (to run it in the foreground for debugging instead: cloudgpu ssh -- comfyui)
+# Check what's installed, the services' health and the pins
+cloudgpu status -C my-box
 
-# 4. Instance terminated? Start a new one with the same storage, then:
-cloudgpu recover <new-ip>
+# A shell on the instance, or one command (launch scripts are on PATH)
+cloudgpu ssh -C my-box
+cloudgpu ssh -C my-box -- nvidia-smi
 
-# 5. Check what's installed
-cloudgpu status
+# Tunnel the config's app ports, or one port of any host with no config
+cloudgpu forward -C my-box
+cloudgpu forward -H ubuntu@<instance-ip> -p 8188
 ```
-
-After `setup`, the host is saved locally so subsequent commands can omit it.
 
 ## Commands
 
-Instance commands (`up`, `provision`, `down`, `install`, `recover`, `status`, `ssh`,
-`forward`, `autoterminate`) act on a **config** via `-C/--config <name>` (resolved under
-`./configs/`); the manual flow accepts an explicit host instead.
+Instance commands (`up`, `provision`, `down`, `install`, `status`, `ssh`, `forward`,
+`autoterminate`) act on a **config** via `-C/--config <name>` (resolved under `./configs/`, or
+a path to a `.toml`); with none they stop with a usage error. Only `forward -H HOST -p PORT`
+takes a host instead.
 
 | Command | Description |
 |---|---|
 | `cloudgpu init --config <name> --ssh-key <key> [--gpu gh200,a100] [--filesystem <fs>]` | Scaffold a hardware config (`configs/<name>.toml`) |
-| `cloudgpu init <name> [--apps comfyui]` | Scaffold a provisioning profile (`profiles/<name>/`); each `--app` also vendors its files (comfyui → comfylib.py + provision.py) |
+| `cloudgpu init <name> [--apps comfyui]` | Scaffold a provisioning profile (`profiles/<name>/`); each app in `--apps` also vendors its files (comfyui → comfylib.py + provision.py) |
 | `cloudgpu up -C <config> [-P a,b]` | Launch/recover the config's machine, then provision the profile(s). `-P` is optional and comma-separated (none = bare instance). Idempotent — re-run to recover after a termination |
 | `cloudgpu provision -C <config> -P a,b` | Provision profile(s) onto the config's already-running instance (add a profile, or re-run provisioning) |
 | `cloudgpu down -C <config> [--delete-filesystem] [-y]` | Terminate the config's instance (data kept); `--delete-filesystem` also deletes the filesystem and its data |
 | `cloudgpu autoterminate [HOURS] [--off] -C <config>` | Reset the billing cap without a full `up` (e.g. extend mid-training) |
-| `cloudgpu setup <host> [--filesystem <name>]` | Test SSH, detect persistent dir, sync tool, save config (manual flow); `--filesystem` picks the mount when the instance has several |
-| `cloudgpu install [host] [-C config] [--app comfyui]` | Install an app (interactive selection if no `--app`) |
-| `cloudgpu recover [host] [-C config]` | Restore everything on a new instance |
+| `cloudgpu install -C <config> [--app comfyui]` | Install an app on the config's running instance (interactive selection if no `--app`) |
 | `cloudgpu ls [--json]` | Every config, the instance it has running, its price, uptime and estimated cost so far, the auto-terminate deadline (OVERDUE when past), plus any instance Lambda runs that no config records, and the total per hour (one Lambda call, no ssh). `--json`: an object with `rows` (each `config` (null: no config records it), `id`, `status`, `type`, `region`, `price_cents_per_hour`, `uptime_seconds`, `cost_estimate_dollars`, `auto_terminate_at` (UTC ISO), `auto_terminate_passed`, `overdue`, `state_error`), `total_cents_per_hour` (null when Lambda wasn't read), `unpriced_count`, `lambda_reachable`, `lambda_error`, `problems`, `overdue` |
-| `cloudgpu status [host] [-C config] [--json]` | Show installed apps and their health, and each app's pinned vs installed commit. `--json`: an object with `config`, `host`, `persistent_dir`, `reachable`, the instance's own `detection`, `apps` and `sync` (null when not reached or not reported), `overdue`, `auto_terminate_at` (UTC ISO), `unloadable_profiles` |
-| `cloudgpu ssh [-H host] [-C config] [-- command]` | SSH wrapper with launch scripts on PATH |
-| `cloudgpu forward [-C config] [-p port] [--run [cmd]]` | Tunnel the config's app port(s) to localhost (e.g. 8188 for ComfyUI); `-p` forwards a specific port; the tunnel reconnects when it drops, following the config's instance (`--no-reconnect` exits with ssh instead); `--run` runs a command over the tunnel, once (no reconnect) |
+| `cloudgpu status -C <config> [--json]` | Show installed apps and their health, and each app's pinned vs installed commit. `--json`: an object with `config`, `host`, `persistent_dir`, `reachable`, the instance's own `detection`, `apps` and `sync` (null when not reached or not reported), `overdue`, `auto_terminate_at` (UTC ISO), `unloadable_profiles` |
+| `cloudgpu ssh -C <config> [-- command]` | SSH wrapper with launch scripts on PATH |
+| `cloudgpu forward -C <config> [-p port] [--run <cmd>]` | Tunnel the config's app port(s) to localhost (e.g. 8188 for ComfyUI); `-p` forwards a specific port; `-H <host> -p <port>` instead of `-C` tunnels one port of any host; the tunnel reconnects when it drops, following the config's instance (`--no-reconnect` exits with ssh instead); `--run` runs a command over the tunnel, once (no reconnect) |
 | `cloudgpu pin show` | Print the commit ComfyUI, ComfyUI-Manager and ai-toolkit install at (`src/cloudgpu/remote/pins.json`) |
 | `cloudgpu pin upgrade <app>` | Move an app's pin to upstream's current head (git only, no Lambda API) and write it to `pins.json` for you to review and commit; the next `up` installs it |
 | `cloudgpu lock show` | Say, per architecture and venv, whether the repo's package lock matches the current pins, is stale, or is missing |
@@ -307,12 +321,15 @@ export LAMBDA_API_KEY=secret_...
 | `cloudgpu lambda delete-filesystem <id> [-y]` | Delete a filesystem |
 
 ```bash
-# Find an available GPU, launch it with a filesystem, then set up cloudgpu on it
+# Find an available GPU and launch it by hand with a filesystem
 cloudgpu lambda instance-types --available
 cloudgpu lambda launch --region us-tx-1 --type gpu_1x_a10 --ssh-key my-key --filesystem my-fs
 cloudgpu lambda instances          # grab the IP once it's active
-cloudgpu setup ubuntu@<instance-ip>
 ```
+
+These are raw API calls: an instance launched this way isn't recorded by any config, so the
+instance commands don't act on it (`cloudgpu ls` lists it as unrecorded). To get a managed
+instance, put the GPU and filesystem in a config and run `cloudgpu up -C <config>`.
 
 `cloudgpu capacity log` takes one sample of which instance types have capacity in which regions
 and appends it to `~/.local/state/cloudgpu/capacity.jsonl`. A failed API call exits non-zero and
@@ -320,21 +337,30 @@ records nothing, so a missing sample is never mistaken for "no capacity".
 
 ## How It Works
 
-1. Local CLI connects via SSH using your existing keys/config
-2. `rsync` copies lightweight remote scripts to persistent storage
-3. SSH runs `python3` on those scripts to install/recover/check status
-4. `state.json` on persistent storage tracks what's installed
-5. Recovery verifies files, checks PyTorch/CUDA compat, regenerates launch scripts
+1. `up` finds capacity and launches through the Lambda API, then reaches the instance over SSH
+   using your existing keys/config
+2. `rsync` copies the stdlib-only remote scripts (`src/cloudgpu/remote/`) to
+   `<persistent dir>/cloudgpu/remote/` on the filesystem
+3. SSH runs `python3` on those scripts to install or recover the profiles' apps and check status
+4. `<persistent dir>/cloudgpu/state.json` on the filesystem tracks what's installed, so a fresh
+   instance on the same filesystem recovers instead of reinstalling
+5. Recovery verifies files, checks PyTorch/CUDA compat and regenerates the launch scripts in
+   `<persistent dir>/cloudgpu/bin/`
+6. Each profile's provisioning runs from `<persistent dir>/cloudgpu/provision/<profile>/`, and the
+   billing guard is armed
 
 ## Persistent Storage Layout
 
 ```
-/lambda/nfs/<filesystem>/
-├── .cloudgpu/
+/lambda/nfs/<filesystem>/          # the <persistent dir>
+├── cloudgpu/
 │   ├── remote/          # Tool scripts (synced from local), with the repo's package locks
+│   ├── bin/             # Launch scripts (on PATH in `cloudgpu ssh` and provisioning)
+│   ├── provision/
+│   │   └── <profile>/   # The profile folder, synced on each up/provision; provisioning runs here
 │   ├── locks/<arch>/    # Package locks recorded on this filesystem (see Package locks)
 │   ├── state.json       # Tracks installed apps
-│   └── bin/             # Launch scripts
+│   └── guard.log        # One line per auto-termination, naming the rule
 ├── apps/
 │   └── comfyui/         # App source (git clone, checked out at its pin in src/cloudgpu/remote/pins.json)
 └── venvs/
@@ -359,7 +385,7 @@ Locks live in two places:
 - `src/cloudgpu/remote/locks/<arch>/<app>.txt` in this repo: reviewed and committed like any other
   change, and synced to the instance with the remote tool. This is the lock that is meant to be
   used.
-- `<filesystem>/cloudgpu/locks/<arch>/<app>.txt`: recorded on the persistent filesystem after an
+- `<persistent dir>/cloudgpu/locks/<arch>/<app>.txt`: recorded on the persistent filesystem after an
   install that had no lock, so the first good install on each architecture produces one. It
   survives the instance. The installer writes it as `ubuntu` (0644), so `cloudgpu-app`, which runs
   pip and the apps, can read it but never change what later installs read.
@@ -384,9 +410,16 @@ Custom nodes' requirements install with the ComfyUI lock in effect as a pip cons
    install record and its venv lock answer for, and its activity reader in
    `src/cloudgpu/remote/autoterminate.py` (if the idle guard should read it). Everything else
    that lists apps (the CLI's choices, `forward`'s ports, the remote installers, `pin show`,
-   `lock show`, the idle guard) reads this list.
+   `lock show`, the idle guard) reads this list; the local side's `AVAILABLE_APPS`
+   (`src/cloudgpu/local/apps.py`) is a view of it, not a list to edit.
 3. Add its pins to `src/cloudgpu/remote/pins.json` and, if it has a venv, its locks under
    `src/cloudgpu/remote/locks/<arch>/<app>.txt` (`cloudgpu lock pull` after a first install).
+
+## Claude Code skill
+
+`skills/launch-comfyui-instance/SKILL.md` is a Claude Code skill that wraps `cloudgpu up`,
+`status`, `forward`, `ssh` and `down` for launching a ComfyUI instance; it adds no logic of its
+own. Copy or symlink the folder into your skills directory to use it.
 
 ## Development
 
