@@ -3,6 +3,10 @@
 Local steps are argv lists after `cloudgpu`, never passed through a shell, and must be on the
 allowlist. `down` is never a step: the runner owns teardown. `-C`/`--config` may only name the
 session's own config; the runner adds it where the command takes one.
+
+`[teardown]` sets `delete_filesystem` and may carry a `want` (`output` and `absent` regexes, which may name
+{instance_id}) on the runner's own `down` output: a line whose half only the teardown can show ("`down` finds
+and terminates it") gets its own pass/fail line in the verdict, without `down` ever being a step.
 """
 
 from __future__ import annotations
@@ -41,6 +45,8 @@ POLL_KEYS = {"local", "remote", "every", "until", "within"}
 DEFAULT_EVERY = 30.0
 STEP_KEYS = {"id", "want", "timeout", "stop_on_fail", *STEP_KINDS}
 TOP_KEYS = {"name", "config", "profiles", "teardown", "vars", "step"}
+TEARDOWN_KEYS = {"delete_filesystem", "want"}
+TEARDOWN_WANT_KEYS = {"output", "absent"}  # `down` must exit 0 for the teardown to pass at all
 DEFAULT_TIMEOUT = 600.0
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _VAR = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -88,6 +94,7 @@ class Session:
     profiles: list[str] = field(default_factory=list)
     delete_filesystem: bool = False
     vars: dict[str, str] = field(default_factory=dict)
+    teardown_want: Want | None = None  # checked against the teardown's `down` output: its own verdict line
 
 
 def parse_duration(value: Any, where: str) -> float:
@@ -291,8 +298,9 @@ def load(path: str | Path) -> Session:
     if not isinstance(profiles, list) or not all(isinstance(p, str) for p in profiles):
         raise SessionError(f"{path}: `profiles` must be a list of profile names")
     teardown = data.get("teardown", {})
-    if not isinstance(teardown, dict) or set(teardown) - {"delete_filesystem"}:
-        raise SessionError(f"{path}: `teardown` may only set delete_filesystem")
+    if not isinstance(teardown, dict) or set(teardown) - TEARDOWN_KEYS:
+        raise SessionError(f"{path}: `teardown` may only set delete_filesystem and want")
+    teardown_want = _teardown_want(teardown.get("want"), f"{path}: teardown")
     vars_ = data.get("vars", {})
     if not isinstance(vars_, dict) or not all(_VAR.match(k) and isinstance(v, (str, int, float))
                                               for k, v in vars_.items()):
@@ -308,4 +316,20 @@ def load(path: str | Path) -> Session:
         seen.add(s.id)
     return Session(name=name, config=config_name, path=path, sha256=hashlib.sha256(data_bytes).hexdigest(),
                    steps=steps, profiles=profiles, delete_filesystem=bool(teardown.get("delete_filesystem")),
-                   vars={k: str(v) for k, v in vars_.items()})
+                   vars={k: str(v) for k, v in vars_.items()}, teardown_want=teardown_want)
+
+
+def _teardown_want(raw: Any, where: str) -> Want | None:
+    """The teardown's want: regexes on `down`'s output only (it runs locally, and must exit 0 to pass)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise SessionError(f"{where}.want must be a table")
+    unknown = set(raw) - TEARDOWN_WANT_KEYS
+    if unknown:
+        raise SessionError(f"{where}.want: unknown keys {sorted(unknown)} (supported: "
+                           f"{', '.join(sorted(TEARDOWN_WANT_KEYS))}; `down` must exit 0 for the teardown to pass)")
+    want = _want(raw, where)
+    if not want.output and not want.absent:
+        raise SessionError(f"{where}.want: needs `output` or `absent`")
+    return want

@@ -3,7 +3,9 @@
 Local steps run the real CLI in a subprocess (argv, never a shell). Remote steps go through a
 transport: ssh (`ssh.ssh_run`) for real, or local bash in a sandbox dir when
 CLOUDGPU_TEST_CHECK_TRANSPORT=local-bash (tests only, so whole sessions run against the fake Lambda).
-Teardown is `cloudgpu down -y --skip-sync [--delete-filesystem]`, confirmed through liveness.
+Teardown is `cloudgpu down -y --skip-sync [--delete-filesystem]`, confirmed through liveness. A session's
+`[teardown] want` is checked against that `down`'s output and recorded as its own line (`teardown_want` in
+verdict.json, `teardown-want` in the table); `down` itself is never a step.
 """
 
 from __future__ import annotations
@@ -98,6 +100,8 @@ class Teardown:
     instance_type: str | None = None
     price_cents_per_hour: int | None = None
     still_billing: list[str] = field(default_factory=list)
+    output: str = ""  # what `down` printed, for the session's teardown want
+    exit_code: int | None = None
 
 
 # --- live output -----------------------------------------------------------------------------
@@ -570,6 +574,7 @@ def teardown(session: Session, out_dir: Path, redact) -> Teardown:
                 td.still_billing.append(label)
         elif mounting.kind is liveness.Kind.UNKNOWN:
             td.still_billing.append(f"possibly an instance on filesystem '{filesystem}' ({mounting.detail})")
+        td.output, td.exit_code = output, code
         td.ok = not td.still_billing and code == 0
         td.detail = ("down exited 0; confirmed nothing is running" if td.ok else
                      f"down exited {code}" + (f"; may still be billing: {'; '.join(td.still_billing)}"
@@ -583,6 +588,22 @@ def teardown(session: Session, out_dir: Path, redact) -> Teardown:
                              + (" --delete-filesystem" if session.delete_filesystem else ""),
                      started=started, ended=_now(), exit_code=None, output=output, note=td.detail)
     return td
+
+
+def check_teardown_want(session: Session, td: Teardown, values: dict[str, str]) -> Outcome | None:
+    """The session's teardown want against `down`'s output: its own pass/fail, or None if it has none.
+    {instance_id} is the instance the config's state held just before `down` ran (values)."""
+    if session.teardown_want is None:
+        return None
+    step = Step(id="teardown-want", kind="local", want=session.teardown_want)
+    try:
+        step = fill_placeholders(step, values)
+    except PlaceholderError as e:
+        return Outcome("fail", str(e), td.exit_code, transcript="transcripts/teardown.txt")
+    if td.exit_code is None:
+        return Outcome("fail", f"`down` didn't finish ({td.detail})", None, transcript="transcripts/teardown.txt")
+    ok, why = check_want(step, td.exit_code, td.output)
+    return Outcome("pass" if ok else "fail", why, td.exit_code, transcript="transcripts/teardown.txt")
 
 
 # --- the run ---------------------------------------------------------------------------------
@@ -615,6 +636,7 @@ def run(session: Session, out_dir: Path, echo=click.echo, clock: Clock | None = 
     interrupted = False
     crashed = ""
     td = Teardown()
+    td_want: Outcome | None = None
     global _live
     saved_live = _live
     _live = lambda line: echo(LIVE_PREFIX + redact(line.rstrip("\n")))
@@ -670,7 +692,13 @@ def run(session: Session, out_dir: Path, echo=click.echo, clock: Clock | None = 
         previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
             echo("Teardown: cloudgpu down ...")
+            if session.teardown_want is not None:
+                try:  # the instance `down` is about to act on, for the teardown want's {instance_id}
+                    refresh_placeholders(placeholders, session, transport)
+                except Exception:  # noqa: BLE001 - never in the way of the teardown
+                    pass
             td = teardown(session, out_dir, redact)
+            td_want = check_teardown_want(session, td, placeholders)
         finally:
             signal.signal(signal.SIGINT, previous)
             _live = saved_live
@@ -695,6 +723,8 @@ def run(session: Session, out_dir: Path, echo=click.echo, clock: Clock | None = 
             for s in session.steps
         ],
         "teardown": {"ok": td.ok, "detail": td.detail, "still_billing": td.still_billing},
+        "teardown_want": ({"status": td_want.status, "reason": td_want.reason, "transcript": td_want.transcript}
+                          if td_want else None),
         "interrupted": interrupted,
         "runner_error": crashed or None,
         "total_minutes": round(minutes, 2),
@@ -713,18 +743,22 @@ def run(session: Session, out_dir: Path, echo=click.echo, clock: Clock | None = 
     if crashed:
         return EXIT_FAILED
     passed = all(outcomes[s.id].status == "pass" for s in session.steps if s.kind != "manual")
+    passed = passed and (td_want is None or td_want.status == "pass")
     return 0 if passed else EXIT_FAILED
 
 
 def _table(verdict: dict, out_dir: Path, echo) -> None:
     rows = [(s["id"], s["kind"], s["status"], s["reason"]) for s in verdict["steps"]]
-    w = max([len(r[0]) for r in rows] + [len("teardown")])
+    w = max([len(r[0]) for r in rows] + [len("teardown-want")])
     echo("")
     echo(f"{'step':<{w}}  {'kind':<6}  {'result':<7}  reason")
     for sid, kind, status, reason in rows:
         echo(f"{sid:<{w}}  {kind:<6}  {status:<7}  {reason[:100]}")
     td = verdict["teardown"]
     echo(f"{'teardown':<{w}}  {'':<6}  {'pass' if td['ok'] else 'FAIL':<7}  {td['detail'][:100]}")
+    tw = verdict.get("teardown_want")
+    if tw:
+        echo(f"{'teardown-want':<{w}}  {'':<6}  {tw['status']:<7}  {tw['reason'][:100]}")
     cost = verdict["cost_estimate_usd"]
     echo(f"\n{verdict['total_minutes']:.1f} min" + (f", ~${cost:.2f}" if cost is not None else "")
          + f". Verdict: {out_dir / 'verdict.json'}")
@@ -776,6 +810,10 @@ def dry_run(session: Session, echo=click.echo) -> int:
         echo(f"  {n:2d}. {step.id:<16} {step.kind:<6} timeout {step.timeout / 60:.0f}m  {what}")
     echo(f"  then teardown: cloudgpu down -C {session.config} -y --skip-sync"
          + (" --delete-filesystem" if session.delete_filesystem else ""))
+    if session.teardown_want is not None:
+        tw = session.teardown_want
+        echo("      teardown wants: " + "; ".join(
+            [f"output '{p}'" for p in tw.output] + [f"absent '{p}'" for p in tw.absent]))
     echo(f"Estimated duration: at most {total / 60:.0f} min (sum of step timeouts); "
          f"cost at most {total / 3600:.2f} h x the hourly price of the type `up` picks.")
     for p in problems:

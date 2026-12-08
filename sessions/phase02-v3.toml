@@ -1,0 +1,358 @@
+# Phases 0 and 2 on a real instance, session v3: reruns only what phase02-v2 failed or didn't show
+# (check-runs/phase02-v2-20261208T005631Z, read in ~/.otto/runs/16/artifacts/check-runs-1208-read.md, "The 5
+# failures"; gate 033 "Fix the session"). Made from phase02-v2.toml (kept as it was). Lines, by their numbers in
+# ~/.otto/runs/16/artifacts/instance-checks.md: the four [!] lines 45, 46, 50 and 62; lines 9 and 39 for their
+# manual steps; and the halves of 28, 29 and 35 today's code still does. Step ids keep v2's section numbers.
+#   cloudgpu check --dry-run sessions/phase02-v3.toml   # spends nothing
+#   cloudgpu check sessions/phase02-v3.toml             # ~2 h; the dry run prints the timeout ceiling
+# Time and cost: about 2 instance-hours over two instances, roughly $4-5 at Lambda's A100 on-demand price
+# ($1.99/h in v2). Most of it is not these checks but what they stand on: the fresh install (v2: 41 min with the
+# boot) and the guard's wait (v2: 18 min, and once over 40 min with the instance sat in `terminating`). The rest
+# is ~40 min: the UI rebuild (5), the pinned provision (3), ai-toolkit's venv rebuild after its Ctrl-C (15), the
+# 600 s install timeout (10). Every step timeout is a ceiling: the fresh `up` 90 min, each `up` after it 45, the
+# guard wait 90 (s13-gone, which waits for the first instance to be gone, not just terminating).
+#
+# Teardown is `down -y --skip-sync --delete-filesystem`, deleting v2p02 (the session's own filesystem, never the
+# person's). It follows s13-ctrl-c-boot (an `up` stopped while its new instance boots), so it is the second half of
+# 0.8 "Ctrl-C a real `cloudgpu up -C <config>` while it waits for the instance to boot" ("... and `cloudgpu down
+# -C <config>` finds and terminates it"). That half is its own line in the verdict: the [teardown] want below
+# (`teardown-want` in the table) passes only if `down` requested the termination of the instance the config's state
+# holds when it runs, which is the one s13-ctrl-c-boot launched and stopped (gate 009 "Teardown want": `down` is
+# the runner's only, never a step). If Lambda keeps that instance terminating past the teardown's 15 minutes,
+# v2p02 is KEPT and says so: check `cloudgpu lambda filesystems` afterwards and delete it by hand if it is there.
+#
+# Before running (by hand; nothing here is the person's own config or profile):
+#   - `cloudgpu lambda filesystems`: no leftover `v2p02` (phase02-v2's teardown deleted it). One there would be
+#     reused, not refused, but then s1-up is not the fresh install its timings assume.
+#   - `cloudgpu lambda instances`: no instance running on the account, of any config, and none of this config
+#     (p02) terminating: s13-ctrl-c-boot needs `up` to launch, which it refuses beside a terminating instance.
+#   - Run it from the main checkout (~/workspace/cloudgpu) after this lands: s4-provision-pin names
+#     ~/workspace/cloudgpu/sessions/v2-probe-pin.
+#   - The config is ~/.otto/runs/16/artifacts/v2-probe-cfg/p02.toml and the profiles v2-probe and v2-probe-aitk,
+#     as in v2 (filesystem v2p02, no [sync], 4 h billing cap). Nothing to edit.
+#   - s11-image-eyes (while the session runs s11-s12) and s16-made-up-id (any time) are yours to answer.
+#
+# How the probes read: a planted probe, if anything runs it, writes /tmp/probe-<name>-<uid>. A file ending in
+# ubuntu's uid (1000) is a failure; cloudgpu-app's uid is read on the instance, never assumed. The custom-node
+# git hooks show which user runs git on a pinned checkout during provisioning (s4-provision-pin moves KJNodes to
+# v2-probe-pin's older commit); the UI's preinstall script shows which user npm runs as during the UI build, and
+# what reached it (where node was found, a setting cloudgpu passes).
+#
+# The pip checks (s10, s12) match a pip install by its command line, `<venv>/bin/pip install` under a venvs/
+# directory (`/venvs/[^ ]+/bin/pip3? install`): not v2's `[p]ip`, which matched jupyter-lab (pipx) and the
+# step's own `set -o pipefail`.
+#
+# A bare `up` is `up -P ""`: the runner adds the session's profiles to an `up` with no -P, and the recovery
+# checks need an `up` that provisions nothing. `-P ""` names no profile.
+name = "phase02-v3"
+config = "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-cfg/p02.toml"
+profiles = ["/Users/joshuahill/.otto/runs/16/artifacts/v2-probe", "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk"]
+
+# 0.8 "Ctrl-C a real `cloudgpu up -C <config>` while it waits for the instance to boot" ("... and `cloudgpu down
+# -C <config>` finds and terminates it"): the instance s13-ctrl-c-boot left saved, named and terminated by `down`.
+[teardown]
+delete_filesystem = true
+want = { output = ['Termination requested for {instance_id}\.'], absent = ['already terminating', 'already gone', 'No running instance for this config'] }
+
+# --- 16. No instance, needs only the key, costs nothing (by hand, any time) --------------------------------------
+
+# 0.3 "No instance needed, but needs the key, and costs nothing"
+[[step]]
+id = "s16-made-up-id"
+# First so a stop later in the run can't mark it not-run. cloudgpu has no command that reads one instance by id.
+manual = "In your own shell, with the key set (never paste its value): curl -s -u \"$LAMBDA_API_KEY:\" https://cloud.lambda.ai/api/v1/instances/00000000000000000000000000000000; echo  -- want a 404 with code global/object-does-not-exist. Then, after the run, the same with the id of an instance this session terminated (its first instance: s1-up's transcript, \"Launched <id>\"): send whether Lambda answers the same 404 or status terminated."
+
+# --- 1. Fresh install of both apps ---------------------------------------------------------------------------------
+
+# 0.9 "A real UI build completes as `cloudgpu-app` on the NFS filesystem" (the fresh build; everything after stands on it)
+[[step]]
+id = "s1-up"
+local = ["up"]
+want = { exit = 0, output = ['(?s)Step 1/8: find or launch the instance.*Step 4/8: make apps match.*Step 5/8: provision.*Step 8/8: report', 'Installing UI dependencies \(npm install\)', "Provisioning 'v2-probe'", "Provisioning 'v2-probe-aitk'", 'running: .*comfyui', 'running: .*ai-toolkit', "Config '.*' is up"], absent = ['Traceback', 'Enter passphrase', '(?i)connection (was )?lost', "(?i)couldn't .* as cloudgpu-app"] }
+timeout = "90m"
+stop_on_fail = true
+
+# --- 2. What the image and sudo give ---------------------------------------------------------------------------------
+
+# 0.7-fix "`sudo --version` on the instance is 1.9.9 or otherwise drops signals from its own process group"
+[[step]]
+id = "s2-sudo-version"
+# The version is recorded here; s12-nothing-left shows whether a timed-out step's group is really gone.
+remote = "sudo --version | head -1; uname -m"
+want = { exit = 0, output = ['^Sudo version 1\.\d+\.\d+'] }
+timeout = "2m"
+
+# 0.9 "A real `git pull` works as `cloudgpu-app` on a repository first cloned as `ubuntu`" ("... on the image's git version")
+[[step]]
+id = "s2-git-version"
+# The image's own git (not one cloudgpu installs), and the same binary as cloudgpu-app.
+remote = '''
+cd /
+echo "image git: $(command -v git) $(git --version)"
+dpkg-query -W -f='package git ${Version}\n' git 2>/dev/null
+echo "as cloudgpu-app: $(sudo -u cloudgpu-app -H sh -c 'command -v git; git --version' | tr '\n' ' ')"
+'''
+want = { exit = 0, output = ['^image git: /usr/bin/git git version \d+\.\d+', '^as cloudgpu-app: /usr/bin/git git version \d+\.\d+'] }
+timeout = "2m"
+
+# 0.10 "A second `up` works, with `ubuntu`'s `pip_install` over files `cloudgpu-app` wrote" ("... on a new instance `sudo -n -u ubuntu` really gives pip the new group")
+[[step]]
+id = "s2-ubuntu-group"
+# s1-up launched this instance and set it up (usermod -aG cloudgpu-app ubuntu). A fresh `sudo -n -u ubuntu` must
+# carry the group; the ssh session's own `id` is shown beside it.
+remote = '''
+cd /
+echo "ssh session: $(id)"
+echo "sudo -n -u ubuntu: $(sudo -n -u ubuntu id)"
+getent group cloudgpu-app
+'''
+want = { exit = 0, output = ['^sudo -n -u ubuntu: uid=1000\(ubuntu\) gid=\d+\(ubuntu\) groups=\S*\(cloudgpu-app\)', '^cloudgpu-app:x:\d+:\S*\bubuntu\b'] }
+timeout = "2m"
+
+# 0.9 "A real UI build completes as `cloudgpu-app` on the NFS filesystem" ("... with npm found through real sudo's `secure_path`")
+[[step]]
+id = "s2-sudo-path"
+# What real sudo's secure_path is, and what a sudo -u cloudgpu-app shell finds on it. cloudgpu itself runs npm by
+# its full path and passes node's directory on PATH after sudo (run_as_app's bootstrap); s4-probe-survey shows
+# where npm's script found node.
+remote = '''
+cd /
+sudo -n -l 2>/dev/null | grep -o 'secure_path=[^,]*' | sed 's/^/sudoers /'
+sudo -n -H -u cloudgpu-app sh -c 'echo "PATH under sudo: $PATH"; echo "npm on it: $(command -v npm || echo none)"; echo "node on it: $(command -v node || echo none)"'
+'''
+want = { exit = 0, output = ['^sudoers secure_path=', '^PATH under sudo: /\S+', '^npm on it: ', '^node on it: '] }
+timeout = "2m"
+
+# --- 3. Plant the probes -----------------------------------------------------------------------------------------------
+
+# 0.9 "A real `git pull` works as `cloudgpu-app` on a repository first cloned as `ubuntu`" (which user runs git on a pinned checkout)
+# 0.9 "A real UI build completes as `cloudgpu-app` on the NFS filesystem" (npm's user and what reaches its scripts)
+[[step]]
+id = "s3-plant"
+# As cloudgpu-app, whose files these are: the custom node's git hooks (reference-transaction fires on the
+# checkout's HEAD move, post-checkout on the checkout), the UI's preinstall script (who ran it, where node was
+# found, a setting cloudgpu passes). The UI's .next is moved aside (as root) so the next `up` builds it again.
+# KJNodes must be unpinned-at-head here (s1-up's clone), not at v2-probe-pin's rev.
+remote = '''
+cd /; D={persistent_dir}
+CN=$D/apps/comfyui/custom_nodes/ComfyUI-KJNodes/.git; UI=$D/apps/ai-toolkit/ui
+sudo rm -f /tmp/probe-*
+echo "KJNodes HEAD $(sudo -u cloudgpu-app -H git -C $CN/.. rev-parse HEAD)"
+for h in reference-transaction post-checkout; do
+  sudo -u cloudgpu-app sh -c 'printf "#!/bin/sh\ntouch /tmp/probe-cnhook-\$(id -u)\n" > "$1/hooks/$2" && chmod +x "$1/hooks/$2"' sh "$CN" "$h" && echo "PLANTED: cnhook $h"
+done
+sudo -u cloudgpu-app python3 - "$UI/package.json" <<'PY' && echo "PLANTED: npm"
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d.setdefault("scripts", {})["preinstall"] = ('f=/tmp/probe-npm-$(id -u); echo "user=$(id -un)" > $f; '
+                                             'echo "node=$(command -v node)" >> $f; '
+                                             'echo "NEXT_TELEMETRY_DISABLED=$NEXT_TELEMETRY_DISABLED" >> $f')
+json.dump(d, open(p, "w"), indent=2)
+PY
+sudo mv $UI/.next $UI/.next.aside && echo "moved .next aside"
+grep -c probe-npm $UI/package.json | sed 's/^/preinstall lines: /'
+'''
+want = { output = ['^KJNodes HEAD [0-9a-f]{40}$', '^PLANTED: cnhook reference-transaction$', '^PLANTED: cnhook post-checkout$', '^PLANTED: npm$', '^moved \.next aside$', '^preinstall lines: 1$'], absent = ['^KJNodes HEAD 8b9eba82'], file_absent = ['/tmp/probe-*'] }
+timeout = "2m"
+
+# --- 4. Trigger them -------------------------------------------------------------------------------------------------
+
+# 0.9 "A real UI build completes as `cloudgpu-app` on the NFS filesystem"
+[[step]]
+id = "s4-up-bare"
+# Recovery rebuilds the UI (its .next is gone): npm install runs the planted preinstall, then the sqlite3 check
+# (a source rebuild only if the prebuilt binary won't load: its transcript says which), prisma, next build.
+local = ["up", "-P", ""]
+want = { exit = 0, output = ['UI not fully built, building', 'Installing UI dependencies \(npm install\)', 'Building UI \(next build\)', 'running: .*ai-toolkit', "Config '.*' is up"], absent = ['Traceback', 'sqlite3 still fails to load'] }
+timeout = "45m"
+
+# 0.9 "A real `git pull` works as `cloudgpu-app` on a repository first cloned as `ubuntu`" (a pinned checkout during provisioning)
+[[step]]
+id = "s4-provision-pin"
+# v2-probe-pin pins KJNodes to an older commit than s1-up cloned, so provisioning runs git fetch and checkout in
+# the node with s3's hooks planted.
+local = ["provision", "-P", "/Users/joshuahill/workspace/cloudgpu/sessions/v2-probe-pin"]
+want = { exit = 0, output = ['moving custom node ComfyUI-KJNodes to 8b9eba82', 'Provisioned v2-probe-pin onto'], absent = ['Traceback'] }
+timeout = "30m"
+
+# 0.9 "A real `git pull` works as `cloudgpu-app` on a repository first cloned as `ubuntu`" (git's user, from the hook)
+# 0.9 "A real UI build completes as `cloudgpu-app` on the NFS filesystem" (npm's user, node through PATH, a setting arriving, sqlite3)
+[[step]]
+id = "s4-probe-survey"
+# Every probe file must end in cloudgpu-app's uid (read here). The cnhook probe: git ran in the node again, as
+# cloudgpu-app. The npm probe's contents: who npm ran its script as, where node was found, NEXT_TELEMETRY_DISABLED
+# as _build_ui sets it. Then the image's glibc and whether sqlite3 loads as cloudgpu-app after the build.
+remote = '''
+cd /; D={persistent_dir}; U=$(id -u cloudgpu-app); UI=$D/apps/ai-toolkit/ui
+echo "cloudgpu-app uid $U, ubuntu uid $(id -u ubuntu)"
+echo "KJNodes HEAD $(sudo -u cloudgpu-app -H git -C $D/apps/comfyui/custom_nodes/ComfyUI-KJNodes rev-parse HEAD)"
+ls -ln /tmp/probe-* 2>/dev/null
+for f in /tmp/probe-*; do [ -e "$f" ] || continue; case "$f" in *-"$U") echo "ran as cloudgpu-app: $f";; *) echo "NOT-APP: $f";; esac; done
+sed 's/^/npm script saw: /' /tmp/probe-npm-$U 2>/dev/null
+echo "glibc: $(ldd --version | head -1)"
+N=$(ls -d $D/apps/node-*/bin 2>/dev/null | head -1); echo "node dir: $N"
+sudo -u cloudgpu-app -H env PATH="$N:/usr/bin:/bin" node -e 'require(process.argv[1] + "/node_modules/sqlite3"); console.log("sqlite3 loads as cloudgpu-app")' "$UI"
+'''
+want = { output = ['^ran as cloudgpu-app: /tmp/probe-npm-\d+$', '^ran as cloudgpu-app: /tmp/probe-cnhook-\d+$', '^KJNodes HEAD 8b9eba82', '^npm script saw: user=cloudgpu-app$', '^npm script saw: node=/\S+/node-\w+/bin/node$', '^npm script saw: NEXT_TELEMETRY_DISABLED=1$', '^glibc: ', '^sqlite3 loads as cloudgpu-app$'], absent = ['^NOT-APP'], file_absent = ['/tmp/probe-*-1000'] }
+timeout = "2m"
+
+# 0.9 "A real UI build completes as `cloudgpu-app` on the NFS filesystem" (its tidy-up: the hooks and the preinstall go)
+[[step]]
+id = "s5-remove-probes"
+remote = '''
+cd /; D={persistent_dir}; UI=$D/apps/ai-toolkit/ui
+sudo rm -f $D/apps/comfyui/custom_nodes/ComfyUI-KJNodes/.git/hooks/reference-transaction $D/apps/comfyui/custom_nodes/ComfyUI-KJNodes/.git/hooks/post-checkout
+sudo -u cloudgpu-app git -C $UI checkout -- package.json
+sudo rm -rf $UI/.next.aside
+sudo rm -f /tmp/probe-*
+echo "preinstall lines: $(grep -c probe-npm $UI/package.json)"
+'''
+want = { output = ['^preinstall lines: 0$'], file_absent = ['{persistent_dir}/apps/comfyui/custom_nodes/ComfyUI-KJNodes/.git/hooks/reference-transaction', '{persistent_dir}/apps/comfyui/custom_nodes/ComfyUI-KJNodes/.git/hooks/post-checkout', '{persistent_dir}/apps/ai-toolkit/ui/.next.aside', '/tmp/probe-*'] }
+timeout = "3m"
+
+# --- 10. Ctrl-C in the middle of an install: is pip still running after? (bug D) ------------------------------------
+
+# 2.2 "Ctrl-C `cloudgpu up -C <config>` once during" (... "once during an app install")
+[[step]]
+id = "s10-rm-aitk-venv"
+remote = '''
+D={persistent_dir}; case $(uname -m) in aarch64) A=arm64;; *) A=x64;; esac
+sudo rm -rf $D/venvs/$A/ai-toolkit; echo "rm exit=$?"
+'''
+want = { output = ['^rm exit=0$'], file_absent = ['{persistent_dir}/venvs/*/ai-toolkit'] }
+timeout = "10m"
+
+# 2.2 "Ctrl-C `cloudgpu up -C <config>` once during" (... "once during an app install")
+[[step]]
+id = "s10-ctrl-c-install"
+# Steps 1-3 take ~10 s; ai-toolkit's venv rebuild takes several minutes. v1's and v2's 2 min landed in it
+# (v2's 33-: "Step 4/8 stopped after", pip installing ai-toolkit's lock).
+interrupt = { local = ["up", "-P", ""], after = "2m" }
+want = { exit = "nonzero", output = ['Step 4/8 stopped after'] }
+timeout = "5m"
+
+# 2.2 "Ctrl-C `cloudgpu up -C <config>` once during" (bug D: "... it finishes on the same instance" needs nothing left installing)
+[[step]]
+id = "s10-pip-after-ctrl-c"
+# v2 looked once, ~1 s after `up` exited, and caught pip in its dying second (34-, then 35-: gone). This looks
+# every second for up to 30 s: passes as soon as no pip install is running (any user), fails at 30 s listing the
+# one still running.
+remote = '''
+cd /; limit=30; start=$SECONDS
+while P=$(pgrep -a -f '/venvs/[^ ]+/bin/pip3? install') && [ $((SECONDS - start)) -lt $limit ]; do sleep 1; done
+if [ -n "$P" ]; then echo "STILL INSTALLING after ${limit}s:"; echo "$P"; else echo "no pip install running after $((SECONDS - start))s"; fi
+'''
+want = { output = ['^no pip install running after \d+s$'], absent = ['^STILL INSTALLING'] }
+timeout = "2m"
+
+# 2.2 "Ctrl-C `cloudgpu up -C <config>` once during" ("... re-running it each time: it finishes on the same instance")
+[[step]]
+id = "s10-up-after-install"
+local = ["up", "-P", ""]
+want = { exit = 0, output = ['Reusing running instance', 'running: .*ai-toolkit', "Config '.*' is up"], absent = ['Launched ', 'Directory not empty', 'Traceback'] }
+timeout = "45m"
+
+# --- 11. ComfyUI makes an image ---------------------------------------------------------------------------------------
+
+# R3 "The R3 checks" ("ComfyUI starts, loads a model and saves an output"; what s11-image-eyes looks at)
+[[step]]
+id = "s11-image"
+# The prose's prompt (SD 1.5, 12 steps); the saved PNG must be cloudgpu-app's.
+remote = '''
+D={persistent_dir}; P=$(mktemp)
+cat > $P <<'EOF'
+{"prompt": {"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "v1-5-pruned-emaonly-fp16.safetensors"}}, "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "a red bicycle leaning on a brick wall", "clip": ["1", 1]}}, "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["1", 1]}}, "4": {"class_type": "EmptyLatentImage", "inputs": {"width": 512, "height": 512, "batch_size": 1}}, "5": {"class_type": "KSampler", "inputs": {"seed": 1, "steps": 12, "cfg": 7.0, "sampler_name": "euler", "scheduler": "normal", "denoise": 1.0, "model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0], "latent_image": ["4", 0]}}, "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["1", 2]}}, "7": {"class_type": "SaveImage", "inputs": {"images": ["6", 0], "filename_prefix": "v3probe"}}}}
+EOF
+curl -s -X POST -H 'Content-Type: application/json' --data @$P http://127.0.0.1:8188/prompt; echo; rm -f $P
+U=$(id -u cloudgpu-app)
+for i in $(seq 1 36); do f=$(find $D/apps/comfyui/output -name 'v3probe_*.png' -uid $U 2>/dev/null | head -1); [ -n "$f" ] && break; sleep 5; done
+ls -ln $D/apps/comfyui/output/ | tail -3
+[ -n "$f" ] && echo "saved as cloudgpu-app ($U): $f"
+'''
+want = { output = ['"prompt_id"', '^saved as cloudgpu-app \(\d+\): \S+/v3probe_\d+_\.png$'] }
+timeout = "5m"
+
+# R3 "The R3 checks" ("ComfyUI starts, loads a model and saves an output")
+[[step]]
+id = "s11-image-eyes"
+manual = "Browser (cloudgpu forward -C ~/.otto/runs/16/artifacts/v2-probe-cfg/p02.toml, while the session runs s11-s12): open ComfyUI and look at the newest v3probe_*.png in its output (a red bicycle by a brick wall). Say whether it is a real image."
+
+# --- 12. A step that times out leaves nothing running (a 10-minute wait) -------------------------------------------
+
+# 0.7-fix "A step forced to time out leaves `pgrep -u cloudgpu-app pip` empty"
+[[step]]
+id = "s12-hang-pip"
+# As the installer (the sealed venv's owner): a bin/pip that hangs.
+remote = '''
+cd /; D={persistent_dir}; case $(uname -m) in aarch64) A=arm64;; *) A=x64;; esac; B=$D/venvs/$A/comfyui/bin
+mv $B/pip $B/pip.real && printf '#!/bin/sh\nexec sleep 3000\n' > $B/pip && chmod 755 $B/pip && cat $B/pip
+'''
+want = { exit = 0, output = ['^exec sleep 3000$'] }
+timeout = "2m"
+
+# 0.7-fix "A step forced to time out leaves `pgrep -u cloudgpu-app pip` empty"
+[[step]]
+id = "s12-install-times-out"
+# The remote's own 600 s limit on a pip step, not this step's: the install fails after ~10 min. v2's want
+# `timed out after 600` was too literal: the remote printed "timed out after 599.9999870700003 seconds" (45-).
+# This matches the limit firing at about 600 s. The traceback around it is a known cosmetic wart: neither
+# wanted nor refused.
+local = ["install", "--app", "comfyui"]
+want = { exit = "nonzero", output = ['timed out after (59\d|600)(\.\d+)? seconds'], absent = ['comfyui installed successfully'] }
+timeout = "25m"
+
+# 0.7-fix "A step forced to time out leaves `pgrep -u cloudgpu-app pip` empty"
+# 0.7-fix "`sudo --version` on the instance is 1.9.9 or otherwise drops signals from its own process group"
+[[step]]
+id = "s12-nothing-left"
+# The hung "pip" is `sleep 3000` after its exec (`[s]` so that pattern doesn't match this script's own command
+# line). Then any pip install from a venv, under any user, matched by its command line (`<venv>/bin/pip install`):
+# v2's `[p]ip` matched jupyter-lab (pipx) and this script's own `set -o pipefail` (46-).
+remote = '''
+pgrep -a -f '[s]leep 3000'; echo "sleep pgrep exit=$?"
+pgrep -a -f '/venvs/[^ ]+/bin/pip3? install'; echo "installer pgrep exit=$?"
+'''
+want = { output = ['^sleep pgrep exit=1$', '^installer pgrep exit=1$'], absent = ['^\d+ '] }
+timeout = "2m"
+
+# 0.7-fix "A step forced to time out leaves `pgrep -u cloudgpu-app pip` empty" (its tidy-up)
+[[step]]
+id = "s12-restore-pip"
+remote = '''
+cd /; D={persistent_dir}; case $(uname -m) in aarch64) A=arm64;; *) A=x64;; esac; B=$D/venvs/$A/comfyui/bin
+mv -f $B/pip.real $B/pip && head -1 $B/pip
+'''
+want = { exit = 0, output = ['^#!\S*python'], file_absent = ['{persistent_dir}/venvs/*/comfyui/bin/pip.real'] }
+timeout = "2m"
+
+# --- 13. The guard ends the instance; then Ctrl-C a new one while it boots, last ---------------------------------
+# v2's boot Ctrl-C came after a second guard wait that ran out with the instance still `terminating` (59-), so
+# `up` refused to launch (60-). Here there is one guard wait, of up to 90 min, and it must see the instance gone
+# (absent, or listed `terminated`) before the boot Ctrl-C; it stops the run if it doesn't.
+
+# R3 "The R3 checks" ("... auto-terminate still fires")
+[[step]]
+id = "s13-arm"
+local = ["autoterminate", "0.1"]
+want = { exit = 0 }
+timeout = "3m"
+
+# R3 "The R3 checks" ("... auto-terminate still fires")
+# 0.8 "Ctrl-C a real `cloudgpu up -C <config>` while it waits for the instance to boot" (nothing of this config left terminating first)
+[[step]]
+id = "s13-gone"
+# Gone is absent from the listing or listed `terminated`: any other status, `terminating` included, waits.
+# 90 min: in v2 this took 18 min once and over 40 the second time.
+poll = { local = ["lambda", "instances"], every = "2m", until = { absent = ['{instance_id}\W+(?!terminated\b)\w'] }, within = "90m" }
+timeout = "3m"
+stop_on_fail = true
+
+# 0.8 "Ctrl-C a real `cloudgpu up -C <config>` while it waits for the instance to boot" ("... the output names the instance"; the teardown's want is the rest)
+[[step]]
+id = "s13-ctrl-c-boot"
+# `up` finds the tracked instance gone and launches a new one; a new instance boots for 8-11 min (v2's 51-:
+# booting at 90 s). Its state is saved for this config: the teardown's `down` must find and terminate it.
+interrupt = { local = ["up", "-P", ""], after = "90s" }
+want = { exit = 130, output = ['Launched [0-9a-f]{8,}', 'Interrupted while waiting for the instance to boot', 'Instance [0-9a-f]{8,} \(.*\) is still running and billed, and is saved for this config'] }
+timeout = "5m"

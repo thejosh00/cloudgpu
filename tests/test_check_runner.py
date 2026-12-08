@@ -1066,7 +1066,7 @@ def test_phase46_v2_session_parses_and_dry_runs_clean(part):
             assert '# 4.' in block or '# 6.' in block, f"{part}/{sid} names no instance-checks line"
 
 
-def _phase46_run(tmp_path, monkeypatch, part, *, session_path=None, edit=lambda st: st):
+def _phase46_run(tmp_path, monkeypatch, part, *, session_path=None, edit=lambda st: st, extra_stubs=()):
     import dataclasses
     import os
 
@@ -1075,7 +1075,7 @@ def _phase46_run(tmp_path, monkeypatch, part, *, session_path=None, edit=lambda 
 
     stub_bin = tmp_path / "stub-bin"
     stub_bin.mkdir()
-    for name in PHASE46_STUBS:
+    for name in (*PHASE46_STUBS, *extra_stubs):
         (stub_bin / name).write_text(f'#!/bin/bash\necho "stub {name}: $*"\n')
         (stub_bin / name).chmod(0o755)
     out = tmp_path / "out"
@@ -2021,4 +2021,398 @@ def test_phase02_v2_runs_against_the_fake(tmp_path, monkeypatch):
     assert not any("raised" in r or "placeholder" in r.lower() or "no instance to run on" in r for r in reasons), reasons
     assert rc == 1
     assert verdict["teardown"]["ok"] is True, verdict["teardown"]
+    assert not alive and not filesystems  # nothing left billing; the session's own filesystem deleted
+
+
+# --- a want on the teardown (gate 009 "Teardown want") ---------------------------------------------------------
+#
+# `down` stays the runner's only (never a step, I33). A session may put a want on its teardown, checked against the
+# runner's own `down` output, so a line's half that only the teardown can show ("`cloudgpu down -C <config>` finds
+# and terminates it") gets its own pass/fail line in the verdict and the table.
+
+TEARDOWN_WANT = '''
+name = "t"
+config = "box"
+
+[teardown]
+want = {{ output = [{output}], absent = ['No running instance for this config'] }}
+
+[[step]]
+id = "up"
+local = ["up"]
+want = {{ exit = 0 }}
+timeout = "2m"
+'''
+
+
+def test_teardown_want_passes_when_downs_output_matches(tmp_path):
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, TEARDOWN_WANT.format(output="'Termination requested for {instance_id}\\.'"))
+        assert not fake.alive()
+    v = _verdict(tmp_path)
+    assert result.returncode == 0, result.output
+    assert v["teardown"]["ok"] is True
+    assert v["teardown_want"]["status"] == "pass", v["teardown_want"]
+    assert v["teardown_want"]["transcript"] == "transcripts/teardown.txt"
+
+
+def test_teardown_want_fails_the_run_when_downs_output_doesnt_match(tmp_path):
+    # The teardown itself still succeeds (nothing left billing): only its want fails, and the run exits 1, not 3.
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, TEARDOWN_WANT.format(output="'Termination requested for some-other-id'"))
+        assert not fake.alive()
+    v = _verdict(tmp_path)
+    assert result.returncode == 1, result.output
+    assert v["teardown"]["ok"] is True
+    assert v["teardown_want"]["status"] == "fail"
+    assert "some-other-id" in v["teardown_want"]["reason"]
+    assert all(s["status"] == "pass" for s in v["steps"])  # nothing else failed
+
+
+def test_teardown_want_is_its_own_line_in_the_verdict_and_the_table(tmp_path):
+    with FakeLambda() as fake:
+        result = _check(fake, tmp_path, TEARDOWN_WANT.format(output="'Termination requested for {instance_id}\\.'"))
+    v = _verdict(tmp_path)
+    assert set(v["teardown_want"]) >= {"status", "reason", "transcript"}
+    assert [s["id"] for s in v["steps"]] == ["up"]  # not a step: `down` is never one
+    rows = [line for line in result.output.splitlines() if line.startswith("teardown")]
+    assert [r.split()[0] for r in rows] == ["teardown", "teardown-want"], rows
+    assert rows[1].split()[1] == "pass"
+    # A session with no teardown want has no such line, and a null in the verdict.
+    with FakeLambda() as fake:
+        _check(fake, tmp_path, 'name = "t"\nconfig = "box"\n[[step]]\nid = "up"\nlocal = ["up"]\n')
+    assert _verdict(tmp_path)["teardown_want"] is None
+
+
+def test_teardown_want_names_the_instance_the_state_held_when_down_ran(tmp_path, monkeypatch):
+    # {instance_id} is the instance `down` acts on (read from the config's state just before it), not the one an
+    # earlier step saw: here the state names another instance by the teardown, so a `down` output naming the
+    # step's instance fails the want.
+    from cloudgpu.check import runner
+    from cloudgpu.local import configs
+
+    monkeypatch.setattr(runner, "teardown", lambda *a, **k: runner.Teardown(
+        ok=True, detail="test", output="Termination requested for 0123abcd.\n", exit_code=0))
+    monkeypatch.setattr(runner, "make_transport", lambda *a, **k: Recorder())
+    states = iter([{"instance_id": "0123abcd"}])  # before the step; then another instance, when `down` runs
+    monkeypatch.setattr(configs, "load_state", lambda name: next(states, {"instance_id": "ffff0000"}))
+    text = ('name = "t"\nconfig = "box"\n[teardown]\nwant = { output = [\'Termination requested for {instance_id}\\.\'] }\n'
+            '[[step]]\nid = "a"\nremote = "echo hi"\n')
+    s = session_mod.load(_write(tmp_path, text))
+    rc = runner.run(s, tmp_path / "out", echo=lambda t="", err=False: None, clock=FakeClock())
+    v = json.loads((tmp_path / "out" / "verdict.json").read_text())
+    assert v["teardown_want"]["status"] == "fail" and "ffff0000" in v["teardown_want"]["reason"], v["teardown_want"]
+    assert rc == 1
+
+
+def test_dry_run_shows_the_teardown_want_and_refuses_a_malformed_one(tmp_path):
+    from click.testing import CliRunner
+
+    from cloudgpu.cli import cli
+
+    good = _write(tmp_path, TEARDOWN_WANT.format(output="'Termination requested for {instance_id}\\.'"))
+    result = CliRunner().invoke(cli, ["check", "--dry-run", str(good)])
+    assert result.exit_code == 0, result.output
+    assert "No problems found." in result.output
+    assert "teardown wants: output 'Termination requested for {instance_id}\\.'" in result.output
+    assert session_mod.load(good).teardown_want.output == ["Termination requested for {instance_id}\\."]
+    for bad in ("want = { output = ['('] }",  # bad regex
+                "want = { file_absent = ['/x'] }",  # a remote path: the teardown is local
+                "want = { timed_out = true }",
+                "want = { exit = 1 }",  # `down` must exit 0 for the teardown to pass at all
+                "want = 'Termination'",  # not a table
+                "wanted = { output = ['x'] }"):  # unknown key
+        path = _write(tmp_path, f'name = "t"\nconfig = "box"\n[teardown]\n{bad}\n[[step]]\nid = "a"\nremote = "x"\n',
+                      name="bad.toml")
+        result = CliRunner().invoke(cli, ["check", "--dry-run", str(path)])
+        assert result.exit_code == 2 and "Refused" in result.output and "teardown" in result.output, (bad, result.output)
+
+
+def test_down_is_still_never_a_step_with_a_teardown_want(tmp_path):
+    text = ('name = "t"\nconfig = "box"\n[teardown]\nwant = { output = [\'x\'] }\n'
+            '[[step]]\nid = "d"\nlocal = ["down"]\n')
+    with pytest.raises(SessionError, match="`down` is never a step"):
+        session_mod.load(_write(tmp_path, text))
+
+
+# --- phase02-v3: only what phase02-v2 failed or didn't show (check-runs-1208-read.md, gate 033) -----------------
+#
+# sessions/phase02-v3.toml, made from phase02-v2.toml (kept as it was). Its fixed wants are checked here against the
+# text v2's transcripts actually held (check-runs/phase02-v2-20261208T005631Z, quoted below).
+
+PHASE02_V3 = SESSIONS_DIR / "phase02-v3.toml"
+V2_RUN = Path("/Users/joshuahill/workspace/cloudgpu/check-runs/phase02-v2-20261208T005631Z/transcripts")
+# 45-s12-install-times-out.txt's last lines; 46-s12-nothing-left.txt's two process lines; 34-'s pip.
+V2_T45_TAIL = (
+    "  File \"/usr/lib/python3.12/subprocess.py\", line 2045, in _wait\n"
+    "    raise TimeoutExpired(self.args, timeout)\n"
+    "subprocess.TimeoutExpired: Command '['/lambda/nfs/v2p02/venvs/x64/comfyui/bin/pip', 'install', '--no-deps', "
+    "'torchvision', 'torchaudio']' timed out after 599.9999870700003 seconds\n"
+    "Installation failed (exit code 1)\n")
+V2_T46_JUPYTER = ("2834 /home/ubuntu/.local/share/pipx/venvs/jupyter-core/bin/python /home/ubuntu/.local/share/pipx/venvs/"
+                  "jupyter-core/bin/jupyter-lab --config /home/ubuntu/.jupyter/jupyter_config.py")
+V2_T34_PIP = ("28905 /lambda/nfs/v2p02/venvs/x64/ai-toolkit/bin/python3 /lambda/nfs/v2p02/venvs/x64/ai-toolkit/bin/pip install "
+              "--no-deps -r /lambda/nfs/v2p02/cloudgpu/locks/x64/ai-toolkit.txt --extra-index-url "
+              "https://download.pytorch.org/whl/cu128")
+V2_HUNG_PIP = "5150 /bin/sh /lambda/nfs/v2p02/venvs/x64/comfyui/bin/pip install --no-deps torchvision torchaudio"
+
+# What the fake can't express, so these steps fail on their want there; every other non-manual step passes:
+#  - remote steps that read a real instance (git, sudo, groups, the probes and their hooks, node and sqlite3, the UI,
+#    the image, the hung pip, pgrep, uname): their tools are stubs or absent here (the s10/s12 pip patterns are
+#    tested on v2's process lines by the tests above);
+#  - `up`/`install`/`provision` wants that name installer and provisioning output (the eight steps' work, the UI
+#    build, "moving custom node", the 600 s pip timeout) the fake never prints;
+#  - Ctrl-C steps: the fake's `up` ends in seconds, before any Ctrl-C (`after` is raised here so that is certain);
+#  - the guard firing (`autoterminate 0.1` terminates nothing on the fake), so s13-gone times out (its `within` is
+#    cut to 4 min here: 45 tries of `lambda instances` would only spend real time).
+# The teardown want passes on the fake: `down` terminates the instance the config's state holds.
+PHASE02_V3_FAKE_PASSES = {"s10-rm-aitk-venv", "s13-arm"}
+# Each [[step]]'s line, by its opening words as they are in instance-checks.md (line number in the comment).
+PHASE02_V3_LINES = {
+    "R3": "The R3 checks",  # 9
+    "0.9": ("A real `git pull` works as `cloudgpu-app` on a repository first cloned as `ubuntu`",  # 28
+            "A real UI build completes as `cloudgpu-app` on the NFS filesystem"),  # 29
+    "0.10": "A second `up` works, with `ubuntu`'s `pip_install` over files `cloudgpu-app` wrote",  # 35
+    "0.3": "No instance needed, but needs the key, and costs nothing",  # 39
+    "0.7-fix": ("A step forced to time out leaves `pgrep -u cloudgpu-app pip` empty",  # 45
+                "`sudo --version` on the instance is 1.9.9 or otherwise drops signals from its own process group"),  # 46
+    "0.8": "Ctrl-C a real `cloudgpu up -C <config>` while it waits for the instance to boot",  # 50
+    "2.2": "Ctrl-C `cloudgpu up -C <config>` once during",  # 62
+}
+
+
+def _v3_steps():
+    return {st.id: st for st in session_mod.load(PHASE02_V3).steps}
+
+
+def _bash_cmdline(remote: str) -> str:
+    """The step's own process as pgrep -a shows it on the instance (46-): `bash -c <prelude and script>`, one line."""
+    from cloudgpu.check import runner
+
+    return "37267 bash -c " + (runner.REMOTE_PRELUDE + remote).replace("\n", " ")
+
+
+def _pip_pattern(remote: str) -> str:
+    pats = re.findall(r"pgrep -a -f '(/venvs/[^']+)'", remote)
+    assert len(pats) == 1, pats
+    return pats[0]
+
+
+def _ere_matches(pattern: str, lines: list[str]) -> list[str]:
+    """The lines pgrep -f's extended regex would match, by grep -E (the same regex dialect)."""
+    import subprocess
+
+    out = subprocess.run(["grep", "-E", "--", pattern], input="\n".join(lines) + "\n", capture_output=True, text=True)
+    assert out.returncode in (0, 1), out.stderr
+    return out.stdout.splitlines()
+
+
+def test_phase02_v3_session_parses_and_dry_runs_clean():
+    from click.testing import CliRunner
+
+    from cloudgpu.check import runner
+    from cloudgpu.cli import cli
+
+    result = CliRunner().invoke(cli, ["check", "--dry-run", str(PHASE02_V3)])
+    assert result.exit_code == 0, result.output
+    assert "No problems found." in result.output
+    assert "teardown wants: output 'Termination requested for {instance_id}\\.'" in result.output
+    s = session_mod.load(PHASE02_V3)
+    assert s.name == "phase02-v3"
+    assert s.config == "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-cfg/p02.toml"  # same as v2
+    assert s.profiles == ["/Users/joshuahill/.otto/runs/16/artifacts/v2-probe",
+                          "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk"]
+    assert s.delete_filesystem is True
+    steps = {st.id: st for st in s.steps}
+    for sid in ("s4-up-bare", "s10-up-after-install", "s13-ctrl-c-boot"):
+        assert runner.local_argv(steps[sid], s)[:3] == ["up", "-P", ""], sid
+    # Short: only the lines it reruns, none of v2's ticked ones; v2 kept as it was.
+    assert len(s.steps) <= 25
+    gone_lines = {"s0-fresh-filesystem", "s3-plant-sealed", "s4-install-comfyui", "s4-provision-again", "s6-break-unit",
+                  "s8-break-torch", "s9-rm-aitk-venv", "s10-ctrl-c-provision", "s12-up", "s13-up", "s13-arm-again",
+                  "s13-gone-again", "s13-ctrl-c-boot-last"}
+    assert not gone_lines & set(steps)
+    assert session_mod.load(PHASE02_V2).name == "phase02-v2"
+    assert {"s11-image-eyes", "s16-made-up-id"} == {st.id for st in s.steps if st.kind == "manual"}
+    body = "\n".join(line for line in PHASE02_V3.read_text().splitlines() if not line.lstrip().startswith("#"))
+    assert not re.search(r'"(small|lora|qwen-image|krea2)"|/small\b|configs/', body)
+
+
+def test_phase02_v3_every_step_names_the_line_it_proves():
+    # drive-flow.md "On-instance checks": a step without a line-naming comment directly above it proves nothing.
+    lines = PHASE02_V3.read_text().splitlines()
+    starts = [n for n, line in enumerate(lines) if line.strip() == "[[step]]"]
+    assert len(starts) == len(session_mod.load(PHASE02_V3).steps)
+    bare = [lines[n + 1] for n in starts if n == 0 or not _LINE_COMMENT.match(lines[n - 1])]
+    assert not bare, f"steps with no line-naming comment directly above: {bare}"
+    named = [(m.group(1), m.group(2)) for line in lines if (m := re.match(r'^# (\S+) "([^"]+)"', line))]
+    allowed = {(item, w) for item, words in PHASE02_V3_LINES.items()
+               for w in ((words,) if isinstance(words, str) else words)}
+    assert set(named) <= allowed, set(named) - allowed
+    assert set(named) == allowed  # each of the item's lines has a step (or, for 0.8's second half, the teardown)
+    # The teardown's comment sits directly above its table, naming 0.8.
+    t = lines.index("[teardown]")
+    assert lines[t - 2].startswith('# 0.8 "Ctrl-C a real `cloudgpu up -C <config>` while it waits for the instance')
+    if INSTANCE_CHECKS.exists():  # the driver's machine: each quote is the line's own words, exactly
+        text = INSTANCE_CHECKS.read_text()
+        missing = [(item, words) for item, words in named if words not in text]
+        assert not missing, missing
+
+
+def test_phase02_v3_s12_timeout_want_passes_on_transcript_45():
+    # v2's `timed out after 600` failed on "timed out after 599.9999870700003 seconds".
+    from cloudgpu.check import runner
+
+    step = _v3_steps()["s12-install-times-out"]
+    texts = [V2_T45_TAIL]
+    if (V2_RUN / "45-s12-install-times-out.txt").exists():
+        texts.append((V2_RUN / "45-s12-install-times-out.txt").read_text().split("--- output ---\n", 1)[1])
+    for out in texts:
+        assert runner.check_want(step, 1, out) == (True, ""), out[-300:]
+    v2 = next(st for st in session_mod.load(PHASE02_V2).steps if st.id == "s12-install-times-out")
+    assert runner.check_want(v2, 1, V2_T45_TAIL)[0] is False  # the v2 bug
+    assert runner.check_want(step, 1, V2_T45_TAIL.replace("599.9999870700003", "600.0001"))[0] is True
+    # Not just any timeout: a different limit, a success, or exit 0 fail it; the traceback is neither wanted nor refused.
+    assert runner.check_want(step, 1, V2_T45_TAIL.replace("599.9999870700003", "120.0"))[0] is False
+    assert runner.check_want(step, 0, V2_T45_TAIL)[0] is False
+    assert runner.check_want(step, 1, V2_T45_TAIL + ">>> comfyui installed successfully\n")[0] is False
+    assert not any("Traceback" in p for p in step.want.output + step.want.absent)
+
+
+def test_phase02_v3_s12_nothing_left_pattern_ignores_jupyter_lab_and_its_own_command_line():
+    from cloudgpu.check import runner
+
+    step = _v3_steps()["s12-nothing-left"]
+    pattern = _pip_pattern(step.remote)
+    own = _bash_cmdline(step.remote)
+    # What v2's `[p]ip` matched in 46-: jupyter-lab (pipx) and the step's own line (`set -o pipefail`). Neither now.
+    assert re.search("[p]ip", V2_T46_JUPYTER) and re.search("[p]ip", own)
+    assert _ere_matches(pattern, [V2_T46_JUPYTER, own]) == []
+    # A real pip install is still caught: 34-'s ai-toolkit lock install, and s12's hung pip before its exec.
+    assert _ere_matches(pattern, [V2_T34_PIP, V2_HUNG_PIP]) == [V2_T34_PIP, V2_HUNG_PIP]
+    # The `sleep 3000` check is kept, and the want decides on 46-'s good half.
+    assert "pgrep -a -f '[s]leep 3000'" in step.remote
+    assert _ere_matches("[s]leep 3000", [own]) == []
+    assert runner.check_want(step, 0, "sleep pgrep exit=1\ninstaller pgrep exit=1\n") == (True, "")
+    assert runner.check_want(step, 0, f"sleep pgrep exit=1\n{V2_T34_PIP}\ninstaller pgrep exit=0\n")[0] is False
+    assert runner.check_want(step, 0, "5150 sleep 3000\nsleep pgrep exit=0\ninstaller pgrep exit=1\n")[0] is False
+    # s10's poll looks for the same command line.
+    assert _pip_pattern(_v3_steps()["s10-pip-after-ctrl-c"].remote) == pattern
+
+
+def _run_s10_poll(tmp_path, gone_after: float | None, limit: int | None = None):
+    """Run s10-pip-after-ctrl-c's own script in bash with a stand-in pgrep: it matches the script's pattern (grep -E,
+    as pgrep -f) against a process list holding v2's pip (34-) until `gone_after` seconds (None: never), jupyter-lab
+    and the script's own command line. Returns the step's (pass?, why), its output and how long it took."""
+    import subprocess
+    import time
+
+    from cloudgpu.check import runner
+
+    step = _v3_steps()["s10-pip-after-ctrl-c"]
+    remote = step.remote if limit is None else step.remote.replace("limit=30;", f"limit={limit};")
+    assert remote.count("limit=") == 1
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    procs = tmp_path / "procs"
+    (bin_ / "pgrep").write_text(f'''#!/bin/bash
+# stand-in: pgrep -a [-u U] -f PATTERN
+for a in "$@"; do pat="$a"; done
+now=$(python3 -c 'import time; print(time.time())')
+{{ echo "{V2_T46_JUPYTER}"; cat "{procs}/own"
+   if python3 -c "import sys; sys.exit(0 if {gone_after!r} is None or float(sys.argv[1]) < float(open('{procs}/t0').read()) + {gone_after or 0} else 1)" "$now"; then
+     echo "{V2_T34_PIP}"; fi; }} | grep -E -- "$pat"
+''')
+    (bin_ / "pgrep").chmod(0o755)
+    procs.mkdir()
+    (procs / "own").write_text(_bash_cmdline(remote) + "\n")
+    (procs / "t0").write_text(str(time.time()))
+    t0 = time.monotonic()
+    out = subprocess.run(["bash", "-c", runner.REMOTE_PRELUDE + remote], capture_output=True, text=True,
+                         env={"PATH": f"{bin_}:/usr/bin:/bin"}, timeout=60)
+    took = time.monotonic() - t0
+    return runner.check_want(step, out.returncode, out.stdout), out.stdout, took
+
+
+def test_phase02_v3_s10_poll_passes_when_pip_goes_after_a_second(tmp_path):
+    # v2's look-once caught pip in its last second (34-) and it was gone a second later (35-).
+    (ok, why), out, took = _run_s10_poll(tmp_path, gone_after=1.0)
+    assert ok, (why, out)
+    assert took < 10, took
+    v2 = next(st for st in session_mod.load(PHASE02_V2).steps if st.id == "s10-pip-after-ctrl-c")
+    from cloudgpu.check import runner
+    assert runner.check_want(v2, 0, f"{V2_T34_PIP}\ninstaller pgrep exit=0\n")[0] is False  # what v2 decided
+
+
+def test_phase02_v3_s10_poll_fails_naming_a_pip_that_keeps_running(tmp_path):
+    # The deadline is cut from 30 s to 2 s for the test; the script's logic is the session's own.
+    (ok, why), out, took = _run_s10_poll(tmp_path, gone_after=None, limit=2)
+    assert not ok, out
+    assert "STILL INSTALLING after 2s:" in out and V2_T34_PIP in out
+    assert 1 <= took < 15, took  # bash's SECONDS counts whole seconds: the deadline is 1-2 s here, 29-30 on the instance
+
+
+def test_phase02_v3_boot_ctrl_c_follows_a_long_gone_wait_and_the_teardown_wants_its_instance(monkeypatch):
+    # v2's boot Ctrl-C came after a 40-min wait that ran out with the instance `terminating`, so `up` refused (60-).
+    from cloudgpu.check import runner
+
+    s = session_mod.load(PHASE02_V3)
+    ids = [st.id for st in s.steps]
+    nonmanual = [st for st in s.steps if st.kind != "manual"]
+    assert [st.id for st in nonmanual[-3:]] == ["s13-arm", "s13-gone", "s13-ctrl-c-boot"]
+    gone = nonmanual[-2]
+    assert gone.within >= 85 * 60 and gone.stop_on_fail
+    iid = "1e39bc0aa124417ab9c11ed5178f94f5"
+    row = {"id": iid, "name": "p02", "instance_type": {"name": "gpu_1x_a100"}, "region": {"name": "us-south-2"},
+           "ip": "68.209.107.173"}
+    for status in ("booting", "active", "terminating"):
+        assert _gone_matches(gone, iid, _instances_as_the_runner_captures(monkeypatch, [dict(row, status=status)]))
+    for instances in ([], [dict(row, status="terminated")]):
+        assert not _gone_matches(gone, iid, _instances_as_the_runner_captures(monkeypatch, instances))
+    # The boot Ctrl-C's want on v2's 51- (passes) and 60- (`up` refused: fails).
+    boot = next(st for st in s.steps if st.id == "s13-ctrl-c-boot")
+    t51 = ("Launched 1e39bc0aa124417ab9c11ed5178f94f5; waiting for it to become active...\n  status=booting ip=-\n"
+           "Interrupted while waiting for the instance to boot.\nInstance 1e39bc0aa124417ab9c11ed5178f94f5 "
+           "(gpu_1x_a100, us-south-2) is still running and billed, and is saved for this config. 'cloudgpu up -C x' "
+           "picks it up again; 'cloudgpu down -C x' terminates it.\nStep 1/8 stopped after 1m30s.\n")
+    assert runner.check_want(boot, 130, t51) == (True, "")
+    t60 = "Instance 1e39bc0aa124417ab9c11ed5178f94f5 is 'terminating', so not launching another. It may still be billing.\n"
+    assert runner.check_want(boot, 1, t60)[0] is False
+    # The teardown want: v2's teardown.txt, with the instance the state held then, passes; with another, or a
+    # `down` that found it already terminating, it fails.
+    td_out = ("Termination requested for 1e39bc0aa124417ab9c11ed5178f94f5.\nDeleting filesystem 'v2p02' once Lambda "
+              "accepts it: ...\nDeleted filesystem 'v2p02'.\n")
+    held = runner.Teardown(ok=True, detail="", output=td_out, exit_code=0)
+    assert runner.check_teardown_want(s, held, {"instance_id": iid}).status == "pass"
+    assert runner.check_teardown_want(s, held, {"instance_id": "9fdb20dbc8364421a091da855c881b25"}).status == "fail"
+    late = runner.Teardown(ok=True, detail="", output=f"Instance {iid} is already terminating.\n", exit_code=0)
+    assert runner.check_teardown_want(s, late, {"instance_id": iid}).status == "fail"
+
+
+def test_phase02_v3_runs_against_the_fake(tmp_path, monkeypatch):
+    import dataclasses
+
+    def edit(st):
+        if st.kind == "interrupt":  # the fake's `up` ends first; never a race against a slow test machine
+            return dataclasses.replace(st, after=600.0)
+        if st.local and st.local[0] == "provision":  # the fake has no profiles: a fixed, missing one
+            return dataclasses.replace(st, local=["provision", "-P", str(tmp_path / "no-such-profile")])
+        if st.id == "s13-gone":
+            return dataclasses.replace(st, within=240.0)
+        return _no_real_sleep(st, "s11-image", "sleep 5")
+
+    # pgrep stubbed too: this machine's own process table is not the instance's.
+    s, rc, verdict, alive, filesystems = _phase46_run(tmp_path, monkeypatch, "v3", session_path=PHASE02_V3, edit=edit,
+                                                      extra_stubs=("pgrep",))
+    by_status: dict[str, set[str]] = {}
+    for st in verdict["steps"]:
+        by_status.setdefault(st["status"], set()).add(st["id"])
+    assert by_status.get("manual", set()) == {st.id for st in s.steps if st.kind == "manual"}
+    assert by_status.get("pass", set()) == PHASE02_V3_FAKE_PASSES, by_status
+    assert "not-run" not in by_status, by_status  # _phase46_run clears stop_on_fail
+    reasons = [st.get("reason", "") for st in verdict["steps"] if st["status"] == "fail"]
+    assert not any("raised" in r or "placeholder" in r.lower() or "no instance to run on" in r for r in reasons), reasons
+    assert rc == 1
+    assert verdict["teardown"]["ok"] is True, verdict["teardown"]
+    assert verdict["teardown_want"]["status"] == "pass", verdict["teardown_want"]
     assert not alive and not filesystems  # nothing left billing; the session's own filesystem deleted

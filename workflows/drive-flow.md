@@ -222,6 +222,11 @@ them into one session, so the person pays for as few instances as possible. Hand
   `timed_out = true` for a step that must overrun its timeout and be ended promptly) that only
   passes if the line holds. A step ends when its `want` is decided; `wait`, `poll`, `interrupt` and `probe`
   cover the timed and HTTP checks.
+- `down` is never a step: the runner's teardown runs it. When a line's half is what `down` does ("`down`
+  finds and terminates it"), give the teardown a want, `[teardown]` `want = { output = [...], absent = [...] }`
+  (regexes on `down`'s output; `{instance_id}` is the instance the config's state holds when `down` runs). It
+  is its own line in the verdict (`teardown_want`) and the table (`teardown-want`), and fails the run when it
+  doesn't hold; the dry run prints it and refuses a malformed one.
 - A comment above each step naming the line(s) it proves, by item number and the line's opening words
   (`# 3.8 "status -C $C against a recorded host that is gone"`), and one at the top for what the teardown
   proves. Those comments are how you tick from the verdict later, so a step without one proves nothing.
