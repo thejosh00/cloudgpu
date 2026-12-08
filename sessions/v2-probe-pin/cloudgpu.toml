@@ -1,0 +1,6 @@
+# cloudgpu profile: v2-probe-pin (session phase02-v2's second probe profile; never the person's own)
+# Only ComfyUI-KJNodes, pinned to an older commit than any clone made today, so provisioning it moves the
+# checkout and git really runs in that node (the hook half of instance-checks 0.2's bin/pip-and-git-hook line).
+apps = ["comfyui"]
+provision_timeout = 1800
+ports = []

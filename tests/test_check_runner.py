@@ -1830,3 +1830,195 @@ def test_phase3_v10_runs_against_the_fake(tmp_path, monkeypatch):
                 "s2-last-success", "s7-gone", "s8-up-again", "s8-guard-log"):
         assert steps[sid]["status"] == "pass", (sid, steps[sid])
     assert verdict["teardown"]["ok"] is True, verdict["teardown"]
+
+
+# --- phase02-v2: every open Phase 0/2 line in one run, with check-runs-1207-read.md section 6's fixes ----------
+#
+# sessions/phase02-v2.toml, made from phase02-v1.toml (kept as it was). No part b: 2.1 is ticked. Its second probe
+# profile, sessions/v2-probe-pin, pins ComfyUI-KJNodes so provisioning really runs git in the node (the hook test).
+
+PHASE02_V2 = SESSIONS_DIR / "phase02-v2.toml"
+PROBE_PIN = SESSIONS_DIR / "v2-probe-pin"
+INSTANCE_CHECKS = Path("/Users/joshuahill/.otto/runs/16/artifacts/instance-checks.md")
+
+# What the fake can't express, so these steps fail on their want there; every other non-manual step passes:
+#  - remote steps that read a real instance (sealed venvs, cloudgpu-app, ps, systemd, journal, git, torch, pgrep,
+#    the probes, the pip that hangs): their tools are stubs or absent here;
+#  - `up`/`install`/`provision`/`status` wants that name installer, recovery and provisioning output (phase stamps,
+#    "Venv missing", "provisioning v2-probe again", a service failing, the billing sentence) the fake never prints;
+#  - Ctrl-C steps: the fake's `up` ends in seconds, before any Ctrl-C (`after` is raised here so that is certain);
+#  - the guard firing (`autoterminate 0.1` terminates nothing on the fake), so s13-gone/-gone-again time out.
+PHASE02_V2_FAKE_PASSES = {
+    "s0-fresh-filesystem", "s0-no-instance", "s1-probe-comfyui", "s4-install-comfyui", "s6-fix-unit",
+    "s9-rm-aitk-venv", "s10-rm-aitk-venv", "s10-rm-model", "s10-one-instance", "s12-up", "s13-arm",
+    "s13-one-instance", "s13-arm-again",
+}
+
+
+def _v2_steps():
+    return {st.id: st for st in session_mod.load(PHASE02_V2).steps}
+
+
+def test_phase02_v2_session_parses_and_dry_runs_clean():
+    from click.testing import CliRunner
+
+    from cloudgpu.check import runner
+    from cloudgpu.cli import cli
+
+    result = CliRunner().invoke(cli, ["check", "--dry-run", str(PHASE02_V2)])
+    assert result.exit_code == 0, result.output
+    assert "No problems found." in result.output
+    s = session_mod.load(PHASE02_V2)
+    assert s.name == "phase02-v2"
+    assert s.config == "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-cfg/p02.toml"
+    assert s.profiles == ["/Users/joshuahill/.otto/runs/16/artifacts/v2-probe",
+                          "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk"]
+    assert s.delete_filesystem is True  # no part b: the session's own v2p02 goes at the end
+    steps = {st.id: st for st in s.steps}
+    for sid in ("s4-up-bare", "s6-up-fails", "s8-up-rebuilds", "s13-up", "s13-up-after-setup"):
+        assert runner.local_argv(steps[sid], s)[:3] == ["up", "-P", ""], sid
+    # The boot Ctrl-C is last, so the runner's teardown `down` is what finds and terminates its instance.
+    assert [st.kind for st in s.steps if st.kind != "manual"][-1] == "interrupt"
+    # Never the person's own configs or profiles; v1 left as it was.
+    body = "\n".join(line for line in PHASE02_V2.read_text().splitlines() if not line.lstrip().startswith("#"))
+    assert not re.search(r'"(small|lora|qwen-image|krea2)"|/small\b|configs/', body)
+    assert session_mod.load(_phase02_path("v1")).name == "phase02-v1"
+    assert not (SESSIONS_DIR / "phase02-v2b.toml").exists()
+
+
+def test_phase02_v2_every_step_names_the_line_it_proves():
+    # drive-flow.md "On-instance checks": a step without a line-naming comment directly above it proves nothing.
+    lines = PHASE02_V2.read_text().splitlines()
+    starts = [n for n, line in enumerate(lines) if line.strip() == "[[step]]"]
+    assert len(starts) == len(session_mod.load(PHASE02_V2).steps)
+    bare = [lines[n + 1] for n in starts if n == 0 or not _LINE_COMMENT.match(lines[n - 1])]
+    assert not bare, f"steps with no line-naming comment directly above: {bare}"
+    named = [(m.group(1), m.group(2)) for line in lines if (m := re.match(r'^# (\S+) "([^"]+)"', line))]
+    assert all(re.fullmatch(r"0\.\d+(-fix2?)?|2\.\d(-fix)?|R3", item) for item, _ in named), named
+    # The three reruns the spec names each have a step.
+    items = {item for item, _ in named}
+    assert {"0.7-fix2", "2.2-fix", "2.3-fix"} <= items
+    top = lines[:starts[0]]
+    assert '# 0.8 "Ctrl-C a real `cloudgpu up -C <config>` while it waits for the instance to boot"' in top
+    if INSTANCE_CHECKS.exists():  # the driver's machine: each quote is the line's own words, exactly
+        text = INSTANCE_CHECKS.read_text()
+        missing = [(item, words) for item, words in named if words not in text]
+        assert not missing, missing
+
+
+def test_phase02_v2_gone_polls_refuse_a_terminating_listing(monkeypatch):
+    # v1's s13-gone held while Lambda still listed the instance `terminating`, so s13-ctrl-c-boot was refused.
+    iid = "6736335b0a1e4c2d9f8e7d6c5b4a3921"
+    row = {"id": iid, "name": "p02", "instance_type": {"name": "gpu_1x_a100"},
+           "region": {"name": "us-south-2"}, "ip": "68.209.105.196"}
+    other = {"id": "1" * 32, "name": "other", "status": "active", "instance_type": {"name": "gpu_1x_a10"},
+             "region": {"name": "us-west-1"}, "ip": "10.0.0.1"}
+    v1 = next(st for st in session_mod.load(_phase02_path("v1")).steps if st.id == "s13-gone")
+    terminating = _instances_as_the_runner_captures(monkeypatch, [dict(row, status="terminating")])
+    assert not re.search(v1.poll.want.absent[0], terminating)  # v1's until held here: the bug
+    steps = _v2_steps()
+    for sid in ("s13-gone", "s13-gone-again"):
+        step = steps[sid]
+        for status in ("booting", "active", "unhealthy", "terminating"):
+            out = _instances_as_the_runner_captures(monkeypatch, [other, dict(row, status=status)])
+            assert _gone_matches(step, iid, out), (sid, status, out)  # keeps waiting
+        for instances in ([other], [other, dict(row, status="terminated")]):
+            out = _instances_as_the_runner_captures(monkeypatch, instances)
+            assert not _gone_matches(step, iid, out), (sid, out)  # gone: the poll holds
+        assert step.within >= 40 * 60
+
+
+def test_phase02_v2_session_fixes_from_the_read():
+    from cloudgpu.check import runner
+    from cloudgpu.local import up_flow
+
+    steps = _v2_steps()
+    ids = list(steps)
+    # s2-services-as-app: a wide user column; v1's cut name fails, the whole name passes.
+    svc = steps["s2-services-as-app"]
+    assert "ps -o user:20=,args=" in svc.remote
+    ok = ("cloudgpu-app         /lambda/nfs/v2p02/venvs/x64/comfyui/bin/python3 /lambda/nfs/v2p02/apps/comfyui/main.py\n"
+          "cloudgpu-app         node /lambda/nfs/v2p02/apps/ai-toolkit/ui/node_modules/.bin/next start\n")
+    assert runner.check_want(svc, 0, ok) == (True, "")
+    cut = ok.replace("cloudgpu-app        ", "cloudgp+")
+    assert runner.check_want(svc, 0, cut)[0] is False
+    # s6-install-fails: no Traceback want any more.
+    assert not any("Traceback" in p for p in steps["s6-install-fails"].want.absent)
+    # s6-up-fails: the 2.3-fix sentence, naming this instance, once.
+    iid = "6736335b0a1e4c2d9f8e7d6c5b4a3921"
+    upf = runner.fill_placeholders(steps["s6-up-fails"], {"instance_id": iid})
+    head = ("ERR Failed to recover comfyui: Service 'comfyui' didn't stay up after starting: activating/auto-restart, "
+            "restarts: 3 in 10s. Last journal lines:\n  ...\nRecovery failed (exit code 1)\n")
+    good = head + up_flow._still_billing("p02", iid) + "\nStep 4/8 stopped after 2m22s.\n"
+    assert runner.check_want(upf, 1, good) == (True, "")
+    assert runner.check_want(upf, 1, head + "Step 4/8 stopped after 2m22s.\n")[0] is False  # v1's output
+    assert runner.check_want(upf, 1, good + up_flow._still_billing("p02", iid) + "\n")[0] is False  # twice
+    assert runner.check_want(upf, 1, head + up_flow._still_billing("p02", "f" * 32) + "\n")[0] is False
+    # Bug D: straight after the install Ctrl-C, pip under ubuntu; fails naming one that is still running.
+    assert ids[ids.index("s10-ctrl-c-install") + 1] == "s10-pip-after-ctrl-c"
+    d = steps["s10-pip-after-ctrl-c"]
+    assert "pgrep -a -u ubuntu -f '[p]ip install'" in d.remote
+    assert runner.check_want(d, 0, "installer pgrep exit=1\n") == (True, "")
+    running = "41234 /lambda/nfs/v2p02/venvs/x64/ai-toolkit/bin/python -m pip install -r reqs.txt\ninstaller pgrep exit=0\n"
+    assert runner.check_want(d, 0, running)[0] is False
+    # s12-nothing-left looks under ubuntu too.
+    assert "-u cloudgpu-app,ubuntu" in steps["s12-nothing-left"].remote
+    assert runner.check_want(steps["s12-nothing-left"], 0, "sleep pgrep exit=1\ninstaller pgrep exit=1\n") == (True, "")
+    assert runner.check_want(steps["s12-nothing-left"], 0, "5150 sleep 3000\nsleep pgrep exit=0\ninstaller pgrep exit=1\n")[0] is False
+    # s8 (0.7-fix2): ComfyUI running first; the rebuild, CUDA torch, the service and no .nfs* after.
+    assert ids.index("s8-break-torch") < ids.index("s8-up-rebuilds") < ids.index("s8-torch-and-mark")
+    assert "Device or resource busy" in steps["s8-up-rebuilds"].want.absent
+    assert "^nfs leftovers: 0$" in steps["s8-torch-and-mark"].want.output
+    # s13-up (2.2-fix) follows the boot Ctrl-C, so it waits for that new instance and must get through step 2.
+    assert ids.index("s13-gone") < ids.index("s13-ctrl-c-boot") == ids.index("s13-up") - 1
+    assert "Cannot connect" in steps["s13-up"].want.absent and "Step 2/8 done in" in steps["s13-up"].want.output
+    # Ctrl-C windows moved from v1's step timings (v1: 75 s landed in step 4, 20 s would too).
+    assert steps["s10-ctrl-c-install"].after == 120
+    assert 165 <= steps["s10-ctrl-c-provision"].after <= 200
+    assert steps["s13-ctrl-c-setup"].after <= 6
+
+
+def test_phase02_v2_pinned_probe_profile_really_moves_the_node():
+    # v1's hook never fired: KJNodes unpinned, so provisioning left it alone. v2-probe-pin pins it to an older
+    # commit; s4-provision-pin must name that profile and want the move, and the survey wants the hook's probe.
+    steps = _v2_steps()
+    prov = steps["s4-provision-pin"]
+    assert prov.local[:2] == ["provision", "-P"] and prov.local[2].endswith("/cloudgpu/sessions/v2-probe-pin")
+    rev = re.search(r'custom_node\("https://github.com/kijai/ComfyUI-KJNodes", rev="([0-9a-f]{40})"\)',
+                    (PROBE_PIN / "provision.py").read_text()).group(1)
+    assert any(rev[:8] in p and "moving custom node ComfyUI-KJNodes" in p for p in prov.want.output)
+    assert '^KJNodes HEAD ' + rev[:8] in steps["s4-probe-survey"].want.output
+    assert any("probe-cnhook" in p for p in steps["s4-probe-survey"].want.output)
+    ids = list(steps)
+    assert ids.index("s3-plant-app-writable") < ids.index("s4-provision-pin") < ids.index("s4-probe-survey")
+    # Its comfylib is cloudgpu's template, unchanged (v1's stale copy would have failed provisioning).
+    template = Path(__file__).parent.parent / "src/cloudgpu/templates/comfyui/comfylib.py"
+    assert (PROBE_PIN / "comfylib.py").read_text() == template.read_text()
+    from cloudgpu.local import profiles
+    prof = profiles.load_profile(str(PROBE_PIN))
+    assert prof["name"] == "v2-probe-pin" and prof["apps"] == ["comfyui"]
+
+
+def test_phase02_v2_runs_against_the_fake(tmp_path, monkeypatch):
+    import dataclasses
+
+    def edit(st):
+        if st.kind == "interrupt":  # the fake's `up` ends first; never a race against a slow test machine
+            return dataclasses.replace(st, after=600.0)
+        if st.local and st.local[0] == "provision":  # the fake has no profiles: a fixed, missing one
+            return dataclasses.replace(st, local=["provision", "-P", str(tmp_path / "no-such-profile")])
+        st = _no_real_sleep(st, "s10-pip-settled", "sleep 10")
+        return _no_real_sleep(st, "s11-image", "sleep 5")
+
+    s, rc, verdict, alive, filesystems = _phase46_run(tmp_path, monkeypatch, "v2", session_path=PHASE02_V2, edit=edit)
+    by_status: dict[str, set[str]] = {}
+    for st in verdict["steps"]:
+        by_status.setdefault(st["status"], set()).add(st["id"])
+    assert by_status.get("manual", set()) == {st.id for st in s.steps if st.kind == "manual"}
+    assert by_status.get("pass", set()) == PHASE02_V2_FAKE_PASSES, by_status
+    assert "not-run" not in by_status, by_status
+    reasons = [st.get("reason", "") for st in verdict["steps"] if st["status"] == "fail"]
+    assert not any("raised" in r or "placeholder" in r.lower() or "no instance to run on" in r for r in reasons), reasons
+    assert rc == 1
+    assert verdict["teardown"]["ok"] is True, verdict["teardown"]
+    assert not alive and not filesystems  # nothing left billing; the session's own filesystem deleted
