@@ -2416,3 +2416,223 @@ def test_phase02_v3_runs_against_the_fake(tmp_path, monkeypatch):
     assert verdict["teardown"]["ok"] is True, verdict["teardown"]
     assert verdict["teardown_want"]["status"] == "pass", verdict["teardown_want"]
     assert not alive and not filesystems  # nothing left billing; the session's own filesystem deleted
+
+
+# --- phase02-v4: the last Phase 0 session, every Phase 0 line still open (item 02-session-v4) --------------------
+
+PHASE02_V4 = SESSIONS_DIR / "phase02-v4.toml"
+
+# Each [[step]]'s line, by its opening words as they are in instance-checks.md (line number in the comment).
+PHASE02_V4_LINES = {
+    "0.1": "Time the extra `migrate_ownership` takes on the NFS filesystem during install and recovery",  # 16
+    "0.2": ("`lora`'s snapshot fills `hf_cache` as `cloudgpu-app`, and ai-toolkit can read it",  # 23
+            "`qwen-image`'s snapshot works as `cloudgpu-app`",  # 24
+            "A custom node already cloned as `ubuntu` pulls as `cloudgpu-app` on the image's git version",  # 26
+            "Time the `hf_cache` ownership step on NFS, roughly a 50 GB cache"),  # 27
+    "0.9": ("A real `git pull` works as `cloudgpu-app` on a repository first cloned as `ubuntu`",  # 28
+            "A real UI build completes as `cloudgpu-app` on the NFS filesystem",  # 29
+            "Time the extra ownership walk over `app_dir` on NFS with a full `node_modules`"),  # 32
+    "0.10": ("A real ComfyUI and ai-toolkit install complete with pip as `cloudgpu-app`",  # 34
+             "Time the extra venv walks on NFS; one runs before every `-r` install"),  # 38
+    "0.3": "No instance needed, but needs the key, and costs nothing",  # 39
+    "0.3-fix": ("After a real termination, `status -C` and `down -C` on the tracked id reach a clear answer once the "
+                "instance list drops it"),  # 40
+}
+
+# What the fake can't express, so these steps fail on their want there (everything else not manual passes):
+#  - remote steps that read a real instance (owners and uids, cloudgpu-app, getent, GNU stat/find, the remote tool's
+#    own Python, huggingface_hub/transformers, node, /proc, a background watcher): stubs or absent here;
+#  - `up`/`provision`/`install` wants that name installer, provisioning and recovery output (the eight steps' work,
+#    the profiles' downloads, the sqlite3 rebuild) the fake never prints, and the person's own profiles;
+#  - the guard firing (`autoterminate 0.1` terminates nothing on the fake), so s9-gone times out, `status` reaches
+#    the shim (exit 0), and the teardown's `down` terminates a live instance: the teardown want fails too.
+#    test_phase02_v4_status_and_teardown_wants_decide_line_40_on_what_cloudgpu_prints covers those wants.
+#  What does pass: the arm, the probes' tidy-up (sudo's rm stubbed, nothing there to find) and the plain
+#  `install --app comfyui` (the fake's install prints "comfyui installed successfully!").
+PHASE02_V4_FAKE_PASSES = {"s7-remove-probes", "s8-install-comfyui", "s9-arm"}
+
+
+def _v4_steps():
+    return {st.id: st for st in session_mod.load(PHASE02_V4).steps}
+
+
+def test_phase02_v4_session_parses_and_dry_runs_clean():
+    from click.testing import CliRunner
+
+    from cloudgpu.check import runner
+    from cloudgpu.cli import cli
+
+    result = CliRunner().invoke(cli, ["check", "--dry-run", str(PHASE02_V4)])
+    assert result.exit_code == 0, result.output
+    assert "No problems found." in result.output
+    assert "teardown wants: output 'Instance {instance_id} is already gone; clearing it from this config\\.'" in result.output
+    s = session_mod.load(PHASE02_V4)
+    assert s.name == "phase02-v4"
+    assert s.config == "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-cfg/p02.toml"  # same as v3
+    assert s.profiles == ["/Users/joshuahill/.otto/runs/16/artifacts/v2-probe",
+                          "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk"]
+    assert s.delete_filesystem is True
+    steps = {st.id: st for st in s.steps}
+    # The manual made-up-id read first; the guard's termination, its gone poll and `status` last.
+    assert s.steps[0].id == "s0-made-up-id" and s.steps[0].kind == "manual"
+    assert [st.id for st in s.steps[-3:]] == ["s9-arm", "s9-gone", "s9-status"]
+    assert steps["s9-gone"].stop_on_fail and steps["s9-gone"].within >= 85 * 60
+    assert steps["s1-up"].stop_on_fail
+    assert runner.local_argv(steps["s7-up-recover"], s)[:3] == ["up", "-P", ""]
+    # The person's own profiles (gate 010 "Fix profiles"), by path, from the main checkout; no link step.
+    assert steps["s4-provision-lora"].local[-1] == "/Users/joshuahill/workspace/cloudgpu/profiles/lora"
+    assert steps["s5-provision-qwen-image"].local[-1] == "/Users/joshuahill/workspace/cloudgpu/profiles/qwen-image"
+    body = "\n".join(line for line in PHASE02_V4.read_text().splitlines() if not line.lstrip().startswith("#"))
+    assert not re.search(r"ln -s|_link_moved|venvs/(comfyui|ai-toolkit)\b", body)
+    # v3 kept as it was; none of v3's ticked lines' steps come back.
+    assert session_mod.load(PHASE02_V3).name == "phase02-v3"
+    assert not {"s10-ctrl-c-install", "s11-image", "s12-hang-pip", "s13-ctrl-c-boot"} & set(steps)
+    # The top comment says what to prepare by hand.
+    top = PHASE02_V4.read_text().split("\nname =")[0]
+    for needed in ("HF_TOKEN", "CIVITAI_TOKEN", "krea/Krea-2-Turbo", "flux-3-image-klein-comfy",
+                   "auto_terminate_hours", "from 4 to 6", "venvs/<arch>/<app>", "CLOUDGPU_VENV", "Fix profiles",
+                   "no leftover `v2p02`", "cloudgpu forget -C"):
+        assert needed in top, needed
+
+
+def test_phase02_v4_every_step_names_the_line_it_proves():
+    # drive-flow.md "On-instance checks": a step without a line-naming comment directly above it proves nothing.
+    lines = PHASE02_V4.read_text().splitlines()
+    starts = [n for n, line in enumerate(lines) if line.strip() == "[[step]]"]
+    assert len(starts) == len(session_mod.load(PHASE02_V4).steps)
+    bare = [lines[n + 1] for n in starts if n == 0 or not _LINE_COMMENT.match(lines[n - 1])]
+    assert not bare, f"steps with no line-naming comment directly above: {bare}"
+    named = [(m.group(1), m.group(2)) for line in lines if (m := re.match(r'^# (\S+) "([^"]+)"', line))]
+    allowed = {(item, w) for item, words in PHASE02_V4_LINES.items()
+               for w in ((words,) if isinstance(words, str) else words)}
+    assert set(named) <= allowed, set(named) - allowed
+    assert set(named) == allowed  # each open Phase 0 line has a step (line 40's `down -C` half: the teardown)
+    t = lines.index("[teardown]")
+    assert _LINE_COMMENT.match(lines[t - 1]) and lines[t - 1].startswith('# 0.3-fix "After a real termination')
+    if INSTANCE_CHECKS.exists():  # the driver's machine: each quote is the line's own words, exactly
+        text = INSTANCE_CHECKS.read_text()
+        missing = [(item, words) for item, words in named if words not in text]
+        assert not missing, missing
+
+
+def test_phase02_v4_made_up_id_text_has_nothing_a_shell_could_join():
+    # v3's copy of `curl ...; echo` picked up a stray `\;` and Lambda answered 400 invalid UUID (gate 034).
+    text = _v4_steps()["s0-made-up-id"].manual
+    commands = [line for line in text.splitlines() if line.lstrip().startswith("curl")]
+    assert len(commands) == 2, commands  # the made-up id, then this session's first instance
+    for command in commands:
+        assert ";" not in command and "\\" not in command, command
+        assert "<" not in command and ">" not in command, command  # no redirection a placeholder could become
+        assert command.startswith('curl -s -u "$LAMBDA_API_KEY:" https://cloud.lambda.ai/api/v1/instances/'), command
+    assert ";" not in text and "\\" not in text
+    made_up = commands[0].split("/instances/")[1].split()[0]
+    assert re.fullmatch(r"[0-9a-f]{32}", made_up), made_up  # well-formed, like the real ids
+    assert "global/object-does-not-exist" in text and "first instance" in text and "Launched" in text
+    assert "FIRST_INSTANCE_ID" in commands[1]
+
+
+def _cloudgpu_line40(tmp_path, args, *, mode, deadline_passed=True):
+    """`cloudgpu <args>` on config box against the fake, tracking fake-instance-1, as line 40's reads find it:
+    "gone" (Lambda has no such instance: 404), "stale" (per-id `active`, the list without it, as on 2026-12-09)
+    or "alive" (listed and active). The instance can't be reached over ssh (a gone machine's ssh)."""
+    import time
+
+    state = {"instance_id": "fake-instance-1", "ip": "192.0.2.1", "host": "ubuntu@192.0.2.1",
+             "persistent_dir": "/lambda/nfs/box-fs", "filesystem": "box-fs",
+             "auto_terminate_at": time.time() - (600 if deadline_passed else -3600)}
+    kw = {"instance_reads_then": "200_stale_active"} if mode == "stale" else {}
+    with FakeLambda(**kw) as fake:
+        if mode == "alive":
+            fake.add_instance()
+        result = run_cloudgpu(fake, tmp_path, args, state=state, pace=30,
+                              shim_env={"FAKE_SHIM_FAIL_ON": "mkdir -p", "FAKE_SHIM_FAIL_EXIT": "255"})
+    return result
+
+
+@pytest.mark.parametrize("mode", ["gone", "stale", "alive"])
+def test_phase02_v4_status_and_teardown_wants_decide_line_40_on_what_cloudgpu_prints(tmp_path, mode):
+    # Line 40: a clear answer once the list drops it, or UNKNOWN naming both reads; never ALIVE for an unlisted id.
+    from cloudgpu.check import runner
+
+    s = session_mod.load(PHASE02_V4)
+    status = _cloudgpu_line40(tmp_path / "status", ["status", "-C", "box"], mode=mode)
+    ok, why = runner.check_want(_v4_steps()["s9-status"], status.returncode, status.output)
+    down = _cloudgpu_line40(tmp_path / "down", ["down", "-C", "box", "-y", "--skip-sync"], mode=mode)
+    td = runner.Teardown(ok=down.returncode == 0, detail="", output=down.output, exit_code=down.returncode)
+    td_want = runner.check_teardown_want(s, td, {"instance_id": "fake-instance-1"})
+    flat = " ".join(down.output.split())
+    if mode == "gone":
+        assert ok, (why, status.output)
+        assert td_want.status == "pass", (td_want, down.output)
+    elif mode == "stale":
+        assert ok, (why, status.output)  # UNKNOWN naming both reads passes the status half
+        # `down` stops on UNKNOWN (exit 1): the want fails on the exit, and teardown.txt names both reads.
+        assert td_want.status == "fail" and td_want.reason == "exited 1, wanted 0", td_want
+        assert "Lambda disagrees with itself" in flat and "instance list doesn't have it" in flat, down.output
+    else:
+        assert not ok and "is OVERDUE" in why, (why, status.output)
+        assert td_want.status == "fail" and "Termination requested for fake-instance-1." in down.output, td_want
+    # An UNKNOWN that doesn't name both reads fails the status want.
+    bare = ("The auto-terminate deadline for config 'box' passed 10m ago, and the state of instance fake-instance-1 "
+            "couldn't be read: it may still be running and billing.\nCouldn't tell whether instance fake-instance-1 "
+            "is still there: HTTP 503\nCouldn't reach ubuntu@192.0.2.1 over ssh: the instance may be gone or still "
+            "booting.\n")
+    assert runner.check_want(_v4_steps()["s9-status"], 1, bare)[0] is False
+
+
+def _heredoc_python(remote: str) -> list[str]:
+    return re.findall(r"<<'PY'\n(.*?)\nPY\n", remote, re.S)
+
+
+def test_phase02_v4_embedded_python_compiles_and_names_what_the_remote_tool_has():
+    # A misnamed function would fail the timing step on the instance, hours in.
+    import ast
+
+    from cloudgpu.remote import arch, service, utils
+
+    steps = _v4_steps()
+    sources = {sid: _heredoc_python(st.remote) for sid, st in steps.items() if st.remote}
+    assert {sid for sid, py in sources.items() if py} == {"s4-lora-cache", "s5-qwen-snapshot", "s6-time-walks"}
+    modules = {"service": service, "utils": utils}
+    for sid, pys in sources.items():
+        for py in pys:
+            tree = ast.parse(py, filename=sid)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in modules:
+                    assert hasattr(modules[node.value.id], node.attr), f"{sid}: {node.value.id}.{node.attr}"
+    timing = sources["s6-time-walks"][0]
+    assert "from remote.arch import arch_venv_dir" in timing and hasattr(arch, "arch_venv_dir")
+    for name in ("migrate_ownership", "is_shared", "SHARED_MARKER", "seal_venv"):
+        assert f"service.{name}" in timing, name
+    assert "utils.is_sealed" in timing
+    # The real walk only once the marker is gone: the rm comes before the first timed call, for each tree.
+    assert timing.index("SHARED_MARKER") < timing.index("timed(f\"migrate_ownership")
+
+
+def test_phase02_v4_runs_against_the_fake(tmp_path, monkeypatch):
+    import dataclasses
+
+    def edit(st):
+        if st.local and st.local[0] == "provision":  # the fake has no profiles: a fixed, missing one
+            return dataclasses.replace(st, local=["provision", "-P", str(tmp_path / "no-such-profile")])
+        if st.id == "s9-gone":
+            return dataclasses.replace(st, within=240.0)
+        return st
+
+    # Every instance tool the scripts call stubbed: nothing runs as root, reads this machine's processes, or runs
+    # the remote tool's Python or a background watcher here.
+    s, rc, verdict, alive, filesystems = _phase46_run(
+        tmp_path, monkeypatch, "v4", session_path=PHASE02_V4, edit=edit,
+        extra_stubs=("pgrep", "python3", "setsid", "nohup", "getent", "stat", "find", "du", "node"))
+    by_status: dict[str, set[str]] = {}
+    for st in verdict["steps"]:
+        by_status.setdefault(st["status"], set()).add(st["id"])
+    assert by_status.get("manual", set()) == {"s0-made-up-id"}
+    assert by_status.get("pass", set()) == PHASE02_V4_FAKE_PASSES, by_status
+    assert "not-run" not in by_status, by_status  # _phase46_run clears stop_on_fail
+    reasons = [st.get("reason", "") for st in verdict["steps"] if st["status"] == "fail"]
+    assert not any("raised" in r or "placeholder" in r.lower() or "no instance to run on" in r for r in reasons), reasons
+    assert rc == 1
+    assert verdict["teardown"]["ok"] is True, verdict["teardown"]
+    assert verdict["teardown_want"]["status"] == "fail"  # the fake's instance was alive: `down` terminated it
+    assert not alive and not filesystems  # nothing left billing; the session's own filesystem deleted
