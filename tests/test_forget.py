@@ -163,3 +163,18 @@ def test_forget_reports_an_unusable_state_file_and_leaves_it(tmp_path, text):
     assert state_file.read_bytes() == text.encode()
     assert fake.requests == []
     assert_no_lambda_write(fake, result)
+
+
+def test_forget_refuses_while_the_listing_has_the_id_as_terminated(tmp_path):
+    """Catches: forgetting an id Lambda still lists at all; the spec refuses whenever the list has it, even
+    `terminated`, and forget goes ahead only once Lambda drops it from the list."""
+    state = tracked_state()
+    with FakeLambda(instance_reads_then="200_stale_active") as fake:
+        fake.add_instance(status="terminated", ip=False)  # fake-instance-1, listed as terminated
+        result = run_cloudgpu(fake, tmp_path, [*FORGET, "--yes"], state=state, pace=PACE)
+
+    assert result.returncode != 0, result.output
+    assert result.state_bytes == json.dumps(state).encode()
+    assert "'terminated'" in result.output, result.output
+    assert_each_read_once(fake)
+    assert_no_lambda_write(fake, result)

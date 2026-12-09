@@ -70,7 +70,15 @@ def run_forget(config_name: str, yes: bool) -> None:
         ip = listed.get("ip")
         display.info(escape(f"  the instance list: status '{listed.get('status')}'"
                             + (f" with ip {ip}" if ip else ", no ip")))
-    if liveness.kind_in_listing(listed) is not liveness.Kind.GONE:
+    if listed is not None and listed.get("status") == "terminated":
+        # Refused too, whatever the status: forget acts only once Lambda drops the id from its list.
+        display.error(
+            f"Lambda's instance list still has instance {escape(instance_id)}, as 'terminated'. Not forgetting it "
+            "while Lambda still lists it; once Lambda drops it from the list, 'cloudgpu forget "
+            f"-C {escape(config_name)}' will go ahead. Nothing was changed."
+        )
+        sys.exit(1)
+    if listed is not None:
         display.error(
             f"Lambda's instance list still has instance {escape(instance_id)}, so it may be running and billing. "
             f"Not forgetting it: 'cloudgpu down -C {escape(config_name)}' stops it. Nothing was changed."
