@@ -2636,3 +2636,189 @@ def test_phase02_v4_runs_against_the_fake(tmp_path, monkeypatch):
     assert verdict["teardown"]["ok"] is True, verdict["teardown"]
     assert verdict["teardown_want"]["status"] == "fail"  # the fake's instance was alive: `down` terminated it
     assert not alive and not filesystems  # nothing left billing; the session's own filesystem deleted
+
+
+# --- phase02-v5: phase02-v4's failed steps again, with the session's mistakes fixed (item 02-session-v5) ----------
+
+PHASE02_V5 = SESSIONS_DIR / "phase02-v5.toml"
+V4_INSTANCE_ID = "fdea614fea59414884341cec61b5c551"
+
+# Each [[step]]'s line, by its opening words as they are in instance-checks.md (line number in the comment).
+PHASE02_V5_LINES = {
+    "0.9": ("A real `git pull` works as `cloudgpu-app` on a repository first cloned as `ubuntu`",  # 28
+            "A real UI build completes as `cloudgpu-app` on the NFS filesystem"),  # 29
+    "0.10": "A real ComfyUI and ai-toolkit install complete with pip as `cloudgpu-app`",  # 34
+    "0.3": "No instance needed, but needs the key, and costs nothing",  # 39
+}
+
+# What the fake can't express, so these steps fail on their want there (everything else not manual passes):
+#  - remote steps that read a real instance (owners and uids, cloudgpu-app, getent, GNU stat/find, systemd's
+#    is-active, `sudo test`, node, /proc, a background watcher, the survey's Python on the watcher's log): stubs
+#    or absent here;
+#  - `up` wants that name installer, provisioning and recovery output (the eight steps' work, the sqlite3
+#    rebuild) the fake never prints.
+#  What does pass: the probes' tidy-up (sudo's rm stubbed, nothing there to find) and the plain
+#  `install --app comfyui` (the fake's install prints "comfyui installed successfully!").
+PHASE02_V5_FAKE_PASSES = {"s7-remove-probes", "s8-install-comfyui"}
+
+
+def _v5_steps():
+    return {st.id: st for st in session_mod.load(PHASE02_V5).steps}
+
+
+def test_phase02_v5_session_parses_and_dry_runs_clean():
+    from click.testing import CliRunner
+
+    from cloudgpu.check import runner
+    from cloudgpu.cli import cli
+
+    result = CliRunner().invoke(cli, ["check", "--dry-run", str(PHASE02_V5)])
+    assert result.exit_code == 0, result.output
+    assert "No problems found." in result.output
+    s = session_mod.load(PHASE02_V5)
+    assert s.name == "phase02-v5"
+    assert s.config == "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-cfg/p02.toml"  # same as v4
+    assert s.profiles == ["/Users/joshuahill/.otto/runs/16/artifacts/v2-probe",
+                          "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk"]
+    # Plain teardown: `down -y --skip-sync --delete-filesystem`, no want, no s9.
+    assert s.delete_filesystem is True
+    assert s.teardown_want is None
+    assert [st.id for st in s.steps] == [
+        "s0-terminated-reads", "s1-up", "s2-arch-env", "s2-clones", "s7-plant", "s7-up-recover", "s7-survey",
+        "s7-remove-probes", "s8-env-watch", "s8-install-comfyui", "s8-env-survey"]
+    steps = {st.id: st for st in s.steps}
+    assert steps["s0-terminated-reads"].kind == "manual"
+    assert steps["s1-up"].stop_on_fail
+    assert runner.local_argv(steps["s7-up-recover"], s)[:3] == ["up", "-P", ""]
+    # No provision step (no tokens, no profile prep); v4 kept as it was.
+    assert not any(st.local and st.local[0] == "provision" for st in s.steps)
+    assert session_mod.load(PHASE02_V4).name == "phase02-v4"
+    # s7-up-recover, s7-remove-probes, s8-install-comfyui, s1-up and s2-clones as v4.
+    v4 = _v4_steps()
+    for sid in ("s1-up", "s2-clones", "s7-up-recover", "s8-install-comfyui"):
+        assert steps[sid].want == v4[sid].want and steps[sid].local == v4[sid].local and \
+            steps[sid].remote == v4[sid].remote, sid
+    # Recovery must bring ai-toolkit back running.
+    assert "running: .*ai-toolkit" in steps["s7-up-recover"].want.output
+    assert "^ai-toolkit after recovery: active$" in steps["s7-survey"].want.output
+    # The top comment says what to prepare by hand, the time and the cost.
+    top = PHASE02_V5.read_text().split("\nname =")[0]
+    for needed in ("no leftover `v2p02`", "running or terminating", "1-1.5", "$2-3", "auto_terminate_hours",
+                   "down -y --skip-sync --delete-filesystem"):
+        assert needed in top, needed
+
+
+def test_phase02_v5_every_step_names_the_line_it_proves():
+    lines = PHASE02_V5.read_text().splitlines()
+    starts = [n for n, line in enumerate(lines) if line.strip() == "[[step]]"]
+    assert len(starts) == len(session_mod.load(PHASE02_V5).steps)
+    bare = [lines[n + 1] for n in starts if n == 0 or not _LINE_COMMENT.match(lines[n - 1])]
+    assert not bare, f"steps with no line-naming comment directly above: {bare}"
+    named = [(m.group(1), m.group(2)) for line in lines if (m := re.match(r'^# (\S+) "([^"]+)"', line))]
+    allowed = {(item, w) for item, words in PHASE02_V5_LINES.items()
+               for w in ((words,) if isinstance(words, str) else words)}
+    assert set(named) == allowed, (set(named) ^ allowed)
+    if INSTANCE_CHECKS.exists():  # the driver's machine: each quote is the line's own words, exactly
+        text = INSTANCE_CHECKS.read_text()
+        missing = [(item, words) for item, words in named if words not in text]
+        assert not missing, missing
+
+
+def test_phase02_v5_manual_curl_lines_are_complete_and_have_nothing_a_shell_could_join():
+    # v4's copy dropped `instances/` and Lambda answered "endpoint doesn't exist" (gate 038).
+    text = _v5_steps()["s0-terminated-reads"].manual
+    commands = [line for line in text.splitlines() if "curl" in line and "LAMBDA_API_KEY:" in line]
+    assert len(commands) == 2, commands  # phase02-v4's instance, then this session's own
+    for command in commands:
+        assert command == command.strip() and command.startswith("curl "), command
+        assert ";" not in command and "\\" not in command, command
+        assert "<" not in command and ">" not in command and "{" not in command, command
+        assert "/api/v1/instances/" in command, command
+        assert command.startswith('curl -s -u "$LAMBDA_API_KEY:" https://cloud.lambda.ai/api/v1/instances/'), command
+    assert ";" not in text and "\\" not in text
+    assert commands[0].split("/instances/")[1].split()[0] == V4_INSTANCE_ID
+    assert V4_INSTANCE_ID in text
+    assert "THIS_SESSION_INSTANCE_ID" in commands[1] and "Launched" in text
+    for answer in ("global/object-does-not-exist", '"status": "terminated"', '"status": "active"'):
+        assert answer in text, answer
+
+
+def test_phase02_v5_s7_plant_stops_ai_toolkit_before_the_rm():
+    from cloudgpu.remote.apps.aitoolkit import AIToolkitInstaller
+
+    unit = AIToolkitInstaller.name.fget(None)  # service_spec()'s "name": the systemd unit install_service writes
+    assert unit == "ai-toolkit"
+    st = _v5_steps()["s7-plant"]
+    stop = st.remote.index(f"sudo systemctl stop {unit} ")
+    assert stop < st.remote.index("rm -rf $S/build")
+    assert st.remote.index(f"systemctl is-active {unit}") < st.remote.index("rm -rf $S/build")
+    for wanted in ("^stopped ai-toolkit$", "^ai-toolkit: inactive$", "^sqlite3 build gone$",
+                   r"^\.nfs files under sqlite3: 0$", "^removed sqlite3.s build$"):
+        assert wanted in st.want.output, wanted
+    assert "{persistent_dir}/apps/ai-toolkit/ui/node_modules/sqlite3/build" in st.want.file_absent
+
+
+def test_phase02_v5_s8_survey_judges_values_from_the_watchers_log(tmp_path):
+    # The survey's Python, run here on a log shaped as v4's 19-s8-env-survey with values: the image's LANG at
+    # cloudgpu-app's pip passes, the login's LC_TERMINAL or LD_LIBRARY_PATH fails, a LANG the image lacks fails.
+    import ast
+    import subprocess
+    import sys
+
+    steps = _v5_steps()
+    sources = {sid: _heredoc_python(st.remote) for sid, st in steps.items() if st.remote}
+    assert {sid for sid, py in sources.items() if py} == {"s8-env-survey"}
+    py = sources["s8-env-survey"][0]
+    ast.parse(py, filename="s8-env-survey")
+    (tmp_path / "locale").write_text('LANG=C.UTF-8\n')
+    (tmp_path / "login").write_text("LANG=C.UTF-8\nLC_TERMINAL=iTerm2\n")
+    ok_log = (
+        "seen pid 1 user=ubuntu env=[LANG=C.UTF-8 LC_TERMINAL=iTerm2] cmd=python3 -m remote install --app comfyui\n"
+        "seen pid 2 user=ubuntu env=[] cmd=/d/venvs/x64/comfyui/bin/python3 /d/venvs/x64/comfyui/bin/pip install "
+        "--no-deps torchvision\n"
+        "parent of pid 2: pid 1 user=ubuntu env=[LANG=C.UTF-8 LC_TERMINAL=iTerm2] cmd=python3 -m remote\n"
+        "seen pid 4 user=cloudgpu-app env=[LANG=C.UTF-8] cmd=/d/venvs/x64/comfyui/bin/python3 "
+        "/d/venvs/x64/comfyui/bin/pip install --dry-run --quiet\n"
+        "parent of pid 4: pid 3 user=root env=[] cmd=sudo -n -H -u cloudgpu-app -- /bin/sh -c umask 002\n")
+
+    def survey(log_text):
+        (tmp_path / "log").write_text(log_text)
+        out = subprocess.run([sys.executable, "-c", py, str(tmp_path / "log"), str(tmp_path / "locale"),
+                              str(tmp_path / "login")], capture_output=True, text=True, check=True).stdout
+        # The step's want, on that output plus the shell's lines.
+        from cloudgpu.check import runner
+        return out, runner.check_want(steps["s8-env-survey"], 0, "sudo pam: 7:session required pam_env.so\n" + out)
+
+    out, (ok, why) = survey(ok_log)
+    assert ok, (why, out)
+    assert "LANG: login C.UTF-8, image C.UTF-8: the same value" in out
+    assert "login variables the image's locale file doesn't set: LC_TERMINAL" in out
+    for bad in ("env=[LANG=C.UTF-8 LC_TERMINAL=iTerm2] cmd=/d/venvs/x64/comfyui/bin/python3 "
+                "/d/venvs/x64/comfyui/bin/pip install --dry-run",
+                "env=[LANG=C.UTF-8 LD_LIBRARY_PATH=/usr/local/cuda/lib64] cmd=/d/venvs/x64/comfyui/bin/python3 "
+                "/d/venvs/x64/comfyui/bin/pip install --dry-run",
+                "env=[LANG=en_US.UTF-8] cmd=/d/venvs/x64/comfyui/bin/python3 /d/venvs/x64/comfyui/bin/pip install "
+                "--dry-run"):
+        out, (ok, why) = survey(ok_log.replace(
+            "env=[LANG=C.UTF-8] cmd=/d/venvs/x64/comfyui/bin/python3 /d/venvs/x64/comfyui/bin/pip install --dry-run",
+            bad))
+        assert not ok and "pip FROM-LOGIN pid 4 user=cloudgpu-app" in out, (bad, out)
+
+
+def test_phase02_v5_runs_against_the_fake(tmp_path, monkeypatch):
+    # Every instance tool the scripts call stubbed: nothing runs as root, reads this machine's processes, or runs
+    # the survey's Python or a background watcher here.
+    s, rc, verdict, alive, filesystems = _phase46_run(
+        tmp_path, monkeypatch, "v5", session_path=PHASE02_V5,
+        extra_stubs=("pgrep", "python3", "setsid", "nohup", "getent", "stat", "find", "du", "node"))
+    by_status: dict[str, set[str]] = {}
+    for st in verdict["steps"]:
+        by_status.setdefault(st["status"], set()).add(st["id"])
+    assert by_status.get("manual", set()) == {"s0-terminated-reads"}
+    assert by_status.get("pass", set()) == PHASE02_V5_FAKE_PASSES, by_status
+    assert "not-run" not in by_status, by_status  # _phase46_run clears stop_on_fail
+    reasons = [st.get("reason", "") for st in verdict["steps"] if st["status"] == "fail"]
+    assert not any("raised" in r or "placeholder" in r.lower() or "no instance to run on" in r for r in reasons), reasons
+    assert rc == 1
+    assert verdict["teardown"]["ok"] is True, verdict["teardown"]
+    assert not alive and not filesystems  # `down` terminated the instance and deleted the session's filesystem

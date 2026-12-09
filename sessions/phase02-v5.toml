@@ -1,0 +1,343 @@
+# Phase 0 on a real instance, session v5: a short rerun of what phase02-v4 failed because the session was wrong,
+# not cloudgpu (check-runs/phase02-v4-20261209T133001Z, gate 038 "fix the session"). By their line numbers in
+# ~/.otto/runs/16/artifacts/instance-checks.md: line 28's hook half and line 29's "the user of the sqlite3 source
+# rebuild" (s7, now with the ai-toolkit service stopped before sqlite3's build goes: v4's `rm -rf` ran while the
+# UI held node_sqlite3.node open, NFS left a `.nfs…` file, and recovery's rebuild hit EBUSY on it); line 34's
+# environment half (s8, now printing values, the image's /etc/default/locale and sudo's pam_env lines); and line
+# 39's terminated-instance read, by hand (s0). s1-up and s2 are the setup s7 and s8 stand on; s2-arch-env's
+# `uname -m` keeps line 34's aarch64 half shown if Lambda gives a GH200 (the session doesn't wait for one).
+# Made from phase02-v4.toml (kept as it was). Not here: line 23, the real profiles, the timings, v4's s3-s6, s9.
+#   cloudgpu check --dry-run sessions/phase02-v5.toml   # spends nothing
+#   cloudgpu check sessions/phase02-v5.toml             # ~1-1.5 h; the dry run prints the timeout ceiling
+# Time and cost: about 1-1.5 instance-hours on one instance, roughly $2-3 at Lambda's A100 on-demand price
+# ($1.99/h in v4). Most of it is the fresh install (v4's s1-up: 64 min with the boot); then the recovery's UI
+# rebuild with a sqlite3 compile (~10 min), ComfyUI's install for s8 (v4: under a minute) and the surveys (seconds
+# each). Every step timeout is a ceiling: the fresh `up` 90 min, the recovery `up` 45, the install 30, the rest
+# 2-5 each; their sum (the dry run's ceiling, about 3 h) stays under the config's 6 h billing cap.
+#
+# Teardown is plain `down -y --skip-sync --delete-filesystem` on the session's own instance (still running: no
+# guard termination this time, line 40 is shown), deleting v2p02 (the session's own filesystem, never yours).
+#
+# Before running (by hand):
+#   - `cloudgpu lambda filesystems`: no leftover `v2p02`. One there would be reused, not refused, but then s1-up is
+#     not the fresh install it is read as (first clone as ubuntu, sqlite3 rebuilt on the install).
+#   - `cloudgpu lambda instances`: no instance of this config (p02) running or terminating.
+#   - Nothing else: no tokens and no profile prep (only the session's own probe profiles run). The config is
+#     ~/.otto/runs/16/artifacts/v2-probe-cfg/p02.toml as in v4, already at `auto_terminate_hours = 6` (4 or more is
+#     enough), so no edit; filesystem v2p02, no [sync].
+#   - Run it from the main checkout (~/workspace/cloudgpu) after this lands.
+#   - s0-terminated-reads is yours to answer: phase02-v4's instance any time, this session's own after teardown.
+#
+# How the probes read: a planted git hook, if git runs in that checkout, writes /tmp/probe-<name>-<uid>. A file
+# ending in ubuntu's uid (1000) is a failure; cloudgpu-app's uid is read on the instance, never assumed.
+#
+# A bare `up` is `up -P ""`: the runner adds the session's profiles to an `up` with no -P, and the recovery here
+# must provision nothing.
+name = "phase02-v5"
+config = "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-cfg/p02.toml"
+profiles = ["/Users/joshuahill/.otto/runs/16/artifacts/v2-probe", "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk"]
+
+# The teardown: plain `down`, terminating the session's running instance and deleting v2p02. No want.
+[teardown]
+delete_filesystem = true
+
+# --- 0. No instance, needs only the key, costs nothing (by hand) ---------------------------------------------------
+
+# 0.3 "No instance needed, but needs the key, and costs nothing" (the terminated-instance read; the made-up-id half is shown)
+[[step]]
+id = "s0-terminated-reads"
+# First so a stop later in the run can't mark it not-run. cloudgpu has no command that reads one instance by id.
+# One complete command per line, the id already in it where it is known, nothing a shell could join to it: v4's
+# copy dropped `instances/` from the URL and Lambda answered "global/not-found ... The endpoint ... doesn't exist."
+manual = '''In your own shell, with LAMBDA_API_KEY set (never paste its value), copy each curl line below whole and run it on its own. Each must keep /api/v1/instances/ in its URL: last time the copy lost "instances/" and Lambda answered "global/not-found" with "The endpoint ... doesn't exist", which says nothing about the instance.
+
+Any time: phase02-v4's instance, terminated with its teardown on 2026-12-09.
+
+curl -s -u "$LAMBDA_API_KEY:" https://cloud.lambda.ai/api/v1/instances/fdea614fea59414884341cec61b5c551 | python3 -m json.tool
+
+After this session's teardown: this session's own instance. Put its id (s1-up's transcript, the line starting "Launched" and the 32-hex id after it) in place of THIS_SESSION_INSTANCE_ID, and run this line on its own:
+
+curl -s -u "$LAMBDA_API_KEY:" https://cloud.lambda.ai/api/v1/instances/THIS_SESSION_INSTANCE_ID | python3 -m json.tool
+
+What each possible answer looks like:
+  - gone: "code": "global/object-does-not-exist" with "message": "Specified instance does not exist." (a 404)
+  - kept as terminated: a "data" object holding the id and "status": "terminated"
+  - still active (as b8b05005 answered on 2026-12-09): a "data" object holding the id and "status": "active"
+
+Send both answers, saying which of the three each was.'''
+
+# --- 1. Fresh install of both apps ----------------------------------------------------------------------------------
+
+# 0.9 "A real `git pull` works as `cloudgpu-app` on a repository first cloned as `ubuntu`" (the clones, first as ubuntu)
+# 0.9 "A real UI build completes as `cloudgpu-app` on the NFS filesystem" (the fresh build, sqlite3 rebuilt if the prebuilt won't load)
+# 0.10 "A real ComfyUI and ai-toolkit install complete with pip as `cloudgpu-app`" (the install, on whichever arch Lambda gives)
+[[step]]
+id = "s1-up"
+# A100 or GH200, whichever has capacity: the session doesn't wait for a GH200. Everything after stands on this.
+local = ["up"]
+want = { exit = 0, output = ['Launched [0-9a-f]{32}', '(?s)Step 1/8: find or launch the instance.*Step 4/8: make apps match.*Step 4/8 done in .*Step 5/8: provision.*Step 8/8: report', 'Installing UI dependencies \(npm install\)', "Provisioning 'v2-probe'", "Provisioning 'v2-probe-aitk'", 'running: .*comfyui', 'running: .*ai-toolkit', "Config '.*' is up"], absent = ['Traceback', 'Enter passphrase', '(?i)connection (was )?lost', "(?i)couldn't .* as cloudgpu-app"] }
+timeout = "90m"
+stop_on_fail = true
+
+# --- 2. What the install left ----------------------------------------------------------------------------------------
+
+# 0.10 "A real ComfyUI and ai-toolkit install complete with pip as `cloudgpu-app`" ("including `aarch64` sdist compiles"; what the login environment holds)
+[[step]]
+id = "s2-arch-env"
+# The aarch64 half is shown only if Lambda gave a GH200 (arch: aarch64): then the wheels pip built from source
+# during s1-up's install are listed from the installer's pip cache, and s1-up exiting 0 is the compile completing.
+# On x86_64 the half stays open. The login environment's locale and LD_LIBRARY_PATH values are printed and kept in
+# /tmp/v5-login-env for s8-env-survey, which compares them with what reached the install's pip processes.
+remote = '''
+cd /
+echo "arch: $(uname -m)"
+echo "login env: LANG=${LANG-unset} LC_ALL=${LC_ALL-unset} LD_LIBRARY_PATH=${LD_LIBRARY_PATH-unset}"
+env | grep -E '^(LANG|LANGUAGE|LC_[A-Z_]+|LD_LIBRARY_PATH)=' | sort > /tmp/v5-login-env
+sed 's/^/login value: /' /tmp/v5-login-env
+W=$(find "$HOME/.cache/pip/wheels" -name '*.whl' 2>/dev/null | sed 's|.*/||' | sort)
+echo "wheels pip built from source during the install: $(printf '%s\n' $W | grep -c .)"
+printf '%s\n' $W | grep . | sed 's/^/built: /'
+echo "end of survey"
+'''
+want = { exit = 0, output = ['^arch: (x86_64|aarch64)$', '^login env: LANG=', '^wheels pip built from source during the install: \d+$'] }
+timeout = "3m"
+
+# 0.9 "A real `git pull` works as `cloudgpu-app` on a repository first cloned as `ubuntu`" (first cloned as ubuntu; `git config --global` in the real APP_HOME)
+# 0.9 "A real UI build completes as `cloudgpu-app` on the NFS filesystem" (who compiled s1-up's sqlite3, if it was rebuilt)
+[[step]]
+id = "s2-clones"
+# The apps' clones as s1-up left them (clone_repo runs as ubuntu, then the pinned checkout as cloudgpu-app),
+# cloudgpu-app's home from passwd, and where its git keeps safe.directory (trust_repo_as_app's
+# `git config --global`). sqlite3: compiled objects (*.o) exist only after a source build; their owner is the
+# user that compiled them. s7 forces a rebuild in any case.
+remote = '''
+cd /; D={persistent_dir}
+for a in comfyui ai-toolkit; do echo "$a clone .git owner: $(stat -c %U $D/apps/$a/.git)"; done
+H=$(getent passwd cloudgpu-app | cut -d: -f6); echo "APP_HOME from passwd: $H"
+echo ".gitconfig: $(sudo stat -c '%U %a %n' $H/.gitconfig)"
+sudo -u cloudgpu-app -H sh -c 'cd / && git config --global --show-origin --get-all safe.directory' | sed 's/^/safe.directory /'
+S=$D/apps/ai-toolkit/ui/node_modules/sqlite3
+echo "s1-up's sqlite3: .node owned by $(sudo find $S/build -name '*.node' -printf '%u ' 2>/dev/null); compiled objects: $(sudo find $S/build -name '*.o' 2>/dev/null | wc -l), owned by $(sudo find $S/build -name '*.o' -printf '%u\n' 2>/dev/null | sort -u | tr '\n' ' ')"
+echo "end of survey"
+'''
+want = { exit = 0, output = ['^comfyui clone \.git owner: ubuntu$', '^ai-toolkit clone \.git owner: ubuntu$', '^APP_HOME from passwd: /var/lib/cloudgpu-app$', '^\.gitconfig: cloudgpu-app \d+ /var/lib/cloudgpu-app/\.gitconfig$', '^safe\.directory file:/var/lib/cloudgpu-app/\.gitconfig\s+/\S+/apps/comfyui$', '^safe\.directory file:/var/lib/cloudgpu-app/\.gitconfig\s+/\S+/apps/ai-toolkit$'] }
+timeout = "3m"
+
+# --- 7. Recovery: ComfyUI's pinned checkout as cloudgpu-app, and a forced sqlite3 source rebuild (v4's s7 again) ---
+
+# 0.9 "A real `git pull` works as `cloudgpu-app` on a repository first cloned as `ubuntu`" (a checkout off its pin, and hooks)
+# 0.9 "A real UI build completes as `cloudgpu-app` on the NFS filesystem" (forcing the sqlite3 source rebuild)
+[[step]]
+id = "s7-plant"
+# First the ai-toolkit service stops (its unit is `ai-toolkit`: remote/apps/aitoolkit.py's service_spec names it
+# after the app, and remote/service.py's install_service writes /etc/systemd/system/<name>.service). In v4 the
+# running UI held sqlite3's node_sqlite3.node open, so on NFS the `rm -rf` left a `.nfs…` silly-rename file
+# ("Directory not empty") and recovery's rebuild hit EBUSY on it. Then as v4: ComfyUI's clone is ubuntu's
+# (s2-clones); as cloudgpu-app, move it one commit off its pin, then plant the hooks, so recovery's pinned checkout
+# (checkout_pin_as_app, never a pull) fires them moving it back. sqlite3's build directory goes (as root), so
+# require('sqlite3') fails and _ensure_sqlite3 takes the source rebuild on any image, without changing cloudgpu;
+# the want also requires the directory really gone and no `.nfs*` file left anywhere under sqlite3. .next goes
+# aside, so recovery rebuilds the UI. The mark file dates the plant: s7-survey reads only what is newer. Recovery
+# (s7-up-recover) starts the service again.
+remote = '''
+cd /; D={persistent_dir}; C=$D/apps/comfyui; UI=$D/apps/ai-toolkit/ui; S=$UI/node_modules/sqlite3
+sudo rm -f /tmp/probe-* /tmp/v5-plant-mark
+sudo systemctl stop ai-toolkit && echo "stopped ai-toolkit"
+echo "ai-toolkit: $(systemctl is-active ai-toolkit)"
+P=$(sudo -u cloudgpu-app -H git -C $C rev-parse HEAD); echo "$P" | sudo tee /tmp/v5-comfyui-pin >/dev/null; echo "ComfyUI HEAD (its pin) $P"
+echo "ComfyUI .git owner: $(stat -c %U $C/.git)"
+sudo -u cloudgpu-app -H git -C $C checkout -q --detach HEAD~1 && echo "MOVED off its pin to $(sudo -u cloudgpu-app -H git -C $C rev-parse HEAD)"
+for h in reference-transaction post-checkout; do
+  sudo -u cloudgpu-app sh -c 'printf "#!/bin/sh\ntouch /tmp/probe-apphook-\$(id -u)\n" > "$1/hooks/$2" && chmod +x "$1/hooks/$2"' sh "$C/.git" "$h" && echo "PLANTED: apphook $h"
+done
+echo "sqlite3 build before: $(sudo find $S/build -name '*.node' -printf '%u %p ' 2>/dev/null)"
+sudo rm -rf $S/build && echo "removed sqlite3's build"
+if sudo test -e $S/build; then echo "sqlite3 build STILL THERE"; else echo "sqlite3 build gone"; fi
+echo ".nfs files under sqlite3: $(sudo find $S -name '.nfs*' 2>/dev/null | wc -l)"
+sudo mv $UI/.next $UI/.next.aside && echo "moved .next aside"
+sudo touch /tmp/v5-plant-mark && echo "marked"
+'''
+want = { exit = 0, output = ['^stopped ai-toolkit$', '^ai-toolkit: inactive$', '^ComfyUI HEAD \(its pin\) [0-9a-f]{40}$', '^ComfyUI \.git owner: ubuntu$', '^MOVED off its pin to [0-9a-f]{40}$', '^PLANTED: apphook reference-transaction$', '^PLANTED: apphook post-checkout$', "^removed sqlite3.s build$", '^sqlite3 build gone$', '^\.nfs files under sqlite3: 0$', '^moved \.next aside$', '^marked$'], absent = ['STILL THERE'], file_absent = ['/tmp/probe-*', '{persistent_dir}/apps/ai-toolkit/ui/node_modules/sqlite3/build'] }
+timeout = "5m"
+
+# 0.9 "A real UI build completes as `cloudgpu-app` on the NFS filesystem" (the forced sqlite3 source rebuild)
+# 0.9 "A real `git pull` works as `cloudgpu-app` on a repository first cloned as `ubuntu`" (recovery's pinned checkout)
+[[step]]
+id = "s7-up-recover"
+# As v4. Recovery's install_service starts ai-toolkit again: its `running:` line is the service back.
+local = ["up", "-P", ""]
+want = { exit = 0, output = ['UI not fully built, building', 'Installing UI dependencies \(npm install\)', 'sqlite3 prebuilt binary is incompatible with this system.s glibc; rebuilding from source', 'sqlite3 rebuilt from source', 'Building UI \(next build\)', 'running: .*comfyui', 'running: .*ai-toolkit', "Config '.*' is up"], absent = ['Traceback', 'sqlite3 still fails to load', 'Launched '] }
+timeout = "45m"
+
+# 0.9 "A real UI build completes as `cloudgpu-app` on the NFS filesystem" (who rebuilt sqlite3)
+# 0.9 "A real `git pull` works as `cloudgpu-app` on a repository first cloned as `ubuntu`" (who ran git, and HEAD back at its pin)
+[[step]]
+id = "s7-survey"
+# As v4, plus the ai-toolkit service's state after recovery.
+remote = '''
+cd /; D={persistent_dir}; U=$(id -u cloudgpu-app); C=$D/apps/comfyui; UI=$D/apps/ai-toolkit/ui; S=$UI/node_modules/sqlite3
+echo "cloudgpu-app uid $U, ubuntu uid $(id -u ubuntu)"
+echo "ai-toolkit after recovery: $(systemctl is-active ai-toolkit)"
+ls -ln /tmp/probe-* 2>/dev/null
+for f in /tmp/probe-*; do [ -e "$f" ] || continue; case "$f" in *-"$U") echo "ran as cloudgpu-app: $f";; *) echo "NOT-APP: $f";; esac; done
+H=$(sudo -u cloudgpu-app -H git -C $C rev-parse HEAD); echo "ComfyUI HEAD $H"
+[ "$H" = "$(cat /tmp/v5-comfyui-pin)" ] && echo "ComfyUI back at its pin"
+sudo find $S/build -newer /tmp/v5-plant-mark -name '*.node' -printf 'sqlite3 rebuilt by: %u (%p)\n' 2>/dev/null
+echo "sqlite3 objects compiled since the plant: $(sudo find $S/build -newer /tmp/v5-plant-mark -name '*.o' 2>/dev/null | wc -l), owned by: $(sudo find $S/build -newer /tmp/v5-plant-mark -name '*.o' -printf '%u\n' 2>/dev/null | sort -u | tr '\n' ' ')"
+N=$(ls -d $D/apps/node-*/bin 2>/dev/null | head -1); echo "node dir: $N"
+sudo -u cloudgpu-app -H env PATH="$N:/usr/bin:/bin" node -e 'require(process.argv[1] + "/node_modules/sqlite3"); console.log("sqlite3 loads as cloudgpu-app")' "$UI"
+echo "end of survey"
+'''
+want = { exit = 0, output = ['^ai-toolkit after recovery: active$', '^ran as cloudgpu-app: /tmp/probe-apphook-\d+$', '^ComfyUI back at its pin$', '^sqlite3 rebuilt by: cloudgpu-app \(', '^sqlite3 objects compiled since the plant: [1-9]\d*, owned by: cloudgpu-app $', '^sqlite3 loads as cloudgpu-app$'], absent = ['^NOT-APP', '^sqlite3 rebuilt by: (?!cloudgpu-app )'], file_absent = ['/tmp/probe-*-1000'] }
+timeout = "3m"
+
+# 0.9 "A real UI build completes as `cloudgpu-app` on the NFS filesystem" (its tidy-up: the hooks, the aside .next, the marks)
+[[step]]
+id = "s7-remove-probes"
+remote = '''
+cd /; D={persistent_dir}; C=$D/apps/comfyui
+sudo rm -f $C/.git/hooks/reference-transaction $C/.git/hooks/post-checkout /tmp/probe-* /tmp/v5-plant-mark /tmp/v5-comfyui-pin
+sudo rm -rf $D/apps/ai-toolkit/ui/.next.aside
+echo "removed"
+'''
+want = { exit = 0, output = ['^removed$'], file_absent = ['{persistent_dir}/apps/comfyui/.git/hooks/reference-transaction', '{persistent_dir}/apps/comfyui/.git/hooks/post-checkout', '{persistent_dir}/apps/ai-toolkit/ui/.next.aside', '/tmp/probe-*'] }
+timeout = "3m"
+
+# --- 8. What reaches the install's processes from the login environment (v4's s8 again, with values) ------------
+
+# 0.10 "A real ComfyUI and ai-toolkit install complete with pip as `cloudgpu-app`" ("with no `LANG` or `LD_LIBRARY_PATH` from the login environment"; the watcher)
+[[step]]
+id = "s8-env-watch"
+# A watcher, as root so it can read any user's /proc/<pid>/environ, for up to 30 minutes: for every process of the
+# install (the remote tool itself, each venv pip install, cloudgpu-app's `pip install --dry-run`), the VALUES of
+# LANG, LANGUAGE, LC_* and LD_LIBRARY_PATH its environment holds, and the same for its parent (for cloudgpu-app's
+# pip, the `sudo -n -H -u cloudgpu-app` that started it). v4 printed names only, so it couldn't tell a LANG from
+# the login from the image's. setsid and the closed descriptors let it outlive this step's ssh. s8-env-survey
+# stops it.
+remote = '''
+cd /
+sudo rm -f /tmp/v5-env.log /tmp/v5-env-watch.stop /tmp/v5-env-seen.*
+sudo tee /tmp/v5-env-watch.sh >/dev/null <<'SH'
+envof() { tr '\0' '\n' < /proc/$1/environ 2>/dev/null | grep -E '^(LANG|LANGUAGE|LC_[A-Z_]+|LD_LIBRARY_PATH)=' | sort | tr '\n' ' '; }
+cmdof() { tr '\0\n' '  ' < /proc/$1/cmdline 2>/dev/null | cut -c1-200; }
+end=$(( $(date +%s) + 1800 ))
+while [ "$(date +%s)" -lt "$end" ] && [ ! -e /tmp/v5-env-watch.stop ]; do
+  for p in $(pgrep -f '/venvs/[^ ]+/bin/pip3? install|python3 -m remote .*install'); do
+    c=$(cmdof $p)
+    [ -n "$c" ] || continue
+    k=/tmp/v5-env-seen.$p.$(printf '%s' "$c" | cksum | cut -d' ' -f1)
+    [ -e "$k" ] && continue
+    : > "$k"
+    u=$(stat -c %U /proc/$p 2>/dev/null) || continue
+    e=$(envof $p)
+    pp=$(awk '/^PPid:/ {print $2}' /proc/$p/status 2>/dev/null)
+    pu=$(stat -c %U /proc/$pp 2>/dev/null)
+    pe=$(envof $pp)
+    pc=$(cmdof $pp)
+    echo "seen pid $p user=$u env=[${e% }] cmd=$c" >> /tmp/v5-env.log
+    echo "parent of pid $p: pid $pp user=$pu env=[${pe% }] cmd=$pc" >> /tmp/v5-env.log
+  done
+  sleep 0.2
+done
+SH
+sudo setsid nohup sh /tmp/v5-env-watch.sh </dev/null >/dev/null 2>&1 &
+sleep 1
+echo "watcher: $(pgrep -f '[v]5-env-watch.sh' | head -1)"
+'''
+want = { exit = 0, output = ['^watcher: \d+$'] }
+timeout = "2m"
+
+# 0.10 "A real ComfyUI and ai-toolkit install complete with pip as `cloudgpu-app`" (an install that runs both pips)
+[[step]]
+id = "s8-install-comfyui"
+# On the existing venv: the torch step's `pip install --no-deps torchvision torchaudio` (the installer, ubuntu) and
+# the requirements resolve (`pip install --dry-run`, as cloudgpu-app) both run, so the watcher sees both kinds.
+# Its ssh carries the runner's own environment: the runner can't give a `local` step an environment of its own, so
+# there is no distinctive LANG here (that would need a cloudgpu change).
+local = ["install", "--app", "comfyui"]
+want = { exit = 0, output = ['comfyui installed successfully'], absent = ['Traceback'] }
+timeout = "30m"
+
+# 0.10 "A real ComfyUI and ai-toolkit install complete with pip as `cloudgpu-app`" ("with no `LANG` or `LD_LIBRARY_PATH` from the login environment")
+[[step]]
+id = "s8-env-survey"
+# Prints the watcher's log (values, each pip's and its parent's), the image's /etc/default/locale, the pam_env
+# lines of /etc/pam.d/sudo (Ubuntu's sudo loads pam_env, which reads /etc/default/locale) and the login's values
+# from s2-arch-env, then judges each pip process: no LD_LIBRARY_PATH; no LC_* (or LANGUAGE) the login has and the
+# image's locale file doesn't (e.g. LC_TERMINAL); a LANG only if it equals the image's /etc/default/locale value.
+# In v4 the login's LANG was C.UTF-8 (03-s2-arch-env) and Ubuntu images' /etc/default/locale usually holds
+# LANG=C.UTF-8 too: if so (the `LANG: login ..., image ...` line says "the same value"), this step can't tell
+# the login's LANG from the image's by value, and rests on LC_TERMINAL (the login's, not the image's) not
+# reaching any pip, and on the parent sudo's empty environment (printed on its `parent of pid` line).
+remote = '''
+cd /
+sudo touch /tmp/v5-env-watch.stop; sleep 1
+echo "--- the watcher's log"
+cat /tmp/v5-env.log 2>/dev/null
+echo "--- the image's locale and sudo's pam_env"
+if [ -e /etc/default/locale ]; then sed 's/^/image \/etc\/default\/locale: /' /etc/default/locale; else echo "image /etc/default/locale: (no such file)"; fi
+L=$(grep -n pam_env /etc/pam.d/sudo 2>/dev/null)
+if [ -n "$L" ]; then printf '%s\n' "$L" | sed 's/^/sudo pam: /'; else echo "sudo pam: no pam_env line"; fi
+echo "--- the login's values (s2-arch-env)"
+sed 's/^/login value: /' /tmp/v5-login-env 2>/dev/null
+echo "--- each pip process"
+python3 - /tmp/v5-env.log /etc/default/locale /tmp/v5-login-env <<'PY'
+import re
+import sys
+
+
+def read_vars(path):
+    found = {}
+    try:
+        text = open(path).read()
+    except OSError:
+        return found
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("export "):
+            line = line[len("export "):]
+        if line and not line.startswith("#") and "=" in line:
+            name, value = line.split("=", 1)
+            found[name.strip()] = value.strip().strip("\"'")
+    return found
+
+
+log, image_file, login_file = sys.argv[1:4]
+image, login = read_vars(image_file), read_vars(login_file)
+image_lang, login_lang = image.get("LANG"), login.get("LANG")
+same = "the same value" if image_lang == login_lang else "different values"
+print(f"LANG: login {login_lang or 'unset'}, image {image_lang or 'unset'}: {same}")
+only_login = sorted(n for n in login if (n.startswith("LC_") or n == "LANGUAGE") and n not in image)
+print(f"login variables the image's locale file doesn't set: {' '.join(only_login) or 'none'}")
+try:
+    lines = open(log).read().splitlines()
+except OSError:
+    lines = []
+seen = 0
+for line in lines:
+    m = re.match(r"seen pid (\d+) user=(\S+) env=\[([^\]]*)\] cmd=(.*)", line)
+    if not m or not re.search(r"/bin/pip3? install", m.group(4)):
+        continue
+    seen += 1
+    pid, user, env, cmd = m.groups()
+    got = dict(kv.split("=", 1) for kv in env.split() if "=" in kv)
+    bad = []
+    for name, value in sorted(got.items()):
+        if name == "LD_LIBRARY_PATH":
+            bad.append(f"{name}={value} (never wanted)")
+        elif name == "LANG":
+            if value != image_lang:
+                bad.append(f"LANG={value} (the image's locale file has {image_lang or 'no LANG'})")
+        elif name in login and name not in image:
+            bad.append(f"{name}={value} (the login's, not the image's)")
+    if bad:
+        print(f"pip FROM-LOGIN pid {pid} user={user}: {', '.join(bad)} cmd={cmd}")
+    else:
+        print(f"pip ok pid {pid} user={user} env=[{env}] cmd={cmd}")
+print(f"pip processes seen: {seen}")
+PY
+sudo rm -f /tmp/v5-env-watch.sh /tmp/v5-env-watch.stop /tmp/v5-env-seen.* /tmp/v5-env.log /tmp/v5-login-env
+echo "end of survey"
+'''
+want = { exit = 0, output = ['^LANG: login \S+, image \S+: (the same value|different values)$', '^sudo pam: ', '^pip ok pid \d+ user=ubuntu env=\[[^\]]*\] cmd=.*/bin/pip3? install ', '^pip ok pid \d+ user=cloudgpu-app env=\[[^\]]*\] cmd=.*/bin/pip3? install --dry-run'], absent = ['^pip FROM-LOGIN', 'Traceback'] }
+timeout = "2m"
