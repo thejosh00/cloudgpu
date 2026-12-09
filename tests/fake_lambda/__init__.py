@@ -413,7 +413,7 @@ def run_up(fake: FakeLambda, workdir: Path, **kwargs) -> UpResult:
 def run_cloudgpu(
     fake: FakeLambda, workdir: Path, args: list[str], *,
     poll_seconds=0, max_hours=1.0, timeout=60, base_url=None, state=None, api_key="dummy-key-not-real", pace=None,
-    config_extra="", shim_env=None, interrupt_when=None, interrupt_group=False,
+    config_extra="", shim_env=None, interrupt_when=None, interrupt_group=False, input=None,
 ) -> UpResult:
     """Run a real `cloudgpu` command in a subprocess against the fake, with ssh and rsync shimmed.
 
@@ -422,7 +422,8 @@ def run_cloudgpu(
     for the ssh shim (FAKE_SHIM_APPS, FAKE_SHIM_RECOVER_EXIT). `interrupt_when`, if given, is
     checked every few milliseconds; once it's true the command gets a SIGINT, as from a Ctrl-C.
     `interrupt_group=True` sends that SIGINT to the command's whole process group, as a terminal's
-    Ctrl-C does, so its children (an `ssh -N` tunnel) get it too.
+    Ctrl-C does, so its children (an `ssh -N` tunnel) get it too. `input`, if given, is the
+    command's stdin (answers to its prompts); otherwise stdin is inherited.
 
     The command runs in a session of its own. On a timeout the whole group is killed, so a child
     left holding the output pipe (a shimmed tunnel) can never hang the test run.
@@ -461,7 +462,7 @@ def run_cloudgpu(
     proc = subprocess.Popen(
         [sys.executable, "-c", "from cloudgpu.cli import cli; cli()", *args],
         cwd=workdir, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        start_new_session=True,
+        stdin=subprocess.PIPE if input is not None else None, start_new_session=True,
     )
     try:
         if interrupt_when is not None:
@@ -475,16 +476,21 @@ def run_cloudgpu(
                     os.killpg(proc.pid, signal.SIGINT)
                 else:
                     proc.send_signal(signal.SIGINT)
-        stdout, stderr = proc.communicate(timeout=timeout)
+        stdout, stderr = proc.communicate(input=input, timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_group(proc)
         proc.communicate()
         raise
     _kill_group(proc)  # nothing the command started outlives the test
+    state_bytes = state_file.read_bytes() if state_file.exists() else None
+    try:
+        state = json.loads(state_bytes) if state_bytes is not None else {}
+    except ValueError:  # a test that wrote an unusable state file checks state_bytes instead
+        state = {}
     return UpResult(
         returncode=proc.returncode,
         output=stdout + stderr,
-        state=json.loads(state_file.read_text()) if state_file.exists() else {},
+        state=state,
         shim_calls=[json.loads(line) for line in shim_log.read_text().splitlines()] if shim_log.exists() else [],
-        state_bytes=state_file.read_bytes() if state_file.exists() else None,
+        state_bytes=state_bytes,
     )
