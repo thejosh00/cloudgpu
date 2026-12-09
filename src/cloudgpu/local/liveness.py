@@ -77,7 +77,41 @@ def _read_once(instance_id: str) -> Answer:
     status = _status_of(inst)
     if status is None:
         raise _CantTell(f"Lambda's reply had no status it publishes (got {inst.get('status')!r})")
-    return Answer(Kind.GONE) if status == _GONE_STATUS else Answer(Kind.ALIVE, instance=inst)
+    if status == _GONE_STATUS:
+        return Answer(Kind.GONE)
+    return _confirm_listed(instance_id, inst)
+
+
+def _confirm_listed(instance_id: str, inst: dict) -> Answer:
+    """The per-id read said alive; ALIVE only if the listing has it too.
+
+    Observed on Lambda 2026-12-09: the per-id read kept answering `active` with an ip after the
+    instance had dropped out of the listing and its filesystem was deleted. Only not-found or
+    `terminated` counts as gone, so a listing without it makes the answer UNKNOWN, not GONE.
+    When both have it, the listing's entry is the answer: it's the read that wasn't stale."""
+    try:
+        instances = lambda_api.list_instances()
+    except lambda_api.LambdaAPIError as e:
+        raise _CantTell(f"the instance list couldn't be read: {e}", retryable=e.retryable) from e
+    except lambda_api.LambdaReplyLost as e:
+        raise _CantTell(f"the instance list couldn't be read: {e}") from e
+    if not isinstance(instances, list) or not all(isinstance(i, dict) for i in instances):
+        raise _CantTell("Lambda's instance list wasn't a list of instances")
+    listed = next((i for i in instances if i.get("id") == instance_id), None)
+    if listed is None:
+        raise _CantTell(
+            f"Lambda disagrees with itself: reading instance {instance_id} says status '{inst.get('status')}'"
+            f"{' with ip ' + str(inst['ip']) if inst.get('ip') else ''}, but the instance list doesn't have it"
+        )
+    status = _status_of(listed)
+    if status is None:
+        raise _CantTell(f"Lambda listed instance {instance_id} with no status it publishes (got {listed.get('status')!r})")
+    if status == _GONE_STATUS:
+        raise _CantTell(
+            f"Lambda disagrees with itself: reading instance {instance_id} says status '{inst.get('status')}', "
+            "but the instance list says 'terminated'"
+        )
+    return Answer(Kind.ALIVE, instance=listed)
 
 
 def _mounting_once(filesystem: str) -> Answer:
@@ -126,7 +160,8 @@ def _with_retries(what: str, once: Callable[[], Answer]) -> Answer:
 
 
 def read_instance(instance_id: str) -> Answer:
-    """GONE only on the published not-found or status terminated. ALIVE carries the instance."""
+    """GONE only on the published not-found or status terminated. ALIVE only when the listing has it
+    too, and carries the listing's entry; a listing without it is UNKNOWN."""
     return _with_retries(f"whether instance {instance_id} is still there", lambda: _read_once(instance_id))
 
 

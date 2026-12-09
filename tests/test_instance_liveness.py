@@ -385,3 +385,82 @@ def test_wait_terminated_keeps_polling_past_a_status_that_is_not_gone(monkeypatc
     answers = iter([{"status": "terminating"}, {"status": "terminating"}, {"status": "terminated"}])
     monkeypatch.setattr(lambda_api, "get_instance", lambda _: next(answers))
     assert cloudgpu.local.down_flow._wait_terminated("i-1", timeout=60, poll=10) is True
+
+
+# --- 0.3-fix: the per-id read says active, the listing doesn't have it ------------------------
+# Observed on Lambda 2026-12-09 (not an ASSUMPTION): GET /instances/<id> kept answering 200 `active` with an ip
+# for an instance that was auto-terminated, gone from GET /instances, and whose filesystem was deleted.
+# The fake's `200_stale_active` read mode answers so; its listing shows only what the fake really has.
+
+
+def _in_process(monkeypatch, fake):
+    monkeypatch.setenv("CLOUDGPU_TEST_LAMBDA_API_BASE", fake.base_url)
+    monkeypatch.setenv("LAMBDA_API_KEY", "dummy-key-not-real")
+    monkeypatch.setenv("CLOUDGPU_TEST_LAMBDA_PACE", str(PACE))
+
+
+def test_read_instance_stale_active_unlisted_is_unknown_naming_both_reads(monkeypatch):
+    """Catches: trusting a per-id `active` alone, so a dead machine reads as ALIVE forever."""
+    from cloudgpu.local import liveness
+
+    with FakeLambda(instance_reads_then="200_stale_active") as fake:
+        _in_process(monkeypatch, fake)
+        answer = liveness.read_instance(TRACKED_ID)
+
+    assert answer.kind is liveness.Kind.UNKNOWN, answer
+    assert "'active'" in answer.detail and "192.0.2.1" in answer.detail, answer.detail
+    assert "instance list doesn't have it" in answer.detail, answer.detail
+    assert fake.count("GET", "/instances") == ATTEMPTS  # retried like any UNKNOWN, which also covers a lag
+
+
+def test_read_instance_listed_is_alive_with_the_listing_entry(monkeypatch):
+    """Catches: the extra listing read breaking a healthy ALIVE."""
+    from cloudgpu.local import liveness
+
+    with FakeLambda() as fake:
+        fake.add_instance()
+        _in_process(monkeypatch, fake)
+        answer = liveness.read_instance(TRACKED_ID)
+
+    assert answer.kind is liveness.Kind.ALIVE, answer
+    assert answer.instance["id"] == TRACKED_ID and liveness.usable(answer.instance)
+    assert fake.count("GET", "/instances") == 1
+
+
+@pytest.mark.parametrize("mode", ["http_503", "drop", "200_html", "200_not_a_list"])
+def test_read_instance_with_a_failed_listing_is_unknown(monkeypatch, mode):
+    """Catches: a failed listing read taken as "not listed" (or as ALIVE) instead of a failed read."""
+    from cloudgpu.local import liveness
+
+    with FakeLambda(list_reads_then=mode) as fake:
+        fake.add_instance()
+        _in_process(monkeypatch, fake)
+        answer = liveness.read_instance(TRACKED_ID)
+
+    assert answer.kind is liveness.Kind.UNKNOWN, answer
+    assert "Couldn't tell whether instance" in answer.detail, answer.detail
+
+
+def test_up_stops_unchanged_on_a_stale_active_unlisted_instance(tmp_path):
+    """Catches: `up` reusing (ssh-ing into, provisioning) a machine Lambda no longer lists."""
+    state = tracked_state()
+    with FakeLambda(instance_reads_then="200_stale_active") as fake:
+        result = run_up(fake, tmp_path, state=state, pace=PACE)
+
+    assert_stopped_unchanged(fake, result, state)
+    assert "Reusing running instance" not in result.output
+    assert "instance list doesn't have it" in " ".join(result.output.split()), result.output
+
+
+def test_down_stops_unchanged_on_a_stale_active_unlisted_instance(tmp_path):
+    """Catches: `down` asking Lambda to terminate a machine it no longer lists, as if it were alive."""
+    state = tracked_state()
+    with FakeLambda(instance_reads_then="200_stale_active") as fake:
+        result = run_cloudgpu(fake, tmp_path, DOWN, state=state, pace=PACE)
+
+    assert result.returncode != 0, result.output
+    assert fake.count("POST", "/terminate") == 0
+    assert fake.launches == []
+    assert result.state_bytes == json.dumps(state).encode()
+    assert "Traceback" not in result.output, result.output
+    assert "instance list doesn't have it" in " ".join(result.output.split()), result.output

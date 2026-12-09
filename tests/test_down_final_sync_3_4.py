@@ -50,6 +50,15 @@ def _fakes(monkeypatch, *, status="active", ssh_result=None, ssh_raises=None, in
             return {"id": i, "status": "terminated"}
         return {"id": i, "status": status, "ip": "1.2.3.4"}
 
+    def list_instances():
+        """`instances` when given; otherwise the saved instance, listed as get_instance reads it until it's gone."""
+        calls.append(("list_instances",))
+        if instances is not None:
+            return instances
+        if status == "gone" or terminated:
+            return []
+        return [{"id": STATE["instance_id"], "status": status, "ip": "1.2.3.4", "file_system_names": ["prof"]}]
+
     def terminate(ids):
         calls.append(("terminate", ids))
         terminated.append(ids)
@@ -61,7 +70,7 @@ def _fakes(monkeypatch, *, status="active", ssh_result=None, ssh_raises=None, in
         return ssh_result or ssh.SSHResult(0, "", OK_SAID)
 
     monkeypatch.setattr(lambda_api, "get_instance", get_instance)
-    monkeypatch.setattr(lambda_api, "list_instances", lambda: calls.append(("list_instances",)) or (instances or []))
+    monkeypatch.setattr(lambda_api, "list_instances", list_instances)
     monkeypatch.setattr(lambda_api, "terminate_instances", terminate)
     monkeypatch.setattr(lambda_api, "list_filesystems", lambda: [{"name": "prof", "id": "fs-1"}])
     monkeypatch.setattr(lambda_api, "delete_filesystem", lambda fid: calls.append(("delete_filesystem", fid)))

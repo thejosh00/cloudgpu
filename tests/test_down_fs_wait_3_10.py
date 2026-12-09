@@ -46,7 +46,13 @@ def _setup(tmp_path, monkeypatch, *, gone_after: float | None):
             return {"status": "terminated"}
         return {"status": "terminating"}
 
+    def list_instances():
+        # Agrees with get_instance: the instance is listed until it's terminated.
+        inst = get_instance(None)
+        return [] if inst["status"] == "terminated" else [{"id": "i-1", **inst}]
+
     monkeypatch.setattr(lambda_api, "get_instance", get_instance)
+    monkeypatch.setattr(lambda_api, "list_instances", list_instances)
     monkeypatch.setattr(lambda_api, "terminate_instances", lambda ids: asked.append(clock.now))
     monkeypatch.setattr(lambda_api, "list_filesystems", lambda: [{"name": "prof", "id": "fs-1"}])
     def delete_filesystem(fid):

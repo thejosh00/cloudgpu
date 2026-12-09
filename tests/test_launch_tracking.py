@@ -157,15 +157,19 @@ def test_up_after_a_ctrl_c_does_not_launch_again(tmp_path):
 def test_down_after_a_ctrl_c_terminates_the_saved_id(tmp_path):
     """Catches: `down` missing an id saved with no host.
 
-    Every list after `up`'s first fails, so `down` can't fall back to what mounts the filesystem:
-    only the saved id can find the instance.
+    `down`'s first request must be the per-id read of the saved id, not a list it could find the
+    instance in by filesystem. (The list reads cleanly: a tracked id is only confirmed alive when
+    the list has it too, so a failing list now rightly stops `down`.)
     """
-    with FakeLambda(boot_polls=FOREVER, list_reads=["ok"], list_reads_then="http_503") as fake:
+    with FakeLambda(boot_polls=FOREVER) as fake:
         interrupt_while_booting(fake, tmp_path)
+        before = len(fake.requests)
         down = run_cloudgpu(fake, tmp_path, ["down", "--config", "box", "--yes"], pace=PACE)
         alive = fake.alive()
+        down_gets = [path for method, path in fake.requests[before:] if method == "GET"]
 
     assert down.returncode == 0, down.output
+    assert down_gets and down_gets[0].endswith(f"/instances/{LAUNCHED}"), down_gets
     assert f"Termination requested for {LAUNCHED}" in down.output
     assert alive == []
     assert down.state == {}

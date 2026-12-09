@@ -179,7 +179,7 @@ def test_down_clears_the_state_once_the_instance_is_terminating(tmp_path, monkey
     clock = _Clock(monkeypatch)
     answers = iter([{"status": "active", "ip": "1.2.3.4"}, {"status": "active", "ip": "1.2.3.4"},
                     {"status": "terminating"}])
-    monkeypatch.setattr(lambda_api, "get_instance", lambda _: next(answers))
+    _read_as(monkeypatch, lambda: next(answers))
     monkeypatch.setattr(lambda_api, "terminate_instances", lambda ids: {})
 
     result = CliRunner().invoke(cli_module.down, ["--yes", "-C", "c"])
@@ -194,7 +194,7 @@ def test_down_gives_up_after_60_seconds_and_keeps_the_state(tmp_path, monkeypatc
     _in_process_repo(tmp_path, monkeypatch)
     before = (tmp_path / "configs" / "c.state.json").read_bytes()
     clock = _Clock(monkeypatch)
-    monkeypatch.setattr(lambda_api, "get_instance", lambda _: {"status": "active", "ip": "1.2.3.4"})
+    _read_as(monkeypatch, lambda: {"status": "active", "ip": "1.2.3.4"})
     monkeypatch.setattr(lambda_api, "terminate_instances", lambda ids: {})
 
     result = CliRunner().invoke(cli_module.down, ["--yes", "-C", "c"])
@@ -207,7 +207,7 @@ def test_down_gives_up_after_60_seconds_and_keeps_the_state(tmp_path, monkeypatc
 def test_wait_terminated_without_going_still_needs_gone(monkeypatch):
     """Catches: the filesystem wait starting to accept 'terminating', when the filesystem is still mounted."""
     clock = _Clock(monkeypatch)
-    monkeypatch.setattr(lambda_api, "get_instance", lambda _: {"status": "terminating"})
+    _read_as(monkeypatch, lambda: {"status": "terminating"})
     assert cloudgpu.local.down_flow._wait_terminated("i-1", timeout=30, poll=10) is False
     assert cloudgpu.local.down_flow._wait_terminated("i-1", timeout=30, poll=10, going=True) is True
     assert clock.slept == [10, 10, 10]
@@ -245,6 +245,21 @@ class _Clock:
     def sleep(self, seconds):
         self.slept.append(seconds)
         self.now += seconds
+
+
+def _read_as(monkeypatch, read):
+    """Each per-id read of i-1 answers `read()`; the listing agrees with the last read (listed
+    unless terminated), as a consistent Lambda would."""
+    last = {}
+
+    def get_instance(i):
+        last.clear()
+        last.update({"id": i, **read()})
+        return dict(last)
+
+    monkeypatch.setattr(lambda_api, "get_instance", get_instance)
+    monkeypatch.setattr(lambda_api, "list_instances",
+                        lambda: [dict(last)] if last and last.get("status") != "terminated" else [])
 
 
 def _in_process_repo(tmp_path, monkeypatch):

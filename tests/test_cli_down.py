@@ -27,6 +27,9 @@ def test_down_terminates_and_keeps_filesystem(tmp_path, monkeypatch):
     # Alive when `down` reads it, then terminating once it has asked (R29: `down` now waits to see that).
     monkeypatch.setattr(lambda_api, "get_instance",
                         lambda i: {"status": "terminating"} if terminated else {"status": "active", "ip": "1.2.3.4"})
+    # The listing agrees with the per-id read.
+    monkeypatch.setattr(lambda_api, "list_instances",
+                        lambda: [{"id": "i-1", "status": "terminating"}] if terminated else [{"id": "i-1", "status": "active", "ip": "1.2.3.4"}])
     monkeypatch.setattr(lambda_api, "terminate_instances", lambda ids: terminated.append(ids))
     monkeypatch.setattr(lambda_api, "delete_filesystem",
                         lambda *a, **k: pytest.fail("must not delete filesystem without the flag"))
@@ -44,6 +47,9 @@ def test_down_delete_filesystem(tmp_path, monkeypatch):
     # Alive when `down` reads it, then terminated once it has asked.
     monkeypatch.setattr(lambda_api, "get_instance",
                         lambda i: {"status": "terminated"} if terminated else {"status": "active", "ip": "1.2.3.4"})
+    # The listing agrees with the per-id read.
+    monkeypatch.setattr(lambda_api, "list_instances",
+                        lambda: [] if terminated else [{"id": "i-1", "status": "active", "ip": "1.2.3.4"}])
     monkeypatch.setattr(lambda_api, "list_filesystems", lambda: [{"name": "prof", "id": "fs-1"}])
     monkeypatch.setattr(lambda_api, "delete_filesystem", lambda fid: deleted.append(fid))
 

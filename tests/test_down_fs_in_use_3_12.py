@@ -53,6 +53,7 @@ class Lambda:
         self.status_after = status_after  # overrides what the instance shows once asked
 
         monkeypatch.setattr(lambda_api, "get_instance", self.get_instance)
+        monkeypatch.setattr(lambda_api, "list_instances", self.list_instances)
         monkeypatch.setattr(lambda_api, "terminate_instances", self.terminate)
         monkeypatch.setattr(lambda_api, "list_filesystems", lambda: [{"name": "prof", "id": "fs-1"}])
         monkeypatch.setattr(lambda_api, "delete_filesystem", self.delete_filesystem)
@@ -67,7 +68,12 @@ class Lambda:
         return "terminating"
 
     def get_instance(self, _):
-        return {"status": self.status(), "ip": "1.2.3.4"}
+        return {"id": "i-1", "status": self.status(), "ip": "1.2.3.4"}
+
+    def list_instances(self):
+        """Agrees with get_instance: lists the instance until it's terminated."""
+        status = self.status()
+        return [] if status == "terminated" else [{"id": "i-1", "status": status, "ip": "1.2.3.4"}]
 
     def terminate(self, ids):
         self.asked = self.clock.now
@@ -175,7 +181,15 @@ def test_an_instance_that_shows_running_again_gets_no_delete_until_it_goes(tmp_p
     fake = Lambda(tmp_path, monkeypatch, refuse=lambda t: in_use())
     shown = iter(["terminating"] + ["active"] * 1000)
     monkeypatch.setattr(fake, "status", lambda: "active" if fake.asked is None else next(shown))
-    monkeypatch.setattr(lambda_api, "get_instance", lambda _: {"status": fake.status(), "ip": "1.2.3.4"})
+    seen = {"status": "active"}  # one status per read: the listing shows what the per-id read just did
+
+    def get_instance(_):
+        seen["status"] = fake.status()
+        return {"id": "i-1", "status": seen["status"], "ip": "1.2.3.4"}
+
+    monkeypatch.setattr(lambda_api, "get_instance", get_instance)
+    monkeypatch.setattr(lambda_api, "list_instances",
+                        lambda: [{"id": "i-1", "status": seen["status"], "ip": "1.2.3.4"}])
     result = _down()
     assert result.exit_code == 1, result.output
     assert fake.delete_calls == []

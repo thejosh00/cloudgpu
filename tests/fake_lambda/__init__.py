@@ -59,6 +59,10 @@ READ_MODES = {
     "200_not_a_list",  # ASSUMPTION: a list read that answers with an object
     "200_empty",  # ASSUMPTION: a list that lags behind a launch and doesn't show the new instance yet
     "drop",  # ASSUMPTION: the connection closes with no reply
+    # Observed on Lambda 2026-12-09 (not an ASSUMPTION): GET /instances/{id} answered 200 `active` with an ip
+    # for an instance already auto-terminated, missing from GET /instances and with its filesystem deleted.
+    # A per-id read in this mode answers so for any id; the listing still shows only what the fake has.
+    "200_stale_active",
     "stall",  # ASSUMPTION: headers and part of the body, then nothing
 }
 
@@ -264,6 +268,11 @@ def _handler_for(fake: FakeLambda) -> type[BaseHTTPRequestHandler]:
                 self._send(200, {"data": {}})  # empty, so iterating it finds nothing rather than failing
             elif mode == "200_empty":
                 self._send(200, {"data": []})  # empty, so iterating it finds nothing rather than failing
+            elif mode == "200_stale_active":
+                wanted = self.path.rsplit("/", 1)[1]
+                self._send(200, {"data": {
+                    "id": wanted, "status": "active", "ip": "192.0.2.1", "file_system_names": list(fake.filesystems),
+                }})
             elif mode == "drop":
                 self.close_connection = True
                 self.connection.shutdown(socket.SHUT_RDWR)
