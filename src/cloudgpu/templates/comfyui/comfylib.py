@@ -123,16 +123,20 @@ def huggingface(repo: str, filename: str, dest, *, revision: str = "main",
     return download(url, dest, headers=headers)
 
 
-def civitai(version_id: int | str, dest, *, token: str | None = None) -> Path:
+def civitai(version_id: int | str, dest, *, file_id: int | str | None = None,
+            token: str | None = None) -> Path:
     """Download a Civitai model *version* by id. Needs CIVITAI_TOKEN (from secrets.env).
 
     The version id is the number in the model page's download URL,
-    https://civitai.com/api/download/models/<versionId>.
+    https://civitai.com/api/download/models/<versionId>. When a version bundles several
+    files, pass ``file_id`` (the ``?fileId=`` query param) to pick a specific one.
     """
     token = token or os.environ.get("CIVITAI_TOKEN")
     if not token:
         _fail("CIVITAI_TOKEN not set — add it to ~/.config/cloudgpu/secrets.env.")
     url = f"https://civitai.com/api/download/models/{version_id}"
+    if file_id is not None:
+        url += f"?fileId={file_id}"
     return download(url, dest, headers={"Authorization": f"Bearer {token}"})
 
 

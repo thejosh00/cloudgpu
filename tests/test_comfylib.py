@@ -79,3 +79,11 @@ class TestCivitai:
         cl.civitai(128713, tmp_path / "a.safetensors")
         assert captured["url"] == "https://civitai.com/api/download/models/128713"
         assert captured["headers"] == {"Authorization": "Bearer TOK"}
+
+    def test_file_id_picks_one_file_of_a_version(self, cl, monkeypatch, tmp_path):
+        monkeypatch.setenv("CIVITAI_TOKEN", "TOK")
+        captured = {}
+        monkeypatch.setattr(cl, "download",
+                            lambda url, dest, *, headers=None: captured.update(url=url) or dest)
+        cl.civitai(2689224, tmp_path / "a.safetensors", file_id=2574965)
+        assert captured["url"] == "https://civitai.com/api/download/models/2689224?fileId=2574965"
