@@ -1,0 +1,102 @@
+# Phase 4 on a real instance, session v2, part f: a fresh install of ComfyUI and ai-toolkit on a GH200, on its own
+# new filesystem p46f, to show the Phase 4 line "0.10 aarch64" (the aarch64 source builds, moved from Phase 0 by
+# plan 088dc87) and 4.3's GH200 half (a fresh install on a GH200 writes <fs>/cloudgpu/locks/arm64/<app>.txt, each
+# headed with the current pins). Every phase02 session so far got an A100 (x86_64); phase46-v2a starts from flat
+# venvs and migrates them, and v2d's GH200 `up` reuses p46's arm64 venvs and rebuilds nothing. Runs on its own, in
+# any order relative to v2a..e; it never touches p46, small or lora. Lines are named by item number in
+# ~/.otto/runs/16/artifacts/instance-checks.md (the 0.10 one is under "## Phase 4").
+#   cloudgpu check --dry-run sessions/phase46-v2f.toml   # spends nothing
+#   cloudgpu check sessions/phase46-v2f.toml             # ~1-1.5 h of GH200; the dry run prints the timeout ceiling
+# Time and cost: about 1-1.5 instance-hours of one GH200, roughly $2-3 at $1.50-$2/h. Nearly all of it is s1-up's
+# fresh install (phase02-v5's fresh A100 `up`: 64 min with the boot; the GH200 has more to compile); then two
+# surveys (seconds each) and the teardown. Every step timeout is a ceiling: s1-up 150 min (up to 60 of it polling
+# for capacity, which bills nothing, then 90 for the boot and install, as phase02-v5's s1-up), the surveys 3 each;
+# their sum (the dry run's ceiling, about 2.6 h) stays under the config's 4 h billing cap (auto_terminate_hours).
+#
+# If no GH200 has capacity, `up` keeps polling (every 20 s, for up to max_hours = 1 h per p46f-gh200.toml; gpu is
+# ["gh200"] only, so it never falls back to an A100). Polling bills nothing. If it gives up, s1-up fails, the rest
+# is not run, and teardown finds nothing to terminate: run it again later.
+#
+# Teardown is plain `down -y --skip-sync --delete-filesystem` on the session's own instance, deleting p46f (the
+# session's own filesystem, from the session's config; never p46, small or lora).
+#
+# Before running (by hand):
+#   - In ~/.otto/runs/16/artifacts/v2-probe-cfg/p46f-gh200.toml set `region` (written as "SET-ME") to a region
+#     listing gpu_1x_gh200 (`cloudgpu lambda instance-types --available`).
+#   - `cloudgpu lambda filesystems`: no leftover `p46f`. One there would be reused, not refused, but then s1-up is
+#     not the fresh install it is read as (its recorded locks would be installed, and nothing built from source).
+#   - `cloudgpu lambda instances`: no instance of this config (p46f) running or terminating.
+#   - Nothing else: no tokens and no profile prep (only the probe profiles phase02-v5 uses run). No [sync].
+#   - Run it from the main checkout (~/workspace/cloudgpu) after this lands.
+#
+# The source builds: pip prints "Created wheel for <name>: filename=<wheel>" for each one in s1-up's transcript
+# (the install's own log, local only); s2-arch-builds reads the same wheels from the installer's (ubuntu's) pip
+# wheel cache, which on a fresh instance holds only this install's builds, and judges them. A wheel tagged
+# linux_aarch64 was compiled on the instance; one tagged `any` is pure Python and shows no compile.
+name = "phase46-v2f"
+config = "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-cfg/p46f-gh200.toml"
+profiles = ["/Users/joshuahill/.otto/runs/16/artifacts/v2-probe", "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk"]
+
+# The teardown: plain `down`, terminating the session's running instance and deleting p46f (the config's own
+# filesystem). It names no instance-check line: it is the session's clean-up, not a check. No want.
+[teardown]
+delete_filesystem = true
+
+# --- 1. Fresh install of both apps on a GH200 -----------------------------------------------------------------------
+
+# 4.3 "a fresh install on a GH200 writes <fs>/cloudgpu/locks/arm64/<app>.txt" (both locks recorded)
+# 0.10 "on 4.3's fresh GH200 install, ComfyUI's and ai-toolkit's pip installs complete as `ubuntu`" (up exits 0; the apps start)
+[[step]]
+id = "s1-up"
+# phase02-v5's s1-up want, plus both recorded locks under locks/arm64 (the arch's own directory: only a GH200
+# writes there). Everything after stands on this.
+local = ["up"]
+want = { exit = 0, output = ['Launched [0-9a-f]{32}', '(?s)Step 1/8: find or launch the instance.*Step 4/8: make apps match.*Step 4/8 done in .*Step 5/8: provision.*Step 8/8: report', 'Installing UI dependencies \(npm install\)', "Provisioning 'v2-probe'", "Provisioning 'v2-probe-aitk'", 'running: .*comfyui', 'running: .*ai-toolkit', 'Recorded package lock \S*/cloudgpu/locks/arm64/comfyui\.txt', 'Recorded package lock \S*/cloudgpu/locks/arm64/ai-toolkit\.txt', "Config '.*' is up"], absent = ['Traceback', 'Enter passphrase', '(?i)connection (was )?lost', "(?i)couldn't .* as cloudgpu-app"] }
+timeout = "150m"
+stop_on_fail = true
+
+# --- 2. What the install built and recorded --------------------------------------------------------------------------
+
+# 0.10 "on 4.3's fresh GH200 install, ComfyUI's and ai-toolkit's pip installs complete as `ubuntu`" (the aarch64 source builds)
+# 4.3 "a fresh install on a GH200 writes <fs>/cloudgpu/locks/arm64/<app>.txt" (each headed with the current pins)
+[[step]]
+id = "s2-arch-builds"
+# As phase02-v5's s2-arch-env survey of the installer's pip wheel cache, but judged: the arch must be aarch64 and at
+# least one wheel built from source must be compiled (platform tag linux_aarch64). Each wheel's platform tag is
+# printed, so a pure-Python build (tag `any`, as diffusers and lycoris_lora on the A100s) isn't read as a compile.
+# Then the first two lines of both recorded locks: the pins header and the arch header.
+remote = '''
+cd /; D={persistent_dir}
+echo "arch: $(uname -m)"
+W=$(find "$HOME/.cache/pip/wheels" -name '*.whl' 2>/dev/null | sed 's|.*/||' | sort)
+echo "wheels pip built from source during the install: $(printf '%s\n' $W | grep -c .)"
+for w in $W; do
+  t=${w%.whl}; t=${t##*-}
+  case "$t" in any) k=pure-python;; *) k=compiled;; esac
+  echo "built: $w (platform $t, $k)"
+done
+for a in comfyui ai-toolkit; do
+  f=$D/cloudgpu/locks/arm64/$a.txt
+  echo "--- $f"
+  head -2 "$f"
+done
+echo "end of survey"
+'''
+want = { exit = 0, output = ['^arch: aarch64$', '^wheels pip built from source during the install: [1-9]\d*$', '^built: \S+-linux_aarch64\.whl \(platform linux_aarch64, compiled\)$', '^--- \S*/cloudgpu/locks/arm64/comfyui\.txt\n# cloudgpu-lock pins: comfyui=[0-9a-f]{40} comfyui-manager=[0-9a-f]{40}\n# arch: arm64$', '^--- \S*/cloudgpu/locks/arm64/ai-toolkit\.txt\n# cloudgpu-lock pins: ai-toolkit=[0-9a-f]{40}\n# arch: arm64$', '^end of survey$'] }
+timeout = "3m"
+
+# --- 3. The apps run -------------------------------------------------------------------------------------------------
+
+# 0.10 "on 4.3's fresh GH200 install, ComfyUI's and ai-toolkit's pip installs complete as `ubuntu`" ("and the apps start")
+[[step]]
+id = "s3-apps-run"
+# The units are the apps' names: remote/apps/comfyui.py's and aitoolkit.py's service_spec name them after the app,
+# and remote/service.py's install_service writes /etc/systemd/system/<name>.service. ComfyUI listens on
+# 127.0.0.1:8188 (COMFYUI_PORT; its run script passes --listen 127.0.0.1), so it is asked from the instance.
+remote = '''
+cd /
+for u in comfyui ai-toolkit; do echo "$u service: $(systemctl is-active $u)"; done
+echo "ComfyUI on 127.0.0.1:8188 from the instance: HTTP $(curl -s -o /dev/null -w '%{http_code}' --max-time 20 http://127.0.0.1:8188/)"
+'''
+want = { exit = 0, output = ['^comfyui service: active$', '^ai-toolkit service: active$', '^ComfyUI on 127\.0\.0\.1:8188 from the instance: HTTP 200$'] }
+timeout = "3m"

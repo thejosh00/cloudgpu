@@ -2822,3 +2822,222 @@ def test_phase02_v5_runs_against_the_fake(tmp_path, monkeypatch):
     assert rc == 1
     assert verdict["teardown"]["ok"] is True, verdict["teardown"]
     assert not alive and not filesystems  # `down` terminated the instance and deleted the session's filesystem
+
+
+# --- phase46-v2f: a fresh install on a GH200, on its own filesystem p46f (item 46-session-v2f) ----------------------
+
+PHASE46F = SESSIONS_DIR / "phase46-v2f.toml"
+PHASE46F_CONFIG = Path("/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-cfg/p46f-gh200.toml")
+
+# Each [[step]]'s line, by its opening words as they are in instance-checks.md (both under "## Phase 4"; the 0.10
+# one is the line starting "0.10 aarch64", quoted from after its parenthesis as 4.3's is).
+PHASE46F_LINES = {
+    "4.3": "a fresh install on a GH200 writes <fs>/cloudgpu/locks/arm64/<app>.txt",
+    "0.10": "on 4.3's fresh GH200 install, ComfyUI's and ai-toolkit's pip installs complete as `ubuntu`",
+}
+
+# What the fake can't express, so every step fails on its want there:
+#  - s1-up: the fake's `up` prints none of the installer's eight steps, provisioning or "Recorded package lock";
+#  - s2-arch-builds: uname is stubbed (no `arch: aarch64`), there is no pip wheel cache and no recorded lock;
+#  - s3-apps-run: systemctl and curl are stubs (no `active`, no HTTP 200 from ComfyUI).
+PHASE46F_FAKE_PASSES: set[str] = set()
+
+
+def _v2f_steps():
+    return {st.id: st for st in session_mod.load(PHASE46F).steps}
+
+
+def test_phase46_v2f_session_parses_and_dry_runs_clean():
+    from click.testing import CliRunner
+
+    from cloudgpu.cli import cli
+
+    result = CliRunner().invoke(cli, ["check", "--dry-run", str(PHASE46F)])
+    assert result.exit_code == 0, result.output
+    assert "No problems found." in result.output
+    s = session_mod.load(PHASE46F)
+    assert s.name == "phase46-v2f"
+    assert s.config == str(PHASE46F_CONFIG)
+    # The probe profiles phase02-v5 uses: no tokens, nothing the person's own profiles need.
+    assert s.profiles == session_mod.load(PHASE02_V5).profiles
+    assert s.delete_filesystem is True and s.teardown_want is None
+    assert [st.id for st in s.steps] == ["s1-up", "s2-arch-builds", "s3-apps-run"]
+    steps = {st.id: st for st in s.steps}
+    assert steps["s1-up"].local == ["up"] and steps["s1-up"].stop_on_fail
+    assert not any(st.local and st.local[0] != "up" for st in s.steps)  # one `up`, no provision, no lock pull
+    # s1-up: phase02-v5's s1-up want, plus both arm64 locks recorded.
+    v5_up = _v5_steps()["s1-up"].want
+    up = steps["s1-up"].want
+    assert up.exit == 0
+    assert set(v5_up.output) <= set(up.output) and set(v5_up.absent) <= set(up.absent)
+    assert {p for p in up.output if p.startswith("Recorded package lock")} == {
+        r"Recorded package lock \S*/cloudgpu/locks/arm64/comfyui\.txt",
+        r"Recorded package lock \S*/cloudgpu/locks/arm64/ai-toolkit\.txt"}
+    assert "Traceback" in up.absent
+    # The top comment says what to prepare by hand, the time and the cost, and what happens with no GH200.
+    top = PHASE46F.read_text().split("\nname =")[0]
+    for needed in ("set `region`", "no leftover `p46f`", "running or terminating", "1-1.5", "$2-3", "keeps polling",
+                   "max_hours", "auto_terminate_hours", "down -y --skip-sync --delete-filesystem"):
+        assert needed in top, needed
+    # The dry run's ceiling (sum of step timeouts) stays under the config's billing cap, if the config is here.
+    ceiling_h = sum(st.timeout for st in s.steps) / 3600
+    assert ceiling_h < 4
+    if PHASE46F_CONFIG.exists():  # the driver's machine
+        import tomllib
+
+        cfg = tomllib.loads(PHASE46F_CONFIG.read_text())
+        assert cfg["gpu"] == ["gh200"] and cfg["auto_terminate_hours"] > ceiling_h
+        # s1-up outlasts the capacity polling plus phase02-v5's 90 minutes for the boot and install.
+        assert steps["s1-up"].timeout >= cfg["max_hours"] * 3600 + 90 * 60
+
+
+def test_phase46_v2f_every_step_names_the_line_it_proves():
+    lines = PHASE46F.read_text().splitlines()
+    starts = [n for n, line in enumerate(lines) if line.strip() == "[[step]]"]
+    assert len(starts) == len(session_mod.load(PHASE46F).steps)
+    bare = [lines[n + 1] for n in starts if n == 0 or not _LINE_COMMENT.match(lines[n - 1])]
+    assert not bare, f"steps with no line-naming comment directly above: {bare}"
+    named = [(m.group(1), m.group(2)) for line in lines if (m := re.match(r'^# (\S+) "([^"]+)"', line))]
+    assert set(named) == set(PHASE46F_LINES.items()), set(named) ^ set(PHASE46F_LINES.items())
+    # Each step names the line it proves: s1-up both, s2 both (builds, lock headers), s3 0.10's "the apps start".
+    per_step, current = {}, []
+    for line in lines:
+        if m := re.match(r'^# (\S+) "([^"]+)"', line):
+            current.append(m.group(1))
+        elif line.startswith("id = "):
+            per_step[line.split('"')[1]] = set(current)
+            current = []
+    assert per_step == {"s1-up": {"4.3", "0.10"}, "s2-arch-builds": {"0.10", "4.3"}, "s3-apps-run": {"0.10"}}
+    if INSTANCE_CHECKS.exists():  # the driver's machine: each quote is the line's own words, under "## Phase 4"
+        phase4 = INSTANCE_CHECKS.read_text().split("\n## Phase 4", 1)[1].split("\n## ", 1)[0]
+        assert re.search(r"^- 4\.3 \([^)]*\): " + re.escape(PHASE46F_LINES["4.3"]), phase4, re.M)
+        assert re.search(r"^- 0\.10 aarch64 \([^)]*\): " + re.escape(PHASE46F_LINES["0.10"]), phase4, re.M)
+
+
+def _v2f_survey(tmp_path, arch: str, wheels: list[str], *, lock_arch: str = "arm64", locks=("comfyui", "ai-toolkit")):
+    """s2-arch-builds' own script run here, on a made-up wheel cache and filesystem, uname answering ``arch``,
+    and the step's want judged on its output."""
+    import shutil
+    import subprocess
+
+    from cloudgpu.check import runner
+    from cloudgpu.remote import locks as locks_mod
+    from cloudgpu.remote.pins import get_pin
+
+    root = tmp_path / f"{arch}-{len(wheels)}-{lock_arch}-{len(locks)}"
+    home, fs, bin_ = root / "home", root / "fs", root / "bin"
+    cache = home / ".cache" / "pip" / "wheels" / "ab" / "cd"
+    cache.mkdir(parents=True)
+    for w in wheels:
+        (cache / w).write_text("")
+    bin_.mkdir()
+    (bin_ / "uname").write_text(f'#!/bin/sh\necho {arch}\n')
+    (bin_ / "uname").chmod(0o755)
+    for app, pin_names in locks_mod.LOCK_APPS.items():
+        if app in locks:
+            pins = {p: get_pin(p).commit for p in pin_names}
+            locks_mod.write_lock(str(fs / "cloudgpu"), lock_arch, app, pins, "torch==2.5.1\n")
+            if lock_arch != "arm64":  # a lock recorded for the other arch, where the arm64 one should be
+                src = fs / "cloudgpu" / "locks" / lock_arch / f"{app}.txt"
+                (fs / "cloudgpu" / "locks" / "arm64").mkdir(parents=True, exist_ok=True)
+                shutil.copy(src, fs / "cloudgpu" / "locks" / "arm64" / f"{app}.txt")
+    st = runner.fill_placeholders(_v2f_steps()["s2-arch-builds"], {"persistent_dir": str(fs)})
+    env = {"PATH": f"{bin_}:/usr/bin:/bin", "HOME": str(home)}
+    done = subprocess.run(["/bin/bash", "-c", st.remote], capture_output=True, text=True, env=env)
+    return done.stdout, runner.check_want(st, done.returncode, done.stdout)
+
+
+COMPILED = "pycocotools-2.0.8-cp310-cp310-linux_aarch64.whl"
+PURE = ["diffusers-0.39.0.dev0-py3-none-any.whl", "lycoris_lora-1.8.3-py3-none-any.whl"]
+
+
+def test_phase46_v2f_s2_passes_on_aarch64_with_a_compiled_wheel_and_both_arm64_locks(tmp_path):
+    out, (ok, why) = _v2f_survey(tmp_path, "aarch64", [COMPILED, *PURE])
+    assert ok, (why, out)
+    assert "wheels pip built from source during the install: 3" in out
+    assert f"built: {COMPILED} (platform linux_aarch64, compiled)" in out
+    assert f"built: {PURE[0]} (platform any, pure-python)" in out
+
+
+@pytest.mark.parametrize("arch, wheels, lock_arch, locks, failing", [
+    ("x86_64", ["pycocotools-2.0.8-cp310-cp310-linux_x86_64.whl", *PURE], "arm64", ("comfyui", "ai-toolkit"),
+     "^arch: aarch64$"),  # an A100: the aarch64 half stays open
+    ("aarch64", [], "arm64", ("comfyui", "ai-toolkit"), r"during the install: [1-9]"),  # nothing built from source
+    ("aarch64", PURE, "arm64", ("comfyui", "ai-toolkit"), "linux_aarch64"),  # only pure-Python builds: no compile
+    ("aarch64", [COMPILED], "x64", ("comfyui", "ai-toolkit"), "# arch: arm64"),  # an x64-headed lock in arm64/
+    ("aarch64", [COMPILED], "arm64", ("comfyui",), "ai-toolkit"),  # ai-toolkit's lock never recorded
+])
+def test_phase46_v2f_s2_fails_without_an_aarch64_compile_or_both_arm64_locks(tmp_path, arch, wheels, lock_arch,
+                                                                             locks, failing):
+    out, (ok, why) = _v2f_survey(tmp_path, arch, wheels, lock_arch=lock_arch, locks=locks)
+    assert not ok, out
+    assert failing in why, (why, out)
+
+
+def test_phase46_v2f_s1_up_lock_wants_match_only_the_arm64_locks_cloudgpu_records():
+    from cloudgpu.remote import locks as locks_mod
+
+    wants = [p for p in _v2f_steps()["s1-up"].want.output if p.startswith("Recorded package lock")]
+    assert len(wants) == len(locks_mod.LOCK_APPS) == 2
+    for arch, matches in (("arm64", True), ("x64", False)):
+        logged = "".join(f">>> Recorded package lock {locks_mod.recorded_lock_path('/lambda/nfs/p46f/cloudgpu', arch, app)}\n"
+                         for app in locks_mod.LOCK_APPS)
+        assert all(bool(re.search(p, logged, re.M)) == matches for p in wants), (arch, logged)
+
+
+def test_phase46_v2f_s3_unit_names_and_port_are_cloudgpus_own():
+    from cloudgpu.remote.apps import registry
+    from cloudgpu.remote.apps.aitoolkit import AIToolkitInstaller
+    from cloudgpu.remote.apps.comfyui import COMFYUI_PORT, ComfyUIInstaller
+
+    # service_spec()'s "name" is the app's name, the systemd unit install_service writes.
+    units = [ComfyUIInstaller.name.fget(None), AIToolkitInstaller.name.fget(None)]
+    assert units == ["comfyui", "ai-toolkit"]
+    assert {a.name for a in registry.APPS if a.is_service} == set(units)
+    st = _v2f_steps()["s3-apps-run"]
+    assert re.search(r"for u in (.+); do echo \"\$u service: \$\(systemctl is-active \$u\)\"", st.remote).group(1) \
+        .split() == units
+    for unit in units:
+        assert f"^{unit} service: active$" in st.want.output
+    assert f"http://127.0.0.1:{COMFYUI_PORT}/" in st.remote
+    assert any(f"{COMFYUI_PORT} from the instance: HTTP 200$" in p for p in st.want.output)
+
+
+def test_phase46_v2f_teardown_touches_only_p46f():
+    from click.testing import CliRunner
+
+    from cloudgpu.cli import cli
+
+    s = session_mod.load(PHASE46F)
+    assert s.delete_filesystem and s.config == str(PHASE46F_CONFIG)
+    text = PHASE46F.read_text()
+    body = text.split("\nname =", 1)[1]
+    # No step names another filesystem (p46, small, lora), and none runs anything but `up` locally.
+    for st in s.steps:
+        step_text = " ".join([*(st.local or []), st.remote or "", st.manual or "", *st.want.output])
+        assert not re.search(r"\bp46(?!f)\b|\bsmall\b|\blora\b|v2p02", step_text), st.id
+    assert not re.search(r"\bp46(?!f)|v2p02", body)
+    assert "{persistent_dir}" in _v2f_steps()["s2-arch-builds"].remote  # the session's own filesystem, by state
+    # Teardown is `down` on the session's own config (whose filesystem is p46f), nothing else.
+    out = CliRunner().invoke(cli, ["check", "--dry-run", str(PHASE46F)]).output
+    assert f"then teardown: cloudgpu down -C {PHASE46F_CONFIG} -y --skip-sync --delete-filesystem\n" in out
+    if PHASE46F_CONFIG.exists():  # the driver's machine: the config's filesystem is p46f, and only GH200
+        import tomllib
+
+        cfg = tomllib.loads(PHASE46F_CONFIG.read_text())
+        assert cfg["filesystem"] == "p46f" and cfg["gpu"] == ["gh200"]
+
+
+def test_phase46_v2f_runs_against_the_fake(tmp_path, monkeypatch):
+    s, rc, verdict, alive, filesystems = _phase46_run(tmp_path, monkeypatch, "v2f", session_path=PHASE46F)
+    by_status: dict[str, set[str]] = {}
+    for st in verdict["steps"]:
+        by_status.setdefault(st["status"], set()).add(st["id"])
+    assert by_status.get("pass", set()) == PHASE46F_FAKE_PASSES, by_status
+    assert by_status.get("fail", set()) == {"s1-up", "s2-arch-builds", "s3-apps-run"}, by_status
+    assert "not-run" not in by_status, by_status  # _phase46_run clears stop_on_fail
+    reasons = [st.get("reason", "") for st in verdict["steps"] if st["status"] == "fail"]
+    assert not any("raised" in r or "placeholder" in r.lower() or "no instance to run on" in r for r in reasons), reasons
+    assert rc == 1
+    assert verdict["teardown"]["ok"] is True, verdict["teardown"]
+    assert not alive and not filesystems  # `down` terminated the instance and deleted the session's filesystem
