@@ -1066,7 +1066,10 @@ def test_phase46_v2_session_parses_and_dry_runs_clean(part):
             assert '# 4.' in block or '# 6.' in block, f"{part}/{sid} names no instance-checks line"
 
 
-def _phase46_run(tmp_path, monkeypatch, part, *, session_path=None, edit=lambda st: st, extra_stubs=()):
+def _phase46_run(tmp_path, monkeypatch, part, *, session_path=None, edit=lambda st: st, extra_stubs=(),
+                 fake_kwargs=None, filesystem=None):
+    """Run the session against the fake on its config `box`. fake_kwargs go to FakeLambda (filesystem=None: the fake
+    starts with none); filesystem names box's filesystem (default: the fake's own)."""
     import dataclasses
     import os
 
@@ -1086,17 +1089,21 @@ def _phase46_run(tmp_path, monkeypatch, part, *, session_path=None, edit=lambda 
         for st in s.steps])
     s = dataclasses.replace(s, steps=[edit(st) for st in s.steps])
     clock = FakeClock()
-    with FakeLambda() as fake:
+    with FakeLambda(**(fake_kwargs or {})) as fake:
         from tests.test_datasync_up_3_2 import _shim_env
 
         run_cloudgpu(fake, tmp_path, ["--help"])
+        box = tmp_path / "configs" / "box.toml"
+        filesystem = filesystem or fake.filesystems[0]
+        box.write_text(re.sub(r'^filesystem = ".*"$', f'filesystem = "{filesystem}"', box.read_text(), count=1,
+                              flags=re.M))
         shim_env = _shim_env(tmp_path)
         monkeypatch.chdir(tmp_path)
         for k, v in {
             **shim_env, "PATH": os.pathsep.join([str(stub_bin), shim_env["PATH"]]),
             "HOME": str(tmp_path / "home"), "COLUMNS": "200", lambda_api.API_BASE_ENV: fake.base_url,
             "http_proxy": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9",
-            "FAKE_SHIM_LOG": str(tmp_path / "shim-calls.jsonl"), "FAKE_SHIM_FILESYSTEM": fake.filesystems[0],
+            "FAKE_SHIM_LOG": str(tmp_path / "shim-calls.jsonl"), "FAKE_SHIM_FILESYSTEM": filesystem,
             "LAMBDA_API_KEY": DUMMY_KEY, **LOCAL_BASH,
         }.items():
             monkeypatch.setenv(k, v)
@@ -3041,3 +3048,145 @@ def test_phase46_v2f_runs_against_the_fake(tmp_path, monkeypatch):
     assert rc == 1
     assert verdict["teardown"]["ok"] is True, verdict["teardown"]
     assert not alive and not filesystems  # `down` terminated the instance and deleted the session's filesystem
+
+
+# --- phase46-v2g: phase46-v2f, waiting up to 72 h for a GH200 in any region (item 46-session-v2g) ------------------
+
+PHASE46G = SESSIONS_DIR / "phase46-v2g.toml"
+PHASE46G_CONFIG = Path("/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-cfg/p46g-gh200.toml")
+PHASE46G_CREATED = r"Creating filesystem 'p46g' in \S+"
+
+# s1-up's wants the fake's `up` can't express (its ids aren't Lambda's; it installs no app, provisions nothing and
+# records no lock), so on the fake s1-up fails on these and only these. Everything else it wants, the region line included, matches there.
+PHASE46G_FAKE_CANT = {
+    "Launched [0-9a-f]{32}",  # the fake's instance ids are fake-instance-<n>, not Lambda's 32 hex digits
+    r"Installing UI dependencies \(npm install\)",
+    "Provisioning 'v2-probe'",
+    "Provisioning 'v2-probe-aitk'",
+    "running: .*comfyui",
+    "running: .*ai-toolkit",
+    r"Recorded package lock \S*/cloudgpu/locks/arm64/comfyui\.txt",
+    r"Recorded package lock \S*/cloudgpu/locks/arm64/ai-toolkit\.txt",
+}
+
+
+def _v2g_steps():
+    return {st.id: st for st in session_mod.load(PHASE46G).steps}
+
+
+def test_phase46_v2g_is_v2f_with_only_the_wait_changed():
+    # The item: a copy of phase46-v2f.toml differing only in its config, s1-up's timeout and the region line s1-up
+    # wants. A step, want, profile or teardown that drifted from v2f fails here.
+    import dataclasses
+
+    v2f, v2g = session_mod.load(PHASE46F), session_mod.load(PHASE46G)
+    assert v2g.name == "phase46-v2g" and v2g.config == str(PHASE46G_CONFIG)
+    assert v2g.profiles == v2f.profiles
+    assert (v2g.delete_filesystem, v2g.teardown_want) == (v2f.delete_filesystem, v2f.teardown_want) == (True, None)
+    f, g = _v2f_steps(), _v2g_steps()
+    assert list(g) == list(f) == ["s1-up", "s2-arch-builds", "s3-apps-run"]
+    assert g["s2-arch-builds"] == f["s2-arch-builds"] and g["s3-apps-run"] == f["s3-apps-run"]
+    up_f, up_g = f["s1-up"], g["s1-up"]
+    assert up_g.timeout == 4410 * 60 and up_f.timeout == 150 * 60
+    assert list(up_g.want.output) == [up_f.want.output[0], PHASE46G_CREATED, *up_f.want.output[1:]]
+    assert up_g == dataclasses.replace(up_f, timeout=up_g.timeout,
+                                       want=dataclasses.replace(up_f.want, output=up_g.want.output))
+    # Below the top comment, the file is v2f's but for the names, the timeout, the want and s1-up's comment.
+    body_f = PHASE46F.read_text().split("\nname =", 1)[1]
+    body_g = PHASE46G.read_text().split("\nname =", 1)[1]
+    changed = sorted(set(body_g.splitlines()) - set(body_f.splitlines()))
+    assert len(changed) == 7, changed  # name, config, teardown comment, s1-up's two new comment lines, want, timeout
+
+
+def test_phase46_v2g_dry_runs_clean_and_its_top_comment_says_what_the_wait_means():
+    from click.testing import CliRunner
+
+    from cloudgpu.cli import cli
+
+    result = CliRunner().invoke(cli, ["check", "--dry-run", str(PHASE46G)])
+    assert result.exit_code == 0, result.output
+    assert "No problems found." in result.output
+    assert "s1-up            local  timeout 4410m" in result.output
+    s = session_mod.load(PHASE46G)
+    ceiling_h = sum(st.timeout for st in s.steps) / 3600
+    assert 73.5 < ceiling_h < 75  # "about 74 h", nearly all of it polling
+    top = PHASE46G.read_text().split("\nname =")[0]
+    for needed in ("No region to set by hand", "72 h", "bills nothing", "caffeinate -i", "stay awake",
+                   "1-1.5", "$2-3", "about 74 h, almost all of it polling", "counts from the launch",
+                   "not from the start of polling", '"arm the cap"', "no leftover `p46g`", "running or terminating",
+                   "down -y --skip-sync --delete-filesystem", "Creating filesystem 'p46g' in <region>"):
+        assert needed in top, needed
+    assert "SET-ME" not in top and "set `region`" not in top
+    if PHASE46G_CONFIG.exists():  # the driver's machine: the config as the item describes it (read, never changed)
+        import tomllib
+
+        cfg = tomllib.loads(PHASE46G_CONFIG.read_text())
+        assert "region" not in cfg and cfg["filesystem"] == "p46g" and cfg["gpu"] == ["gh200"]
+        assert cfg["max_hours"] == 72 and cfg["auto_terminate_hours"] == 4
+        # s1-up outlasts the whole poll plus phase02-v5's 90 minutes for the boot and install.
+        assert _v2g_steps()["s1-up"].timeout >= cfg["max_hours"] * 3600 + 90 * 60
+        # What the cap has to cover is what bills: s1-up's boot and install, then the surveys.
+        assert 90 * 60 + sum(st.timeout for st in s.steps[1:]) < cfg["auto_terminate_hours"] * 3600
+
+
+def test_phase46_v2g_billing_cap_is_armed_after_the_launch_not_before_polling():
+    # The top comment's claim that the 4 h cap counts from the launch: `up` arms it in its own step, after the
+    # step that polls and launches and before the slow install. Arming it before the poll would let 72 h of
+    # polling use up the cap; arming it after the install would leave the install uncapped.
+    from cloudgpu.local import up_flow
+
+    steps = list(up_flow.UP_STEPS)
+    assert steps.index("find or launch the instance") < steps.index("arm the cap") < steps.index("make apps match")
+    src = Path(up_flow.__file__).read_text()
+    launch, arm = src.index('_step("find or launch the instance")'), src.index('_step("arm the cap")')
+    assert launch < src.index("_configure_auto_terminate(cfg", arm) < src.index('_step("make apps match")')
+
+
+def test_phase46_v2g_every_step_names_the_line_it_proves():
+    lines = PHASE46G.read_text().splitlines()
+    named = [(m.group(1), m.group(2)) for line in lines if (m := re.match(r'^# (\S+) "([^"]+)"', line))]
+    assert set(named) == set(PHASE46F_LINES.items()), set(named) ^ set(PHASE46F_LINES.items())
+    starts = [n for n, line in enumerate(lines) if line.strip() == "[[step]]"]
+    assert len(starts) == 3 and all(_LINE_COMMENT.match(lines[n - 1]) for n in starts)
+
+
+def test_phase46_v2g_teardown_touches_only_p46g():
+    from click.testing import CliRunner
+
+    from cloudgpu.cli import cli
+
+    body = PHASE46G.read_text().split("\nname =", 1)[1]
+    assert not re.search(r"\bp46(?!g)|\bp46f\b|\bsmall\b|\blora\b|v2p02", body)
+    out = CliRunner().invoke(cli, ["check", "--dry-run", str(PHASE46G)]).output
+    assert f"then teardown: cloudgpu down -C {PHASE46G_CONFIG} -y --skip-sync --delete-filesystem\n" in out
+
+
+@pytest.mark.parametrize("leftover", [False, True], ids=["fresh", "leftover-p46g"])
+def test_phase46_v2g_runs_against_the_fake(tmp_path, monkeypatch, leftover):
+    # The fake lists capacity in one region, us-fake-3. With no p46g, `up` creates it there and launches; s1-up's
+    # transcript names that region and every want of s1-up the fake can express matches. With a leftover p46g
+    # (the prep the top comment asks for, skipped) `up` reuses it and the region want is what fails.
+    region = "us-fake-3"
+    s, rc, verdict, alive, filesystems = _phase46_run(
+        tmp_path, monkeypatch, "v2g", session_path=PHASE46G, filesystem="p46g",
+        fake_kwargs={"filesystem": "p46g" if leftover else None, "region": region})
+    steps = {st["id"]: st for st in verdict["steps"]}
+    transcript = (tmp_path / "out" / steps["s1-up"]["transcript"]).read_text()
+    up = _v2g_steps()["s1-up"].want
+    unmatched = {p for p in up.output if not re.search(p, transcript, re.M)}
+    present = {p for p in up.absent if re.search(p, transcript, re.M)}
+    assert not present, present
+    assert f"Capacity found: gpu_1x_a10 in {region}" in transcript
+    if leftover:
+        assert "Creating filesystem" not in transcript
+        assert unmatched == PHASE46G_FAKE_CANT | {PHASE46G_CREATED}, unmatched
+    else:
+        assert f"Creating filesystem 'p46g' in {region}..." in transcript
+        assert unmatched == PHASE46G_FAKE_CANT, unmatched
+    # Each step fails only on what the fake can't express (PHASE46F_FAKE_PASSES: s2/s3 stubs), and teardown cleans up.
+    assert {st["id"] for st in verdict["steps"] if st["status"] == "fail"} == {"s1-up", "s2-arch-builds", "s3-apps-run"}
+    reasons = [st.get("reason", "") for st in verdict["steps"] if st["status"] == "fail"]
+    assert not any("raised" in r or "placeholder" in r.lower() or "no instance to run on" in r for r in reasons), reasons
+    assert rc == 1
+    assert verdict["teardown"]["ok"] is True, verdict["teardown"]
+    assert not alive and not filesystems  # `down` terminated the instance and deleted p46g
