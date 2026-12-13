@@ -1,6 +1,6 @@
 # cloudgpu — architecture
 
-Last checked against: `0b58253` on 2026-12-13 (8.6b removed `setup`, `recover` and the global config.json; `forget` and the liveness list check since R42)
+Last checked against: `c3f5539` on 2026-12-13 (8.6b removed `setup`, `recover` and the global config.json; `forget` and the liveness list check since R42; `down` and `forget` hold the up lock since R49)
 
 ## Purpose and boundaries
 
@@ -52,7 +52,7 @@ flowchart LR
 
 | State | Where | Survives a terminated instance? | Backed up? |
 |---|---|---|---|
-| Tracked instance (id, host, and the provisioned profiles: a name for one under profiles/, else its resolved path; one that won't load is named in a warning by `up`, `forward` and `status`) | configs/<name>.state.json beside the config (`src/cloudgpu/local/configs.py`), plus a configs/<name>.up.lock flock | yes (local) | no; gitignored |
+| Tracked instance (id, host, and the provisioned profiles: a name for one under profiles/, else its resolved path; one that won't load is named in a warning by `up`, `forward` and `status`) | configs/<name>.state.json beside the config (`src/cloudgpu/local/configs.py`), plus a configs/<name>.up.lock flock (holding its pid), held for the whole command by `up`, `down` and `forget` (R49), never waited for: the second one refuses | yes (local) | no; gitignored |
 | Bucket key (rclone config; you write it once, a section per remote) | ~/.config/cloudgpu/rclone.conf (`profiles.rclone_config_file`); needed by `up` only when the config has `[sync]`, never by `down` or `status` | yes (local) | no; nothing checks its mode |
 | Capacity samples | ~/.local/state/cloudgpu/capacity.jsonl, append-only | yes (local) | no |
 | App records, re-provision marks, restore record | cloudgpu/state.json on the persistent filesystem | yes | no |
@@ -126,6 +126,7 @@ On your machine the bucket key lives in ~/.config/cloudgpu/rclone.conf, apart fr
 | I36 | `down --delete-filesystem` asks Lambda to delete the filesystem only while the terminated instance shows terminating, terminated or gone, never while it shows running; it asks again while Lambda answers "in use" (or a retryable server error), for up to `down_flow.FILESYSTEM_WAIT_SECONDS` (15 minutes), and any other refusal, or the bound running out, exits 1 saying the filesystem was kept (NOT deleted) and how to finish | `tests/test_down_fs_in_use_3_12.py`: "test_a_delete_lambda_accepts_while_terminating_happens_then", "test_in_use_for_the_whole_bound_keeps_the_filesystem_and_says_why", "test_a_refusal_that_is_not_in_use_stops_at_once", "test_a_server_error_is_asked_again", "test_an_instance_never_seen_going_gets_no_delete", "test_an_instance_that_shows_running_again_gets_no_delete_until_it_goes"; `tests/test_down_fs_wait_3_10.py`: "test_an_instance_gone_after_six_minutes_gets_its_filesystem_deleted", "test_an_instance_that_never_goes_stops_at_the_bound_and_keeps_the_filesystem", "test_the_bound_is_long_enough_for_what_lambda_was_seen_to_take" |
 | I37 | A tracked instance reads as alive only when Lambda's instance list has it too: a per-id read that says alive while the list leaves it out (seen on Lambda 2026-12-09), or a list that can't be read, is unknown, so `up` and `down` stop with the state unchanged and nothing launched or terminated | `tests/test_instance_liveness.py`: "test_read_instance_stale_active_unlisted_is_unknown_naming_both_reads", "test_read_instance_with_a_failed_listing_is_unknown", "test_up_stops_unchanged_on_a_stale_active_unlisted_instance", "test_down_stops_unchanged_on_a_stale_active_unlisted_instance" |
 | I38 | `forget` makes no Lambda write (no terminate, filesystem delete or launch) and changes the config's state only by clearing it, and only after confirmation (or `-y`) when one listing read succeeded without the saved id; a listing that has the id (whatever its status, `terminated` included) or can't be read, a declined prompt, or an unusable state file leaves the state file byte-for-byte as it was | `tests/test_forget.py`: "test_forget_yes_clears_the_state", "test_forget_declined_leaves_the_state_bytes_identical", "test_forget_refuses_while_the_listing_has_the_id", "test_forget_refuses_while_the_listing_has_the_id_as_terminated", "test_forget_refuses_when_the_listing_cant_be_read", "test_forget_reports_an_unusable_state_file_and_leaves_it", "test_forget_with_no_saved_instance_changes_nothing" |
+| I39 | (R49) While another process holds a config's up lock (a running `up`), `down` and `forget` exit 1 naming the holder's pid, make no Lambda call and leave the state file byte-for-byte as it was; each holds the lock for its whole run, so no `up` starts mid-teardown | `tests/test_down_forget_up_lock_r49.py`: "test_down_refuses_while_an_up_holds_the_lock", "test_forget_refuses_while_an_up_holds_the_lock" |
 
 ## Decisions
 

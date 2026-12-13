@@ -8,7 +8,7 @@ from rich.markup import escape
 from cloudgpu.local import config, configs, display, lambda_api, liveness
 from cloudgpu.local.down_flow import DOWN_CONFIRM_POLL_SECONDS, DOWN_CONFIRM_SECONDS, _delete_filesystem_when_free, _final_sync, _find_filesystem, _wait_terminated
 from cloudgpu.local.provisioning import _stop_unchanged
-from cloudgpu.local.targets import _api_call, _load_state, _report_overdue
+from cloudgpu.local.targets import _api_call, _hold_up_lock_or_refuse, _load_state, _report_overdue
 
 
 def run_down(config_name: str, delete_filesystem: bool, yes: bool, skip_sync: bool) -> None:
@@ -17,6 +17,12 @@ def run_down(config_name: str, delete_filesystem: bool, yes: bool, skip_sync: bo
     except config.ConfigError as e:
         raise click.UsageError(str(e)) from e
 
+    # Held for the whole teardown: not while an `up` runs, and no new `up` until it is done (R49).
+    with _hold_up_lock_or_refuse(config_name, "down"):
+        _down_locked(config_name, cfg, delete_filesystem, yes, skip_sync)
+
+
+def _down_locked(config_name: str, cfg: dict, delete_filesystem: bool, yes: bool, skip_sync: bool) -> None:
     name = cfg["name"]
     filesystem = cfg["filesystem"]
     state = _load_state(config_name)

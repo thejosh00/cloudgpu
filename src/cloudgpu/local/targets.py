@@ -16,6 +16,23 @@ from cloudgpu.local import config, configs, display, lambda_api, liveness, ssh, 
 console = Console()
 
 
+def _hold_up_lock_or_refuse(config_name: str, command: str):
+    """Take the config's up lock for `down` or `forget` (R49), or refuse with exit 1 if an `up` holds it.
+
+    The same lock `up` holds (bringup.run_up), taken without waiting: a running `up` may be polling
+    for capacity for hours, and clearing the state under it lets it launch an instance nothing tracks.
+    """
+    try:
+        return configs.hold_up_lock(config_name)
+    except configs.UpLocked as e:
+        pid = f"pid {e.pid}" if e.pid else "pid unknown"
+        display.error(
+            f"A 'cloudgpu up -C {escape(config_name)}' is running for this config ({pid}; it holds "
+            f"{escape(str(e.path))}), so not running '{command}'. Stop it first. Nothing was changed."
+        )
+        sys.exit(1)
+
+
 def _whole(value: float | None) -> float | int | None:
     """A number for `--json`, as an int when it is whole (75, not 75.0)."""
     return int(value) if isinstance(value, float) and value.is_integer() else value

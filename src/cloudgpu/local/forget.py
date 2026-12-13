@@ -15,7 +15,7 @@ import click
 from rich.markup import escape
 
 from cloudgpu.local import config, configs, display, lambda_api, liveness
-from cloudgpu.local.targets import _load_state
+from cloudgpu.local.targets import _hold_up_lock_or_refuse, _load_state
 
 
 def _first_line(e: BaseException) -> str:
@@ -43,6 +43,13 @@ def run_forget(config_name: str, yes: bool) -> None:
         cfg = configs.load_config(config_name)
     except config.ConfigError as e:
         raise click.UsageError(str(e)) from e
+
+    # Held for the whole command: never clear the state under a running `up` (R49).
+    with _hold_up_lock_or_refuse(config_name, "forget"):
+        _forget_locked(config_name, cfg, yes)
+
+
+def _forget_locked(config_name: str, cfg: dict, yes: bool) -> None:
     name = cfg["name"]
 
     state = _load_state(config_name)  # an unusable state file stops here, unchanged

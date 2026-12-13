@@ -231,6 +231,16 @@ class UpLocked(Exception):
     def __init__(self, path: Path):
         super().__init__(str(path))
         self.path = path
+        self.pid = _lock_holder_pid(path)
+
+
+def _lock_holder_pid(path: Path) -> str | None:
+    """The pid the holder wrote into the lock file, or None if it can't be read (yet)."""
+    try:
+        text = path.read_text().strip()
+    except OSError:
+        return None
+    return text if text.isdigit() else None
 
 
 def up_lock_path(config_path_or_name: str | Path) -> Path:
@@ -241,6 +251,9 @@ def up_lock_path(config_path_or_name: str | Path) -> Path:
 
 def hold_up_lock(config_path_or_name: str | Path):
     """Take this config's `up` lock without waiting, and return the open file that holds it.
+
+    Held by `up` for its whole run, and by `down` and `forget` for theirs (R49), so neither can
+    change the state under a running `up`, nor a new `up` start mid-teardown.
 
     flock, so a crash or kill releases it with the process. Covers this computer only: two
     machines running `up` on one config aren't stopped by it. The file is left in place.
