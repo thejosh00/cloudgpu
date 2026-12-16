@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-Declaratively manage GPU machines on Lambda Cloud. Describe the machine you want in a config — GPU preference order and a persistent filesystem — and what to install on it in profiles, and `cloudgpu up` finds capacity, launches it, sets it up, and installs (or recovers) your apps. Because data lives on the persistent filesystem, a terminated instance is routine: re-run `cloudgpu up` and everything comes back on a fresh GPU.
+Declaratively manage GPU machines on Lambda Cloud. Describe the machine you want in a config — GPU preference order and a persistent filesystem — and what to install on it in profiles, and `cloudgpu up` finds capacity, launches it, sets it up, and installs (or recovers) your apps. Because data lives on the persistent filesystem, a terminated instance is routine: re-run `cloudgpu up` and everything comes back on a fresh GPU. With a `[sync]` table, your outputs and datasets are also copied to your own bucket (Backblaze B2 or any rclone remote), so they outlive the filesystem too.
 
 ## Install
 
@@ -223,6 +223,94 @@ Each `up` restarts the idle clock along with the deadline. `0` (the default) tur
 termination the guard makes, and which rule fired, is appended to
 `<persistent dir>/cloudgpu/guard.log` on the filesystem.
 
+### Bucket sync (Backblaze B2, or any rclone remote)
+
+The persistent filesystem keeps everything between instances, but it lives in one Lambda region
+and goes away with `--delete-filesystem`. Add a `[sync]` table to a config and the work you can't
+rebuild (outputs, inputs, datasets, saved workflows) is also copied to a bucket of your own, every
+few minutes, and copied back onto a new, empty filesystem the first time `up` runs on it. Apps,
+venvs and models are not synced: `up` and provisioning rebuild or re-download them.
+
+**What is synced**, relative to the persistent dir:
+
+| Source | Paths |
+|---|---|
+| ComfyUI (when a profile in play installs it) | `apps/comfyui/output`, `apps/comfyui/input`, `apps/comfyui/user` (workflows and settings) |
+| AI Toolkit (likewise) | `apps/ai-toolkit/datasets`, `apps/ai-toolkit/output` |
+| `extra_paths` in the config's `[sync]` | anything else you list |
+| `extra_paths` in a profile's `[sync]` | added for configs that carry that profile |
+
+**Set it up once, for B2:**
+
+1. In Backblaze, create a private bucket and an application key with read and write access to
+   that bucket only. Limit it to the bucket, not to a prefix inside it: before restoring, the
+   instance lists the bucket's top level to check the key works.
+2. Put the key in `~/.config/cloudgpu/rclone.conf` (mode 600), as an rclone section. The section
+   name is the part of `remote` before the `:`:
+
+   ```ini
+   [b2]
+   type = b2
+   account = <keyID>
+   key = <applicationKey>
+   ```
+
+   You don't need rclone installed locally: cloudgpu reads this file as plain ini. It is kept
+   apart from `secrets.env` so provision scripts never see it. Any other rclone backend (S3, R2,
+   ...) works the same way, with its own section.
+3. Add the table to the config. Keep it last, because every key below `[sync]` belongs to it.
+   `cloudgpu init --config` writes it commented out:
+
+   ```toml
+   [sync]
+   remote = "b2:my-cloudgpu-bucket/my-box"   # <rclone section>:<bucket>[/<prefix>]
+   interval_minutes = 5                      # how often the timer uploads (default 5)
+   extra_paths = ["notebooks"]               # optional; relative to the persistent dir
+   ```
+
+   A profile can add paths but can't choose the remote or the interval:
+
+   ```toml
+   # profiles/my-comfy/cloudgpu.toml
+   [sync]
+   extra_paths = ["apps/comfyui/custom_outputs"]
+   ```
+
+**What happens:**
+
+- **`up`** checks that rclone.conf has the remote's section before it calls Lambda or opens ssh,
+  so a missing key costs nothing. On the instance it installs a pinned rclone (checked against
+  its SHA-256), sends only that one section of rclone.conf, as file content, and sets up a
+  `cloudgpu-sync` user and a systemd timer that uploads every `interval_minutes`.
+- **Restore, once per filesystem.** Before any service starts, `up` copies the synced paths
+  down from the bucket (`rclone copy --ignore-existing`), so a file already on the filesystem is
+  never replaced. A finished restore is recorded in `cloudgpu/state.json` and isn't repeated, so
+  a file you delete on the instance stays deleted. Point `remote` somewhere new and the next `up`
+  restores from there once. If the restore fails (bad key, no network), `up` stops before
+  starting anything and the sync timer stays off. Nothing is recorded, so the next `up` tries
+  again.
+- **Uploads only add.** Each run is `rclone copy`, never `rclone sync`. Deleting or renaming a
+  file on the instance leaves the bucket's copy alone, so the bucket only grows until you prune
+  it yourself. Symlinks are never followed, and a declared path that is a symlink is skipped and
+  named in the sync log.
+- **`down`** runs one last upload before terminating, `--delete-filesystem` included. If that
+  fails, it asks before terminating; with `-y` it terminates only if you also pass `--skip-sync`
+  (work since the last good sync is lost).
+- **The billing guard** also does one final upload before an auto- or idle termination, but
+  gives it at most 10 minutes: stopping the bill wins.
+- **`cloudgpu status`** shows the remote, the interval, whether the timer is active and when the
+  last sync succeeded. It warns when there has been no successful sync yet, when the timer is off,
+  or when the last success is older than three intervals (15 minutes at least). `status --json`
+  reports the same under `sync`.
+- **Removing `[sync]`** from the config makes the next `up` stop the timer and delete the key, the
+  spec and the runner from the instance. The bucket is left as it is.
+
+On the instance the key is root-only (`/etc/cloudgpu/rclone.conf`, on the instance's own disk,
+never the shared filesystem). systemd hands a copy to each sync run (`LoadCredential=`), so
+`cloudgpu-sync` can read the synced paths through the `cloudgpu-app` group and upload them, but
+can't write the filesystem. The apps, and every custom node, run as `cloudgpu-app` and can't
+read the key.
+
 A second machine is just another config (with its own filesystem); it runs concurrently:
 
 ```bash
@@ -240,6 +328,11 @@ poll_seconds = 20             # capacity poll interval
 max_hours = 12                # give up after this long
 auto_terminate_hours = 8      # billing cap: self-terminate this long after the last 'up' (0 = off)
 # idle_terminate_minutes = 30 # ...or sooner, after this long with no GPU, ComfyUI or ai-toolkit activity (0 = off)
+
+# [sync]                      # optional, and last: copy outputs to your bucket (see Bucket sync)
+# remote = "b2:my-cloudgpu-bucket/my-box"
+# interval_minutes = 5
+# extra_paths = []
 ```
 
 A **profile** (`profiles/<name>/cloudgpu.toml`) is the provisioning:
@@ -247,6 +340,9 @@ A **profile** (`profiles/<name>/cloudgpu.toml`) is the provisioning:
 ```toml
 apps = ["comfyui"]            # apps to install on the instance
 provision_timeout = 3600      # seconds; cap on the provision script
+
+# [sync]                      # optional, and last: more paths for the config's bucket
+# extra_paths = []
 ```
 
 ## Lower-level commands
@@ -285,7 +381,7 @@ takes a host instead.
 | `cloudgpu init <name> [--apps comfyui]` | Scaffold a provisioning profile (`profiles/<name>/`); each app in `--apps` also vendors its files (comfyui → comfylib.py + provision.py) |
 | `cloudgpu up -C <config> [-P a,b]` | Launch/recover the config's machine, then provision the profile(s). `-P` is optional and comma-separated (none = bare instance). Idempotent — re-run to recover after a termination |
 | `cloudgpu provision -C <config> -P a,b` | Provision profile(s) onto the config's already-running instance (add a profile, or re-run provisioning) |
-| `cloudgpu down -C <config> [--delete-filesystem] [-y]` | Terminate the config's instance (data kept); `--delete-filesystem` also deletes the filesystem and its data |
+| `cloudgpu down -C <config> [--delete-filesystem] [-y] [--skip-sync]` | Terminate the config's instance (data kept); `--delete-filesystem` also deletes the filesystem and its data. With `[sync]`, a final upload to the bucket runs first; if it fails `down` asks, and with `-y` it goes on only with `--skip-sync` |
 | `cloudgpu forget -C <config> [-y]` | Clear the config's saved instance when Lambda's instance list no longer has it but reading it by id still says it is alive (so `up` and `down` stop). Shows both reads; refuses while the list has it (use `down`) or can't be read; asks Lambda for nothing, so an instance that is in fact alive keeps billing |
 | `cloudgpu autoterminate [HOURS] [--off] -C <config>` | Reset the billing cap without a full `up` (e.g. extend mid-training) |
 | `cloudgpu install -C <config> [--app comfyui]` | Install an app on the config's running instance (interactive selection if no `--app`) |
@@ -342,13 +438,15 @@ records nothing, so a missing sample is never mistaken for "no capacity".
    using your existing keys/config
 2. `rsync` copies the stdlib-only remote scripts (`src/cloudgpu/remote/`) to
    `<persistent dir>/cloudgpu/remote/` on the filesystem
-3. SSH runs `python3` on those scripts to install or recover the profiles' apps and check status
-4. `<persistent dir>/cloudgpu/state.json` on the filesystem tracks what's installed, so a fresh
+3. The billing guard is armed. With `[sync]` in the config, the bucket key and sync timer are set
+   up too, and on a filesystem not yet restored from that remote the synced paths are copied down
+   from the bucket, before any service starts
+4. SSH runs `python3` on those scripts to install or recover the profiles' apps and check status
+5. `<persistent dir>/cloudgpu/state.json` on the filesystem tracks what's installed, so a fresh
    instance on the same filesystem recovers instead of reinstalling
-5. Recovery verifies files, checks PyTorch/CUDA compat and regenerates the launch scripts in
+6. Recovery verifies files, checks PyTorch/CUDA compat and regenerates the launch scripts in
    `<persistent dir>/cloudgpu/bin/`
-6. Each profile's provisioning runs from `<persistent dir>/cloudgpu/provision/<profile>/`, and the
-   billing guard is armed
+7. Each profile's provisioning runs from `<persistent dir>/cloudgpu/provision/<profile>/`
 
 ## Persistent Storage Layout
 
@@ -360,7 +458,7 @@ records nothing, so a missing sample is never mistaken for "no capacity".
 │   ├── provision/
 │   │   └── <profile>/   # The profile folder, synced on each up/provision; provisioning runs here
 │   ├── locks/<arch>/    # Package locks recorded on this filesystem (see Package locks)
-│   ├── state.json       # Tracks installed apps
+│   ├── state.json       # Tracks installed apps, and the finished restore from the bucket
 │   └── guard.log        # One line per auto-termination, naming the rule
 ├── apps/
 │   └── comfyui/         # App source (git clone, checked out at its pin in src/cloudgpu/remote/pins.json)
@@ -448,7 +546,10 @@ key is sent to whatever that names, so anything but a loopback address is refuse
 ## Design Decisions
 
 - **SSH via subprocess** (not paramiko) - uses your existing SSH config/keys, zero extra deps
-- **rsync for sync** - efficient delta transfers, available on both Mac and Ubuntu
+- **rsync for the tool and profiles** - efficient delta transfers, available on both Mac and Ubuntu
+- **rclone for the bucket, run only on the instance** - one pinned, checksum-verified binary
+  talks to B2 or any other backend; `rclone copy`, never `sync`, so nothing on the instance can
+  delete from the bucket
 - **Remote scripts are stdlib-only** - no pip install needed on the instance
 - **State in JSON** - simple, human-readable, easy to debug
 - **Lambda API via stdlib `urllib`** - no `requests`/`httpx` dependency; key read from `LAMBDA_API_KEY`
