@@ -1,6 +1,6 @@
 # cloudgpu — architecture
 
-Last checked against: `c3f5539` on 2026-12-13 (8.6b removed `setup`, `recover` and the global config.json; `forget` and the liveness list check since R42; `down` and `forget` hold the up lock since R49)
+Last checked against: `6313c3e` on 2026-12-19 (8.6b removed `setup`, `recover` and the global config.json; `forget` and the liveness list check since R42; `down` and `forget` hold the up lock since R49)
 
 ## Purpose and boundaries
 
@@ -52,7 +52,7 @@ flowchart LR
 
 | State | Where | Survives a terminated instance? | Backed up? |
 |---|---|---|---|
-| Tracked instance (id, host, and the provisioned profiles: a name for one under profiles/, else its resolved path; one that won't load is named in a warning by `up`, `forward` and `status`) | configs/<name>.state.json beside the config (`src/cloudgpu/local/configs.py`), plus a configs/<name>.up.lock flock (holding its pid), held for the whole command by `up`, `down` and `forget` (R49), never waited for: the second one refuses | yes (local) | no; gitignored |
+| Tracked instance (id, host, and the provisioned profiles: a name for one under profiles/, else its resolved path; one that won't load is named in a warning by `up`, `forward` and `status`) | configs/<name>.state.json beside the config (`src/cloudgpu/local/configs.py`), plus a configs/<name>.up.lock flock (holding its pid), held for the whole command by `up`, `down` and `forget` (R49), never waited for: the second one refuses. `autoterminate` (`src/cloudgpu/local/rearm.py`), `provision` and `install` don't take it, though `autoterminate` and `provision` write the state file | yes (local) | no; gitignored |
 | Bucket key (rclone config; you write it once, a section per remote) | ~/.config/cloudgpu/rclone.conf (`profiles.rclone_config_file`); needed by `up` only when the config has `[sync]`, never by `down` or `status` | yes (local) | no; nothing checks its mode |
 | Capacity samples | ~/.local/state/cloudgpu/capacity.jsonl, append-only | yes (local) | no |
 | App records, re-provision marks, restore record | cloudgpu/state.json on the persistent filesystem | yes | no |
@@ -76,7 +76,7 @@ One that exists but can't be read, or isn't a JSON object, is never read as "no 
 | `ubuntu` on the instance | ssh from the CLI | Run setup and provision scripts with every provisioning secret; passwordless sudo | — |
 | App code, custom nodes (`cloudgpu-app`) | systemd service, or `src/cloudgpu/remote/run_as_app.py` | Write its own app dirs, its HOME and /tmp; read and run (not write) the sealed app venvs | Read the root-only Lambda key, see /home, write the OS, get tokens it wasn't named |
 | Autoterminate timer (root) | systemd timer | Terminate this instance via the API | — |
-| Sync run (`cloudgpu-sync`) | systemd timer; the bucket key handed to each run by systemd `LoadCredential=` (systemd 247 or newer) | Read what the `cloudgpu-app` group can read; upload to the bucket; write /var/lib/cloudgpu-sync | Write anything on the persistent filesystem or the OS, use sudo, log in. `cloudgpu-app` can't read the key or /var/lib/cloudgpu-sync, or change rclone, the runner or its spec (all root-owned on the instance disk) |
+| Sync run (`cloudgpu-sync`) | systemd timer; the bucket key handed to each run by systemd `LoadCredential=` (systemd 247 or newer) | Read what the `cloudgpu-app` group can read; upload to the bucket; write /var/lib/cloudgpu-sync. The restore run (same user) also writes the declared dirs (`ReadWritePaths`, `src/cloudgpu/remote/datasync_setup.py`), so bucket contents are untrusted input written into `user/`, `input/` and the other declared paths | Write anything else on the persistent filesystem (state.json included) or the OS, use sudo, log in. `cloudgpu-app` can't read the key or /var/lib/cloudgpu-sync, or change rclone, the runner or its spec (all root-owned on the instance disk) |
 | Tests | CLOUDGPU_TEST_LAMBDA_API_BASE (and CLOUDGPU_TEST_CHECK_TRANSPORT for `check`) | Point the client at a fake | Point it anywhere but a loopback IP |
 
 
@@ -111,7 +111,7 @@ On your machine the bucket key lives in ~/.config/cloudgpu/rclone.conf, apart fr
 | I21 | Only the config's own remote section of rclone.conf goes to the instance, as file content; the bucket key is in no ssh or rsync command line, no ssh environment and no output | `tests/test_datasync_up_3_2.py`: "test_only_the_remotes_section_travels_and_the_key_is_in_no_command" |
 | I22 | With `[sync]` and no usable key section, `up` stops before any Lambda call or ssh; a failed sync setup, restore, start or removal fails `up` with the instance still tracked, and after a failed restore `up` runs nothing more on the instance | `tests/test_datasync_up_3_2.py`: "test_up_with_sync_stops_before_any_launch_or_ssh_without_the_key", "test_a_failed_remote_sync_step_fails_up_in_a_sentence_and_keeps_the_instance" (setup, start, removal); `tests/test_up_restore_3_3.py`: "test_a_failed_restore_fails_up_in_a_sentence_and_starts_nothing" (restore) |
 | I23 | A restore never replaces a file that is already on the filesystem: every restore copy is `rclone copy --ignore-existing` | `tests/test_datasync_restore_3_3.py`: "test_existing_local_file_is_left_byte_for_byte" (a fake rclone that honours the flag; no real rclone has run) |
-| I24 | A filesystem with a restore record for the same remote is not restored again: nothing is copied, so a file deleted on the instance stays deleted | `tests/test_datasync_restore_3_3.py`: "test_second_run_makes_no_rclone_call_and_says_already_restored" (the runner); `tests/test_datasync_restore_setup_3_3.py`: "test_an_already_restored_filesystem_runs_nothing_and_says_when" (the `datasync restore` command that `up` calls) |
+| I24 | A filesystem with a restore record for the same remote is not restored again: nothing is copied, so a file deleted on the instance stays deleted. The record is per remote, not per path (`src/cloudgpu/remote/datasync.py` `write_restore_record`, `restore`), so a path declared after the restore is never restored | `tests/test_datasync_restore_3_3.py`: "test_second_run_makes_no_rclone_call_and_says_already_restored" (the runner); `tests/test_datasync_restore_setup_3_3.py`: "test_an_already_restored_filesystem_runs_nothing_and_says_when" (the `datasync restore` command that `up` calls) |
 | I25 | `up` calls the restore after the cap is armed, and before the sync timer and before recovery, installs or restarts start any service | `tests/test_up_restore_3_3.py`: "test_restore_runs_after_install_and_cap_before_timer_and_any_service" |
 | I26 | A passed auto-terminate deadline with an instance Lambda still shows alive and not terminating is reported on stderr by `up`, `autoterminate`, `down` and `status -C` (not `install`, `ssh`, `forward`, `provision`, `lock pull` or `forget`, which also read the state), and fails `status`; the check only reports, and makes no Lambda call unless the saved deadline has passed | `tests/test_overdue_and_down_confirms.py`: "test_status_exits_1_and_names_the_overdue_instance", "test_other_commands_print_the_overdue_error_and_keep_their_exit_code", "test_a_future_deadline_makes_no_lambda_read" (`up`, `autoterminate`, `down`, `status`). **No test** for the other half: nothing runs `install`, `ssh`, `forward`, `provision`, `lock pull` or `forget` past a deadline to show they don't report it |
 | I27 | `down` clears the local state only once the API shows the instance terminating, terminated or gone; a termination not confirmed within 60 seconds exits 1 with the state file unchanged and no filesystem step | `tests/test_overdue_and_down_confirms.py`: "test_down_keeps_the_state_when_the_termination_does_not_take", "test_down_gives_up_after_60_seconds_and_keeps_the_state", "test_down_delete_filesystem_stops_before_the_filesystem_when_unconfirmed" |
@@ -162,7 +162,7 @@ The ssh shim serves each `-L lport:localhost:rport` as a forward to this machine
 Nothing runs the remote half against a real instance, and there's no evidence script (rung 3).
 
 ```bash
-uv run --frozen --extra dev pytest                     # whole suite, about 7 minutes (7:08 on 2026-12-01: 1235 passed, 1 skipped)
+uv run --frozen --extra dev pytest tests/ -n auto      # whole suite in parallel, about 5 minutes (4:41 on 2026-12-19: 1931 tests, 1 skipped; under load the Ctrl-C tests can time out and pass alone)
 uv run --frozen --extra dev python -m tests.fake_lambda   # one scripted `up`, then `down`, against the fake
 ```
 
