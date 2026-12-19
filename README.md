@@ -282,16 +282,20 @@ venvs and models are not synced: `up` and provisioning rebuild or re-download th
   so a missing key costs nothing. On the instance it installs a pinned rclone (checked against
   its SHA-256), sends only that one section of rclone.conf, as file content, and sets up a
   `cloudgpu-sync` user and a systemd timer that uploads every `interval_minutes`.
-- **Restore, once per filesystem.** Before any service starts, `up` copies the synced paths
+- **Restore, once per path.** Before any service starts, `up` copies the synced paths
   down from the bucket (`rclone copy --ignore-existing`), so a file already on the filesystem is
-  never replaced. A finished restore is recorded in `cloudgpu/state.json` and isn't repeated, so
-  a file you delete on the instance stays deleted. Point `remote` somewhere new and the next `up`
+  never replaced. Each restored path is recorded in `cloudgpu/state.json` and isn't restored
+  again, so a file you delete on the instance stays deleted; a path you declare later (another
+  app, an `extra_paths` entry) is restored on the next `up`, before anything uploads it. Point `remote` somewhere new and the next `up`
   restores from there once. If the restore fails (bad key, no network), `up` stops before
   starting anything and the sync timer stays off. Nothing is recorded, so the next `up` tries
   again.
 - **Uploads only add.** Each run is `rclone copy`, never `rclone sync`. Deleting or renaming a
   file on the instance leaves the bucket's copy alone, so the bucket only grows until you prune
-  it yourself. Symlinks are never followed, and a declared path that is a symlink is skipped and
+  it yourself. When an upload would replace a bucket file (same name, different size or time),
+  the bucket's copy is moved to `<prefix>-replaced/<UTC date>/<path>` first (for a remote with no
+  prefix, `<bucket>/cloudgpu-replaced/...`). Replaced copies accumulate there and use bucket
+  space; nothing prunes them, so delete old dates yourself. Symlinks are never followed, and a declared path that is a symlink is skipped and
   named in the sync log.
 - **`down`** runs one last upload before terminating, `--delete-filesystem` included. If that
   fails, it asks before terminating; with `-y` it terminates only if you also pass `--skip-sync`

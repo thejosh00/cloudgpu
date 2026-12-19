@@ -152,9 +152,33 @@ def has_files(directory: str) -> bool:
     return False
 
 
-def rclone_command(rclone: str, rclone_config: str, source: str, dest: str) -> list[str]:
-    """The one rclone call for one path (pure; testable without rclone)."""
-    return [rclone, "copy", "--config", rclone_config, *RCLONE_FLAGS, source, dest]
+REPLACED_SUFFIX = "-replaced"
+
+
+def replaced_root(remote: str) -> str:
+    """Where uploads to ``remote`` keep what they replace (pure): ``name:bucket/prefix`` ->
+    ``name:bucket/prefix-replaced``, a sibling of the prefix, so never inside what is synced.
+    A remote with no prefix (``name:bucket``) gets ``name:bucket/cloudgpu-replaced``."""
+    name, _, rest = remote.partition(":")
+    base = rest.strip("/")
+    if "/" in base:
+        return f"{name}:{base}{REPLACED_SUFFIX}"
+    return f"{name}:{base}/cloudgpu{REPLACED_SUFFIX}" if base else f"{name}:cloudgpu{REPLACED_SUFFIX}"
+
+
+def rclone_command(rclone: str, rclone_config: str, source: str, remote: str, rel: str,
+                   when: float) -> list[str]:
+    """The one rclone call that uploads one path (pure; testable without rclone).
+
+    --backup-dir: a bucket object the copy would replace (different size or time) is moved
+    to ``<remote>-replaced/<UTC date>/<rel>`` first, so an upload never loses one. rclone
+    needs it on the same remote as the destination and not overlapping it
+    (https://rclone.org/docs/#backup-dir-dir); ``replaced_root`` is both."""
+    remote = remote.rstrip("/")
+    date = time.strftime("%Y-%m-%d", time.gmtime(when))
+    backup = f"{replaced_root(remote)}/{date}/{rel}"
+    return [rclone, "copy", "--config", rclone_config, *RCLONE_FLAGS, "--backup-dir", backup,
+            source, f"{remote}/{rel}"]
 
 
 def _child_env() -> dict[str, str]:
@@ -252,7 +276,8 @@ def run(
         source = os.path.join(persistent_dir, rel)
         if not has_files(source):
             continue  # nothing to upload, so don't spend a listing call on it
-        cmd = rclone_command(settings["rclone"], settings["rclone_config"], source, f"{remote}/{rel}")
+        cmd = rclone_command(settings["rclone"], settings["rclone_config"], source, remote, rel,
+                             time.time())
         try:
             code = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, check=False).returncode
         except OSError as e:
@@ -328,19 +353,51 @@ def _load_state(persistent_dir: str) -> dict:
 
 
 def read_restore_record(persistent_dir: str) -> dict | None:
-    """The record of this filesystem's finished restore ({"remote", "at"}), or None."""
+    """The record of this filesystem's finished restore ({"remote", "at", "paths"}), or
+    None. A record written before restores were per path has no "paths"."""
     record = _load_state(persistent_dir).get(RESTORE_KEY)
     if isinstance(record, dict) and isinstance(record.get("remote"), str):
         return record
     return None
 
 
-def write_restore_record(persistent_dir: str, remote: str, when: float) -> str:
-    """Record a finished restore in state.json (atomically, keeping everything else in it).
+def restored_paths(record: dict | None, remote: str, declared: list) -> set[str]:
+    """The declared paths a restore record says were restored from ``remote`` (pure).
+
+    A record for another remote (or none) covers nothing. A record from before restores
+    were per path ({"remote", "at"} with no "paths") covers every path declared now: those
+    filesystems were restored whole, and which paths were declared then was never kept."""
+    if record is None or record.get("remote") != remote.rstrip("/"):
+        return set()
+    paths = record.get("paths")
+    if not isinstance(paths, list):
+        return {"/".join(_parts(p)) for p in declared if not path_problem(p)}
+    return {p for p in paths if isinstance(p, str)}
+
+
+def paths_to_restore(record: dict | None, remote: str, declared: list) -> list[str]:
+    """The declared paths, in order, that have no restore record from ``remote`` (pure).
+    A path that can't be synced is kept, so the restore refuses it by name."""
+    done = restored_paths(record, remote, declared)
+    return [p for p in declared if path_problem(p) or "/".join(_parts(p)) not in done]
+
+
+def write_restore_record(persistent_dir: str, remote: str, when: float,
+                         paths: list[str] | None = None) -> str:
+    """Record a finished restore of ``paths`` in state.json (atomically, keeping everything
+    else in it, and adding to the paths an earlier record from the same remote holds).
     Returns the time written (UTC, ISO-8601)."""
     state = _load_state(persistent_dir)
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))
-    state[RESTORE_KEY] = {"remote": remote, "at": at}
+    old = state.get(RESTORE_KEY)
+    kept: list[str] = []
+    if (isinstance(old, dict) and old.get("remote") == remote
+            and isinstance(old.get("paths"), list)):
+        kept = [p for p in old["paths"] if isinstance(p, str)]
+    for p in paths or []:
+        if p not in kept:
+            kept.append(p)
+    state[RESTORE_KEY] = {"remote": remote, "at": at, "paths": kept}
     state["updated_at"] = when
     path = state_file(persistent_dir)
     directory = os.path.dirname(path)
@@ -419,8 +476,12 @@ def restore(
     rclone_config: str | None = None,
     timeout: float | None = None,
     record: bool = True,
+    only: list[str] | None = None,
 ) -> int:
-    """Copy the declared paths down from the bucket, once per filesystem.
+    """Copy the declared paths down from the bucket, once per path per filesystem.
+
+    ``only`` (``--only``, repeatable) narrows the run to those declared paths: the caller
+    that reads the record passes the paths it has no record of.
 
     ``record=False`` (``--no-record``) is for the restricted run, which cannot write
     state.json: it neither reads nor writes the record; its caller does both.
@@ -453,10 +514,25 @@ def restore(
         except (OSError, ValueError) as e:
             log(f"restore failed: could not read {state_file(persistent_dir)}: {e}")
             return 1
-        if found is not None and found["remote"] == remote:
+        todo = paths_to_restore(found, remote, spec["paths"])
+        if not todo and found is not None:
+            if not isinstance(found.get("paths"), list):
+                # A record from before restores were per path: name the paths it covers.
+                try:
+                    write_restore_record(persistent_dir, remote, time.time(),
+                                         ["/".join(_parts(p)) for p in spec["paths"]])
+                except (OSError, ValueError) as e:
+                    log(f"could not update {state_file(persistent_dir)}: {e}")
             log(f"already restored from {remote} at {found.get('at', 'an unrecorded time')}; "
                 "nothing downloaded")
             return 0
+        if found is not None and found["remote"] == remote:
+            log(f"restoring the paths declared since the restore at "
+                f"{found.get('at', 'an unrecorded time')}: {', '.join(map(str, todo))}")
+        spec["paths"] = todo
+    if only is not None:
+        spec["paths"] = [p for p in spec["paths"]
+                         if not path_problem(p) and "/".join(_parts(p)) in set(only)]
 
     restored: list[str] = []
     empty: list[str] = []
@@ -548,7 +624,8 @@ def restore(
         log(f"restore copied from {remote}: {notes}; the caller records it")
         return 0
     try:
-        at = write_restore_record(persistent_dir, remote, time.time())
+        at = write_restore_record(persistent_dir, remote, time.time(),
+                                  ["/".join(_parts(p)) for p in spec["paths"]])
     except (OSError, ValueError) as e:
         log(f"restore copied everything but could not record it in "
             f"{state_file(persistent_dir)}: {e}")
@@ -571,9 +648,12 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--rclone-config", help="rclone config file (overrides the spec)")
     r.add_argument("--no-record", action="store_true",
                    help="neither read nor write the restore record (the caller does)")
+    r.add_argument("--only", action="append", metavar="PATH",
+                   help="restore only this declared path (repeatable)")
     args = parser.parse_args(argv)
     if args.command == "restore":
-        return restore(args.spec, args.rclone, args.rclone_config, record=not args.no_record)
+        return restore(args.spec, args.rclone, args.rclone_config, record=not args.no_record,
+                       only=args.only)
     return run(args.spec, args.rclone, args.rclone_config, args.last_success_file)
 
 

@@ -34,6 +34,7 @@ import platform
 import pwd
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -416,7 +417,12 @@ def prepare_restore_paths(persistent_dir: str, paths: list[str]) -> list[str]:
     return writable
 
 
-def restore_run_command(writable: list[str]) -> list[str]:
+def _rels(paths: list) -> list[str]:
+    """The declared paths that can be synced, as the record names them."""
+    return ["/".join(datasync._parts(p)) for p in paths if not datasync.path_problem(p)]
+
+
+def restore_run_command(writable: list[str], only: list[str] | None = None) -> list[str]:
     """The one-off restricted restore (pure; testable without systemd).
 
     The upload service's restrictions, as a transient unit, plus ReadWritePaths for the
@@ -446,6 +452,7 @@ def restore_run_command(writable: list[str]) -> list[str]:
         cmd += ["-p", prop]
     script = (f"exec /usr/bin/python3 {RUNNER_PATH} restore --no-record --spec {SPEC_PATH} "
               f'--rclone-config "${{CREDENTIALS_DIRECTORY}}/{CREDENTIAL_NAME}"')
+    script += "".join(f" --only {shlex.quote(p)}" for p in only or [])
     return [*cmd, "/bin/sh", "-c", script]
 
 
@@ -502,10 +509,24 @@ def restore(persistent_dir: str) -> None:
         _leave_timer_off()
         raise SetupError(f"Could not read {datasync.state_file(persistent_dir)}: {e}. "
                          f"{timer_left_off(was_active)}") from None
-    if record is not None and record["remote"] == remote:
+    # Per path: a path declared after the last restore is restored now, before the timer
+    # can upload it over what the bucket already holds.
+    todo = datasync.paths_to_restore(record, remote, spec["paths"])
+    if not todo and record is not None:
+        if not isinstance(record.get("paths"), list):
+            # A record from before restores were per path covers the paths declared now;
+            # name them, so a path declared later is told apart and restored.
+            try:
+                datasync.write_restore_record(persistent_dir, remote, time.time(),
+                                              _rels(spec["paths"]))
+            except (OSError, ValueError) as e:
+                log(f"Could not update {datasync.state_file(persistent_dir)}: {e}")
         log(f"This filesystem was already restored from {remote} at "
             f"{record.get('at', 'an unrecorded time')}; nothing downloaded.")
         return
+    if record is not None and record["remote"] == remote:
+        log(f"Restoring the paths declared since the restore at "
+            f"{record.get('at', 'an unrecorded time')}: {', '.join(map(str, todo))}")
 
     # No upload may run while files are arriving: stop the timer and any run in progress.
     timer_was_active = _timer_active()
@@ -514,10 +535,11 @@ def restore(persistent_dir: str) -> None:
     _sudo_quiet("systemctl", "stop", f"{UNIT_NAME}.service")
     writable: list[str] = []
     try:
-        writable = prepare_restore_paths(persistent_dir, spec["paths"])
-        log(f"Restoring {len(spec['paths'])} paths from {remote}...")
+        writable = prepare_restore_paths(persistent_dir, todo)
+        log(f"Restoring {len(todo)} paths from {remote}...")
+        only = _rels(todo) if len(todo) < len(spec["paths"]) else None
         try:
-            code = subprocess.run(["sudo", *restore_run_command(writable)], check=False,
+            code = subprocess.run(["sudo", *restore_run_command(writable, only)], check=False,
                                   timeout=RESTORE_WAIT_SECONDS).returncode
         finally:
             # Also after a failure: the paths that did restore stay, and must be usable.
@@ -526,7 +548,8 @@ def restore(persistent_dir: str) -> None:
             raise SetupError(f"The restore from {remote} failed (the paths are named above). "
                              "Nothing is recorded, so the next up restores again.")
         try:
-            at = datasync.write_restore_record(persistent_dir, remote, time.time())
+            at = datasync.write_restore_record(persistent_dir, remote, time.time(),
+                                               _rels(todo))
         except (OSError, ValueError) as e:
             raise SetupError(f"The restore copied everything but could not record it in "
                              f"{datasync.state_file(persistent_dir)}: {e}") from None

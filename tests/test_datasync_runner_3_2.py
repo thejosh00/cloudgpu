@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -119,7 +120,12 @@ def test_calls_are_copy_never_sync_and_delete_nothing(datasync, box, capfd):
         argv = call["argv"]
         assert argv[0] == "copy"
         assert "sync" not in argv and "move" not in argv
-        assert not [a for a in argv if "delete" in a or a.startswith("--backup-dir")]
+        assert not [a for a in argv if "delete" in a]
+        # R51: --backup-dir moves a replaced object aside (never deletes it); it must point
+        # outside the synced prefix, which test_upload_commands_carry_backup_dir_on_the_same_
+        # remote_outside_the_destination pins.
+        backup = argv[argv.index("--backup-dir") + 1]
+        assert backup.startswith("b2:bkt/small-replaced/")
 
 
 def test_no_link_flag_in_any_call(datasync, box, capfd):
@@ -138,12 +144,15 @@ def test_only_known_flags_are_passed(datasync, box, capfd):
     # Catches: any new flag slipping in unreviewed (the whole flag list is pinned here).
     box.data("a")
     box.write_spec(["a"])
+    before = time.strftime("%Y-%m-%d", time.gmtime())
     run(datasync, box, capfd)
+    after = time.strftime("%Y-%m-%d", time.gmtime())
     (call,) = box.calls()
-    assert call["argv"] == [
+    assert call["argv"] in [[
         "copy", "--config", str(box.config), "--fast-list", "--exclude", "*.partial",
+        "--backup-dir", f"b2:bkt/small-replaced/{day}/a",
         f"{box.root}/a", "b2:bkt/small/a",
-    ]
+    ] for day in (before, after)]
 
 
 def test_key_is_not_in_arguments_environment_or_output(datasync, box, capfd):
@@ -363,3 +372,37 @@ def test_runs_as_a_script_from_a_copy_outside_the_package(box, tmp_path):
     assert done.returncode == 0, done.stderr
     assert box.pairs() == [(f"{box.root}/a", "b2:bkt/small/a")]
     assert box.last.exists()
+
+
+# --- R51: an upload keeps what it replaces ---------------------------------------------
+
+
+def test_upload_commands_carry_backup_dir_on_the_same_remote_outside_the_destination(
+        datasync, box, capfd):
+    # Catches: a plain `rclone copy` that replaces a bucket object with a different size or
+    # time and keeps no copy (an instance's ComfyUI_00001_.png over an older one), or a
+    # --backup-dir rclone refuses (another remote, or inside the destination).
+    box.data("apps/comfyui/output", "datasets")
+    box.write_spec(["apps/comfyui/output", "datasets"])
+    code, _ = run(datasync, box, capfd)
+    assert code == 0
+    for call, rel in zip(box.calls(), ["apps/comfyui/output", "datasets"]):
+        argv = call["argv"]
+        assert argv.count("--backup-dir") == 1
+        backup, dest = argv[argv.index("--backup-dir") + 1], argv[-1]
+        assert dest == f"b2:bkt/small/{rel}"
+        assert backup.split(":")[0] == dest.split(":")[0]  # same remote
+        assert re.fullmatch(rf"b2:bkt/small-replaced/\d{{4}}-\d{{2}}-\d{{2}}/{rel}", backup)
+        assert not backup.startswith(dest + "/") and not dest.startswith(backup + "/")
+        assert not backup.startswith("b2:bkt/small/")  # outside everything synced
+
+
+def test_backup_dir_is_built_purely_from_remote_path_and_utc_date(datasync):
+    # Catches: a local date (a run near midnight filing under the wrong day), or a
+    # remote with no prefix getting a backup dir in another bucket.
+    when = 1766102399.0  # 2025-12-18T23:59:59Z
+    cmd = datasync.rclone_command("/r", "/c", "/fs/a", "b2:bkt/small/", "a", when)
+    assert cmd[cmd.index("--backup-dir") + 1] == "b2:bkt/small-replaced/2025-12-18/a"
+    assert cmd[-1] == "b2:bkt/small/a"
+    cmd = datasync.rclone_command("/r", "/c", "/fs/a", "b2:bkt", "a", when)
+    assert cmd[cmd.index("--backup-dir") + 1] == "b2:bkt/cloudgpu-replaced/2025-12-18/a"

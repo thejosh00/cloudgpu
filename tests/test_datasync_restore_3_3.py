@@ -617,3 +617,38 @@ def test_b2_like_copy_failing_still_fails_the_path(datasync, box, capfd, code):
     assert rc == 1 and f"failed bad: rclone exited {code}" in out
     assert box.list_calls() == [] and box.record() is None
 
+
+
+# --- R51: the record is per path ---------------------------------------------------------
+
+def test_runner_restores_a_path_declared_after_its_record_and_only_that_path(
+        datasync, box, capfd):
+    """Catches: a per-remote record that says "already restored" for a path declared after
+    the restore, so the bucket's files for it never come down and the first upload of a
+    same-named file replaces them."""
+    box.in_bucket("a")
+    box.in_bucket("b")
+    box.write_spec(["a"])
+    assert restore(datasync, box, capfd)[0] == 0
+    box.write_spec(["a", "b"])
+    code, out = restore(datasync, box, capfd)
+    assert code == 0
+    assert [c["argv"][-1] for c in box.calls()] == [f"{box.root}/a", f"{box.root}/b"]
+    assert (box.root / "b/a.png").read_text() == "from the bucket"
+    assert box.record()["paths"] == ["a", "b"]
+    # and a third run restores nothing
+    assert restore(datasync, box, capfd)[0] == 0 and len(box.calls()) == 2
+
+
+def test_runner_reads_an_old_format_record_as_every_declared_path_restored(
+        datasync, box, capfd):
+    """Catches: filesystems restored before the record was per path being restored again
+    (bringing back files the person deleted) because their record names no paths."""
+    box.state.parent.mkdir()
+    box.state.write_text(json.dumps(
+        {"apps": {}, "restore": {"remote": REMOTE, "at": "2026-01-01T00:00:00Z"}}))
+    box.in_bucket("a")
+    box.write_spec(["a"])
+    code, out = restore(datasync, box, capfd)
+    assert code == 0 and box.all_calls() == [] and "already restored" in out
+    assert box.record()["paths"] == ["a"]

@@ -282,3 +282,41 @@ def test_remote_tool_has_a_datasync_restore_command(box, monkeypatch):
     remote_main.main()
     assert len(box.restore_runs()) == 1
     assert datasync.read_restore_record(str(box.fs))["remote"] == REMOTE
+
+
+# --- R51: the record is per path ---------------------------------------------------------
+
+def test_a_newly_declared_path_with_no_record_is_restored_before_it_is_uploaded(box):
+    # Catches: `up` saying "already restored" when a path (AI Toolkit, an extra_paths entry)
+    # was declared after the filesystem's restore, so the timer uploads that path over what
+    # the bucket holds for it without ever restoring it.
+    box.write_spec(paths=PATHS[:1])
+    ds.restore(str(box.fs))
+    box.write_spec(paths=PATHS)
+    box.calls.clear()
+    box.timer_active = True
+    ds.restore(str(box.fs))
+    (run,) = box.restore_runs()
+    assert box.writable(run) == [str(box.fs / PATHS[1])]  # only the new path
+    assert run[-1].endswith(f" --only {PATHS[1]}")
+    assert box.during_run == ["stopped", "stopped"]  # no upload while it arrives
+    assert box.index("systemd-run") < box.index("systemctl", "start", f"{ds.UNIT_NAME}.timer")
+    assert datasync.read_restore_record(str(box.fs))["paths"] == PATHS
+
+
+def test_an_old_format_record_is_not_restored_again_for_its_existing_paths(box, capsys):
+    # Catches: every filesystem restored before records were per path being restored again
+    # on its next `up`, bringing back files deleted on the instance.
+    os.makedirs(box.fs / "cloudgpu")
+    (box.fs / "cloudgpu/state.json").write_text(json.dumps(
+        {"apps": {}, "restore": {"remote": REMOTE, "at": "2026-01-01T00:00:00Z"}}))
+    box.timer_active = True
+    ds.restore(str(box.fs))
+    assert box.calls == []
+    assert "already restored" in capsys.readouterr().err
+    assert datasync.read_restore_record(str(box.fs))["paths"] == PATHS
+    # a path declared later is still told apart and restored
+    box.write_spec(paths=[*PATHS, "datasets"])
+    ds.restore(str(box.fs))
+    (run,) = box.restore_runs()
+    assert box.writable(run) == [str(box.fs / "datasets")]
