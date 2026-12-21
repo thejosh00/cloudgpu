@@ -2898,6 +2898,19 @@ def test_phase46_v2f_session_parses_and_dry_runs_clean():
         assert steps["s1-up"].timeout >= cfg["max_hours"] * 3600 + 90 * 60
 
 
+# What the driver puts in front of a checklist line's label once a verdict is in (workflows/drive-flow.md, "Reading
+# the verdict"): a box, then one or more notes in parentheses. A note is prose with parentheses, quotes and colons
+# of its own, so this never looks for where one ends: only that whatever stands between the box and the label
+# opens with "(" and closes with ") ". Text added at the line's end needs nothing: the check reads a line's start.
+_CHECKLIST_MARKS = r"(?:\[.\] )?(?:\(.*\) )?"
+
+
+def _checklist_line_opens_with(label: str, words: str, section: str) -> bool:
+    """Whether ``section`` has a line that is ``label``'s, however it is marked, whose own words open with ``words``:
+    the label, its parenthesis, ``: `` and then the words."""
+    return bool(re.search(rf"^- {_CHECKLIST_MARKS}{re.escape(label)} \([^)]*\): {re.escape(words)}", section, re.M))
+
+
 def test_phase46_v2f_every_step_names_the_line_it_proves():
     lines = PHASE46F.read_text().splitlines()
     starts = [n for n, line in enumerate(lines) if line.strip() == "[[step]]"]
@@ -2917,8 +2930,95 @@ def test_phase46_v2f_every_step_names_the_line_it_proves():
     assert per_step == {"s1-up": {"4.3", "0.10"}, "s2-arch-builds": {"0.10", "4.3"}, "s3-apps-run": {"0.10"}}
     if INSTANCE_CHECKS.exists():  # the driver's machine: each quote is the line's own words, under "## Phase 4"
         phase4 = INSTANCE_CHECKS.read_text().split("\n## Phase 4", 1)[1].split("\n## ", 1)[0]
-        assert re.search(r"^- 4\.3 \([^)]*\): " + re.escape(PHASE46F_LINES["4.3"]), phase4, re.M)
-        assert re.search(r"^- 0\.10 aarch64 \([^)]*\): " + re.escape(PHASE46F_LINES["0.10"]), phase4, re.M)
+        for label, key in (("4.3", "4.3"), ("0.10 aarch64", "0.10")):
+            assert _checklist_line_opens_with(label, PHASE46F_LINES[key], phase4), (
+                f'{INSTANCE_CHECKS.name}, "## Phase 4": no line is {label}\'s and opens with {PHASE46F_LINES[key]!r}')
+
+
+# The checklist is there to be marked, so the check above must hold however its lines are marked (item
+# 46-session-v2f-fix). These run that same test over made-up checklists, on any machine. The shapes are the ones
+# workflows/drive-flow.md ("Reading the verdict") gives a line; the notes are made up.
+_V2F_LABELS = {"4.3": "4.3 (aaaaaaa, bbbbbbb)", "0.10": "0.10 aarch64 (moved from Phase 0, 2026-12-10)"}
+_V2F_TAILS = {"4.3": " and on an A100 the x64 one", "0.10": ", including the source builds"}
+_V2F_OTHER_ITEM = "- 4.4 (ccccccc): the package choice holds"
+_V2F_SHAPES = {
+    "as-first-written": "- {label}: {words}",
+    "ticked": '- [x] (2026-12-11, check-runs/made-up-20261211T000000Z: transcripts/01-s1-up.txt shows "Recorded '
+              'package lock" twice (comfyui, ai-toolkit), exit 0) {label}: {words}',
+    "failed": "- [!] (s2-arch-builds, want 'arch: aarch64' not matched, transcripts/02-s2-arch-builds.txt) "
+              "{label}: {words}",
+    "not-reached": "- [ ] {label}: {words} NOT reached 2026-12-11, check-runs/made-up-20261211T000000Z: no GH200 "
+                   "(any region) within 72 h",
+    "note-in-front-no-box": '- (GH200 half holds, 2026-12-11, check-runs/made-up-20261211T000000Z: "locks: 2", pip '
+                            "built 2 wheels (a-1.0 from git, b-2.0 sdist). The rest of the line (x64 lock, lock "
+                            "pull/show) still waits on other sessions) {label}: {words}",
+    "two-notes-in-front": "- [x] (2026-12-12, check-runs/made-up-20261212T000000Z: holds again) (2026-12-11: an "
+                          'older note (with one inside it), "quoted: text") {label}: {words}',
+    # A note is prose: a bracket in it need not have a partner, so nothing may count brackets to find its end.
+    "note-with-a-lone-bracket": "- [x] (2026-12-11: two things hold, 1) both locks and 2) the builds) "
+                                "{label}: {words}",
+}
+
+
+def _v2f_line(key: str, shape: str) -> str:
+    return _V2F_SHAPES[shape].format(label=_V2F_LABELS[key], words=PHASE46F_LINES[key] + _V2F_TAILS[key])
+
+
+def _v2f_made_up_checklist(tmp_path, monkeypatch, phase4: list[str], phase6: tuple[str, ...] = ()) -> None:
+    """Point this module's INSTANCE_CHECKS at a made-up checklist whose "## Phase 4" section holds ``phase4``."""
+    text = "\n".join(["# Instance checks", "", "## Phase 0", "", "- 0.9 (ddddddd): a Phase 0 line", "",
+                      "## Phase 4", "", *phase4, "",
+                      "## Phase 6", "", "- 6.1 (eeeeeee): a Phase 6 line", *phase6, ""])
+    path = tmp_path / "instance-checks.md"
+    path.write_text(text)
+    monkeypatch.setitem(globals(), "INSTANCE_CHECKS", path)
+
+
+@pytest.mark.parametrize(
+    "shape43, shape010",
+    [(shape, shape) for shape in _V2F_SHAPES] + [("note-in-front-no-box", "ticked")],  # the last: as on 2026-12-11
+    ids=[*_V2F_SHAPES, "as-the-two-lines-are-today"])
+def test_phase46_v2f_line_check_holds_however_the_lines_are_marked(tmp_path, monkeypatch, shape43, shape010):
+    _v2f_made_up_checklist(tmp_path, monkeypatch,
+                           [_v2f_line("4.3", shape43), _V2F_OTHER_ITEM, _v2f_line("0.10", shape010)])
+    test_phase46_v2f_every_step_names_the_line_it_proves()
+
+
+def test_phase46_v2f_line_check_holds_where_there_is_no_checklist(tmp_path, monkeypatch):
+    monkeypatch.setitem(globals(), "INSTANCE_CHECKS", tmp_path / "instance-checks.md")
+    test_phase46_v2f_every_step_names_the_line_it_proves()
+
+
+_V2F_WORDS43 = PHASE46F_LINES["4.3"] + _V2F_TAILS["4.3"]
+_V2F_NOT_THE_LINES_OWN_WORDS = {
+    # 4.3's line is there, with other words.
+    "words-missing-from-phase-4": dict(phase4=["- [x] (2026-12-11: holds) 4.3 (aaaaaaa): a GH200 install records "
+                                               "its lock", _V2F_OTHER_ITEM]),
+    # 4.3's line, words and all, sits under "## Phase 6"; "## Phase 4" has no line for it.
+    "words-only-under-another-heading": dict(phase4=[_V2F_OTHER_ITEM], phase6=(_v2f_line("4.3", "ticked"),)),
+    "words-after-another-items-label": dict(phase4=["- 4.4 (ccccccc): " + _V2F_WORDS43]),
+    "words-after-another-items-label-ticked": dict(phase4=["- [x] (2026-12-11: holds) 4.4 (ccccccc): "
+                                                           + _V2F_WORDS43]),
+    # Another item's line quotes 4.3's line in the note in front of it: still not 4.3's line.
+    "words-only-in-another-lines-note": dict(phase4=["- [x] (2026-12-11: the same run as 4.3 (aaaaaaa): "
+                                                     + _V2F_WORDS43 + ", which holds) 4.4 (ccccccc): the package "
+                                                     "choice holds"]),
+    # On 4.3's line, but not its opening words: they come after other words and another parenthesis.
+    "words-later-in-the-line": dict(phase4=["- 4.3 (aaaaaaa): on an A100 the x64 lock is written (bbbbbbb): "
+                                            + _V2F_WORDS43]),
+}
+
+
+@pytest.mark.parametrize("case", _V2F_NOT_THE_LINES_OWN_WORDS)
+def test_phase46_v2f_line_check_fails_when_the_words_are_not_the_lines_own(tmp_path, monkeypatch, case):
+    wrong = _V2F_NOT_THE_LINES_OWN_WORDS[case]
+    line010 = _v2f_line("0.10", "as-first-written")  # right throughout, so only 4.3's line can be what fails
+    # With 4.3's line in place the test passes, so what fails below is the checklist, not the session file.
+    _v2f_made_up_checklist(tmp_path, monkeypatch, [_v2f_line("4.3", "as-first-written"), _V2F_OTHER_ITEM, line010])
+    test_phase46_v2f_every_step_names_the_line_it_proves()
+    _v2f_made_up_checklist(tmp_path, monkeypatch, [*wrong["phase4"], line010], wrong.get("phase6", ()))
+    with pytest.raises(AssertionError):
+        test_phase46_v2f_every_step_names_the_line_it_proves()
 
 
 def _v2f_survey(tmp_path, arch: str, wheels: list[str], *, lock_arch: str = "arm64", locks=("comfyui", "ai-toolkit")):
