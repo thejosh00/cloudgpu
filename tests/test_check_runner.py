@@ -167,6 +167,235 @@ def test_failed_teardown_exits_nonzero_naming_what_may_still_bill(tmp_path):
     assert _verdict(tmp_path)["teardown"]["ok"] is False
 
 
+# --- teardown: waiting for a terminating instance to go (46-runner-fix) ----------------------
+
+# `down` is done once Lambda shows the instance `terminating`; with delete_filesystem = false nothing else waits.
+KEEP_FS = ('name = "t"\nconfig = "box"\n[teardown]\ndelete_filesystem = false\n'
+           '[[step]]\nid = "up"\nlocal = ["up"]\nwant = { exit = 0 }\n')
+
+
+def test_teardown_waits_for_a_terminating_instance_to_go(tmp_path):
+    with FakeLambda(terminating_reads=6) as fake:
+        result = _check(fake, tmp_path, KEEP_FS, pace=1000)
+        assert fake.alive() == []
+    assert result.returncode == 0, result.output
+    td = _verdict(tmp_path)["teardown"]
+    assert td["ok"] is True and td["still_billing"] == [], td
+    assert "fake-instance-1 was terminating, and went after" in td["detail"]
+    assert "TEARDOWN" not in result.output
+    assert "Instance fake-instance-1 is terminating: waiting for Lambda to show it gone" in result.output
+    said = (tmp_path / "out" / "transcripts" / "teardown.txt").read_text()
+    note, downs_output = said.split("--- output ---")
+    assert "went after" in note
+    assert "Termination requested" in downs_output and "waiting for Lambda" not in downs_output
+
+
+def test_teardown_waits_when_only_the_filesystem_listing_still_shows_it_terminating(tmp_path):
+    with FakeLambda(listed_terminating_reads=6) as fake:
+        result = _check(fake, tmp_path, KEEP_FS, pace=1000)
+    assert result.returncode == 0, result.output
+    td = _verdict(tmp_path)["teardown"]
+    assert td["ok"] is True and td["still_billing"] == [], td
+    assert "went after" in td["detail"]
+
+
+def test_ctrl_c_during_the_wait_ends_it_and_still_reports(tmp_path):
+    import math
+    import time
+
+    with FakeLambda(terminating_reads=math.inf) as fake:
+        last = {"requests": 0, "at": 0.0}
+
+        def waiting():  # down is done and the runner has gone quiet: it is in its 30 s sleep
+            if len(fake.requests) != last["requests"]:
+                last.update(requests=len(fake.requests), at=time.monotonic())
+            polled = [m for m, p in fake.requests if p.endswith("/fake-instance-1")]
+            asked = fake.count("POST", "/terminate")
+            return bool(asked) and len(polled) >= 3 and time.monotonic() - last["at"] > 3
+
+        t0 = time.monotonic()
+        result = _check(fake, tmp_path, KEEP_FS, interrupt_when=waiting, interrupt_group=True, timeout=100)
+        assert time.monotonic() - t0 < 60  # the bound is 90 minutes
+    assert result.returncode == 3, result.output
+    td = _verdict(tmp_path)["teardown"]
+    assert td["ok"] is False and "Ctrl-C ended the wait" in td["detail"], td
+    assert "status 'terminating'" in td["still_billing"][0]
+    assert "TEARDOWN NOT CONFIRMED" in result.output
+    assert re.search(r"^teardown +FAIL", result.output, re.M)  # the table
+    assert "Ctrl-C ended the wait" in (tmp_path / "out" / "transcripts" / "teardown.txt").read_text()
+
+
+def test_ctrl_c_during_down_does_not_cut_it_short(tmp_path):
+    import threading
+    import time
+
+    in_down = threading.Event()
+    with FakeLambda(terminating_reads=4) as fake:
+        def slow_first_read_after_terminate(path):
+            if path.endswith("/fake-instance-1") and not in_down.is_set() and fake.count("POST", "/terminate"):
+                in_down.set()  # `down` is confirming: the Ctrl-C comes now
+                time.sleep(2)
+
+        fake.on_get = slow_first_read_after_terminate
+        result = _check(fake, tmp_path, KEEP_FS, interrupt_when=in_down.is_set, interrupt_group=True, pace=10)
+    assert result.returncode == 0, result.output
+    td = _verdict(tmp_path)["teardown"]
+    assert td["ok"] is True and "went after" in td["detail"], td
+    assert "Termination requested" in (tmp_path / "out" / "transcripts" / "teardown.txt").read_text()
+
+
+def _stand_ins_for_teardown(fake, monkeypatch, down="echo Termination requested."):
+    """Point this process at the fake, at full pace, with `down` a stand-in: the test has already put the
+    instances in the state `down` leaves."""
+    from cloudgpu.local import configs, liveness
+
+    monkeypatch.setenv("CLOUDGPU_TEST_LAMBDA_API_BASE", fake.base_url)
+    monkeypatch.setenv("LAMBDA_API_KEY", DUMMY_KEY)
+    monkeypatch.delenv("CLOUDGPU_TEST_LAMBDA_PACE", raising=False)
+    monkeypatch.setattr(liveness, "RETRY_DELAYS_SECONDS", (0, 0))
+    monkeypatch.setattr(configs, "load_state", lambda name: {"instance_id": "fake-instance-1"})
+    monkeypatch.setattr(configs, "load_config", lambda name: {"filesystem": "box-fs"})
+    _bash_cli(monkeypatch, down)
+
+
+def _teardown_in_process(fake, tmp_path, monkeypatch, **stand_ins):
+    """The real teardown on a fake clock. Returns (Teardown, the lines it said, the clock)."""
+    from cloudgpu.check import runner
+
+    _stand_ins_for_teardown(fake, monkeypatch, **stand_ins)
+    clock = FakeClock()
+    lines: list[str] = []
+    td = runner.teardown(_session(tmp_path), tmp_path / "out", lambda s: s,
+                         lambda t="", err=False: lines.append(t), clock)
+    return td, lines, clock
+
+
+BOUND = 90 * 60  # seconds: the item's, on purpose not read from the code
+
+
+def test_an_instance_terminating_past_the_bound_is_reported_as_that(tmp_path, monkeypatch):
+    import math
+
+    with FakeLambda(terminating_reads=math.inf) as fake:
+        fake.terminate(fake.add_instance())
+        td, lines, clock = _teardown_in_process(fake, tmp_path, monkeypatch)
+    assert td.ok is False
+    assert sum(clock.sleeps) == BOUND == td.waited
+    assert set(clock.sleeps) == {30}
+    assert td.still_billing == ["instance fake-instance-1 (gpu_1x_a10, $0.75/h), status 'terminating'"]
+    assert "termination was requested and Lambda still shows instance fake-instance-1" in td.detail
+    assert "'terminating' after 90 minutes" in td.detail
+    assert "billing" not in td.detail  # not claimed either way
+    # It said so when the wait began, and about once a minute since.
+    assert len(lines) == 90 and "fake-instance-1 is terminating" in lines[0]
+    assert "still terminating, 1 minute so far" in lines[1] and "89 minutes so far" in lines[-1]
+
+
+def test_past_the_bound_the_run_exits_3_without_calling_it_left_running(tmp_path):
+    import math
+
+    with FakeLambda(terminating_reads=math.inf) as fake:
+        result = _check(fake, tmp_path, KEEP_FS, pace=5000)  # the bound is about a second
+    assert result.returncode == 3, result.output
+    assert "TEARDOWN NOT CONFIRMED" in result.output and "cloudgpu lambda instances" in result.output
+    said = result.output[result.output.index("TEARDOWN NOT CONFIRMED"):]
+    assert "fake-instance-1" in said and "'terminating'" in said and "billing" not in said
+    assert "fake-instance-1" in _verdict(tmp_path)["teardown"]["still_billing"][0]
+
+
+@pytest.mark.parametrize("status", ["active", "booting", "unhealthy", "preempted"])
+def test_an_instance_not_terminating_after_down_alarms_with_no_wait(tmp_path, monkeypatch, status):
+    with FakeLambda() as fake:
+        fake.add_instance(status=status)
+        td, lines, clock = _teardown_in_process(fake, tmp_path, monkeypatch)
+    assert td.ok is False and clock.sleeps == [] and lines == []
+    assert td.detail == ("down exited 0; may still be billing: instance fake-instance-1 (gpu_1x_a10, $0.75/h)")
+
+
+def test_terminating_then_active_alarms_without_using_up_the_bound(tmp_path, monkeypatch):
+    with FakeLambda(terminating_reads=4, terminating_ends="active") as fake:
+        fake.terminate(fake.add_instance())
+        td, _, clock = _teardown_in_process(fake, tmp_path, monkeypatch)
+    assert td.ok is False and 0 < sum(clock.sleeps) < 300
+    assert "may still be billing: instance fake-instance-1" in td.detail and td.not_going
+
+
+# Reads by id, in order: the one before `down` (for the price), then the confirming ones. A read that can't
+# tell is asked three times by liveness.
+CANT_TELL = ["http_500"] * 3
+
+
+def test_a_first_answer_that_cant_tell_alarms_at_once(tmp_path, monkeypatch):
+    with FakeLambda(terminating_reads=2, instance_reads=["ok", *CANT_TELL]) as fake:
+        fake.terminate(fake.add_instance())
+        td, _, clock = _teardown_in_process(fake, tmp_path, monkeypatch)
+    assert td.ok is False and clock.sleeps == []
+    assert "may still be billing: instance fake-instance-1" in td.detail
+
+
+def test_cant_tell_after_terminating_keeps_asking_until_it_is_gone(tmp_path, monkeypatch):
+    with FakeLambda(terminating_reads=2, instance_reads=["ok", "ok", *CANT_TELL, *CANT_TELL]) as fake:
+        fake.terminate(fake.add_instance())
+        td, _, clock = _teardown_in_process(fake, tmp_path, monkeypatch)
+    assert td.ok is True, td.detail
+    assert clock.sleeps == [30, 30, 30]  # two can't-tells, then gone
+
+
+def test_cant_tell_to_the_end_of_the_bound_alarms(tmp_path, monkeypatch):
+    with FakeLambda(terminating_reads=2, instance_reads=["ok", "ok"], instance_reads_then="http_500") as fake:
+        fake.terminate(fake.add_instance())
+        td, _, clock = _teardown_in_process(fake, tmp_path, monkeypatch)
+    assert td.ok is False and sum(clock.sleeps) == BOUND
+    assert "may still be billing: instance fake-instance-1" in td.detail and td.not_going
+    assert "had shown 'terminating'" in td.detail
+
+
+@pytest.mark.parametrize("booting_first", [True, False])
+def test_a_booting_instance_behind_a_terminating_one_alarms_at_once(tmp_path, monkeypatch, booting_first):
+    import math
+
+    with FakeLambda(terminating_reads=math.inf) as fake:
+        fake.terminate(fake.add_instance())
+        fake.add_instance(status="booting", ip=False)
+        if booting_first:
+            fake.instances.reverse()
+        td, _, clock = _teardown_in_process(fake, tmp_path, monkeypatch)
+    assert td.ok is False and clock.sleeps == []
+    assert td.not_going == ["instance fake-instance-2 on filesystem 'box-fs'"]
+    assert "may still be billing: instance fake-instance-2" in td.detail
+    assert len(td.still_billing) == 2  # the terminating one is still listed, as that
+
+
+@pytest.mark.parametrize("code", [1, None])
+def test_no_wait_when_down_failed_or_was_stopped_at_its_timeout(tmp_path, monkeypatch, code):
+    import math
+
+    from cloudgpu.check import runner
+
+    monkeypatch.setattr(runner, "TEARDOWN_TIMEOUT", 1)
+    with FakeLambda(terminating_reads=math.inf) as fake:
+        fake.terminate(fake.add_instance())
+        td, _, clock = _teardown_in_process(fake, tmp_path, monkeypatch, down="exit 1" if code else "sleep 30")
+    assert td.ok is False and clock.sleeps == [] and td.exit_code == code
+    assert "'terminating'" in td.detail and "billing" not in td.detail
+
+
+def test_the_cost_estimate_leaves_out_the_wait(tmp_path, monkeypatch):
+    from cloudgpu.check import runner
+
+    monkeypatch.setattr(runner, "make_transport", lambda *a, **k: Recorder())
+    text = 'name = "t"\nconfig = "box"\n[[step]]\nid = "quiet"\nwait = "60m"\n'
+    s = session_mod.load(_write(tmp_path, text))
+    with FakeLambda(terminating_reads=22) as fake:
+        fake.terminate(fake.add_instance())
+        _stand_ins_for_teardown(fake, monkeypatch)
+        rc = runner.run(s, tmp_path / "out", echo=lambda t="", err=False: None, clock=FakeClock())
+    v = _verdict(tmp_path)
+    assert rc == 0, v
+    assert v["total_minutes"] == 70.5  # the hour's step, then 21 polls 30 s apart
+    assert v["cost_estimate_usd"] == 0.75  # an hour at $0.75/h
+
+
 # --- refusal at parse time -------------------------------------------------------------------
 
 

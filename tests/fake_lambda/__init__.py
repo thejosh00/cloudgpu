@@ -74,6 +74,7 @@ class FakeLambda:
         self, *, launches=(), then="ok", boot_polls=0, filesystem="box-fs", region="us-fake-1",
         instance_reads=(), instance_reads_then="ok", list_reads=(), list_reads_then="ok",
         boot_ends="active", filesystem_reads=(), filesystem_reads_then="ok", terminate_takes=True,
+        terminating_reads=0, listed_terminating_reads=0, terminating_ends="terminated",
     ):
         """
         Args:
@@ -92,6 +93,13 @@ class FakeLambda:
             filesystem_reads_then: what every filesystem list after those does.
             terminate_takes: False makes a terminate request answer 200 and leave the instance as it
                 was. ASSUMPTION: Lambda can accept a termination that then doesn't happen.
+            terminating_reads: how many reads by id (GET /instances/{id}) show an instance `terminating`
+                after a terminate request, before it goes; `math.inf` for good, 0 for straight to gone.
+                Observed on Lambda: minutes usually, once more than 40. The list agrees all that time.
+            listed_terminating_reads: how many reads of the list still show it `terminating` after that,
+                once reads by id say it's gone. ASSUMPTION: the two disagree this way round too.
+            terminating_ends: what it shows once terminating_reads are used up: "terminated", or
+                "active" for a termination that didn't happen after all (an ASSUMPTION).
         """
         unknown = {*launches, then} - LAUNCH_MODES
         if unknown:
@@ -115,6 +123,11 @@ class FakeLambda:
             raise ValueError(f"unknown boot_ends: {boot_ends!r}")
         self.boot_ends = boot_ends
         self.terminate_takes = terminate_takes
+        self.terminating_reads = terminating_reads
+        self.listed_terminating_reads = listed_terminating_reads
+        if terminating_ends not in ("terminated", "active"):
+            raise ValueError(f"unknown terminating_ends: {terminating_ends!r}")
+        self.terminating_ends = terminating_ends
         # Called with each GET's path before it's answered, outside the lock (a test can look
         # at the state file at that moment).
         self.on_get = None
@@ -163,6 +176,35 @@ class FakeLambda:
             self.instances[-1]["_status"] = status
             self.instances[-1]["_shows_ip"] = ip
             return inst_id
+
+    def terminate(self, inst_id: str) -> None:
+        """What a terminate request does to this instance (see terminating_reads)."""
+        with self._lock:
+            self._terminate(next(i for i in self.instances if i["id"] == inst_id))
+
+    def _terminate(self, inst: dict) -> None:
+        if inst["_status"] in ("terminating", "terminated") or not self.terminate_takes:
+            return
+        if self.terminating_reads or self.listed_terminating_reads:
+            inst["_status"], inst["_shows_ip"] = "terminating", False
+            inst["_terminating_for"], inst["_listed_for"] = self.terminating_reads, self.listed_terminating_reads
+        else:
+            inst["_status"] = "terminated"
+
+    def _pass_terminating(self, inst: dict) -> None:
+        """Before a read by id answers: use up one of the instance's `terminating` reads, or end them."""
+        if inst["_status"] == "terminating" and "_terminating_for" in inst:
+            if inst["_terminating_for"] > 0:
+                inst["_terminating_for"] -= 1
+            else:
+                inst["_status"], inst["_shows_ip"] = self.terminating_ends, self.terminating_ends == "active"
+
+    def _listed(self, inst: dict) -> dict:
+        """The instance as the list shows it: `terminating` for listed_terminating_reads after it's gone by id."""
+        if inst["_status"] == "terminated" and inst.get("_listed_for", 0) > 0:
+            inst["_listed_for"] -= 1
+            return {**self._read(inst), "status": "terminating"}
+        return self._read(inst)
 
     def _start(self, name, file_systems, boot_polls) -> str:
         n = len(self.instances) + 1
@@ -305,11 +347,12 @@ def _handler_for(fake: FakeLambda) -> type[BaseHTTPRequestHandler]:
                         "regions_with_capacity_available": [{"name": fake.region, "description": "Fake region"}],
                     }}})
                 elif self.path == "/api/v1/instances":
-                    self._send(200, {"data": [fake._read(i) for i in fake.instances]})
+                    self._send(200, {"data": [fake._listed(i) for i in fake.instances]})
                 elif self.path.startswith("/api/v1/instances/"):
                     wanted = self.path.rsplit("/", 1)[1]
                     found = [i for i in fake.instances if i["id"] == wanted]
                     if found:
+                        fake._pass_terminating(found[0])
                         self._send(200, {"data": fake._read(found[0])})
                     else:
                         self._error(404, "global/object-does-not-exist", "Instance not found.")
@@ -361,8 +404,8 @@ def _handler_for(fake: FakeLambda) -> type[BaseHTTPRequestHandler]:
                         self._error(404, "global/object-does-not-exist", "Specified instance does not exist.")
                     else:
                         for inst in fake.instances:
-                            if inst["id"] in wanted and fake.terminate_takes:
-                                inst["_status"] = "terminated"
+                            if inst["id"] in wanted:
+                                fake._terminate(inst)
                         self._send(200, {"data": {"terminated_instances": []}})
                 else:
                     self._error(404, "global/object-does-not-exist", f"Fake has no POST {self.path}")

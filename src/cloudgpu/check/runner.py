@@ -3,7 +3,8 @@
 Local steps run the real CLI in a subprocess (argv, never a shell). Remote steps go through a
 transport: ssh (`ssh.ssh_run`) for real, or local bash in a sandbox dir when
 CLOUDGPU_TEST_CHECK_TRANSPORT=local-bash (tests only, so whole sessions run against the fake Lambda).
-Teardown is `cloudgpu down -y --skip-sync [--delete-filesystem]`, confirmed through liveness. A session's
+Teardown is `cloudgpu down -y --skip-sync [--delete-filesystem]`, confirmed through liveness: `down` is done once
+Lambda shows the instance `terminating`, so the runner then waits, for a bounded time, for it to go. A session's
 `[teardown] want` is checked against that `down`'s output and recorded as its own line (`teardown_want` in
 verdict.json, `teardown-want` in the table); `down` itself is never a step.
 """
@@ -33,6 +34,11 @@ TRANSPORT_ENV = "CLOUDGPU_TEST_CHECK_TRANSPORT"  # "local-bash": tests only
 RAISE_AFTER_ENV = "CLOUDGPU_TEST_CHECK_RAISE_AFTER"  # tests only: the runner raises after this step id
 REMOTE_PRELUDE = "set +H; set -o pipefail\n"
 TEARDOWN_TIMEOUT = 1800
+# How long the teardown waits for a `terminating` instance to go, and how often it asks. Lambda has kept one
+# `terminating` for more than 40 minutes, so this is about twice that.
+TERMINATING_WAIT_SECONDS = 90 * 60
+TERMINATING_POLL_SECONDS = 30
+TERMINATING_PROGRESS_SECONDS = 60  # a line this often says it is still waiting
 GROUP_GRACE = 5  # seconds between SIGTERM and SIGKILL to a timed-out command's process group, and after
 # want.timed_out: the step passes only if the runner ended it at its timeout within this long after it.
 TIMEOUT_OVERRUN_LIMIT = 60
@@ -99,7 +105,10 @@ class Teardown:
     instance_id: str | None = None
     instance_type: str | None = None
     price_cents_per_hour: int | None = None
-    still_billing: list[str] = field(default_factory=list)
+    still_billing: list[str] = field(default_factory=list)  # everything not confirmed gone
+    # The part of still_billing Lambda shows as neither gone nor `terminating`, or can't tell about.
+    not_going: list[str] = field(default_factory=list)
+    waited: float = 0.0  # seconds spent waiting for a `terminating` instance to go: not GPU time
     output: str = ""  # what `down` printed, for the session's teardown want
     exit_code: int | None = None
 
@@ -532,8 +541,169 @@ def _files_absent(paths: list[str], transport, env_vars: dict[str, str], timeout
 # --- teardown --------------------------------------------------------------------------------
 
 
-def teardown(session: Session, out_dir: Path, redact) -> Teardown:
-    """`down`, then confirm through liveness that nothing is left billing. Never raises."""
+@dataclass
+class _Left:
+    """Something the teardown couldn't confirm gone."""
+
+    label: str
+    state: str  # "terminating" | "unknown" (Lambda's answer can't tell) | "up" (any other status)
+    instance_id: str | None = None
+    why: str = ""  # for "unknown"
+
+
+class _Leftovers:
+    """What Lambda still shows of a run after its `down`: the run's instance, and any on its filesystem."""
+
+    def __init__(self, instance_id: str | None, instance_label: str, filesystem: str):
+        self.instance_id = instance_id
+        self.instance_label = instance_label
+        self.filesystem = filesystem
+        self.left: list[_Left] = []  # as of the last whole look
+        self.seen_terminating: str | None = None  # the first instance seen `terminating`
+        self._instance_gone = instance_id is None
+
+    def look(self) -> bool:
+        """Ask Lambda once about each. True if only waiting can settle it: something is left, all of it
+        `terminating`, or unknown after something was seen `terminating`."""
+        from cloudgpu.local import liveness
+
+        found: list[_Left] = []
+        if not self._instance_gone:
+            read = liveness.read_instance(self.instance_id)
+            self._instance_gone = read.kind is liveness.Kind.GONE
+            if not self._instance_gone:
+                found.append(_Left(self.instance_label, _state(read), self.instance_id, read.detail))
+        for other in self._mounting():
+            same = next((x for x in found if x.instance_id and x.instance_id == other.instance_id), None)
+            if same is None:
+                found.append(other)
+            elif other.state == "up":  # the newer read
+                same.state = "up"
+        waitable = True
+        for x in found:  # in the order they were asked: an unknown before any `terminating` isn't waited on
+            if x.state == "terminating":
+                self.seen_terminating = self.seen_terminating or x.instance_id
+            elif x.state == "up" or not self.seen_terminating:
+                waitable = False
+        self.left = found
+        return bool(found) and waitable
+
+    def _mounting(self) -> list[_Left]:
+        from cloudgpu.local import liveness
+
+        first = liveness.find_mounting(self.filesystem)
+        if first.kind is liveness.Kind.GONE:
+            return []
+        if first.kind is liveness.Kind.UNKNOWN:
+            return [self._possibly(first.detail)]
+        inst = first.instance or {}
+        found = [_Left(self._on_filesystem(inst), _state(first), inst.get("id"))]
+        if found[0].state != "terminating":
+            return found
+        # find_mounting names one instance, and a `terminating` one can hide a `booting` one behind it.
+        listed, why = liveness.list_once()
+        if listed is None:
+            return [*found, self._possibly(why)]
+        for other in listed:
+            names = other.get("file_system_names") or []
+            kind = liveness.kind_in_listing(other)
+            if other.get("id") == inst.get("id") or kind is liveness.Kind.GONE:
+                continue
+            if not isinstance(names, list):
+                found.append(self._possibly("Lambda listed an instance whose filesystems weren't a list"))
+            elif self.filesystem in names:
+                found.append(_Left(self._on_filesystem(other), _state(liveness.Answer(kind, instance=other)),
+                                   other.get("id"), "Lambda listed it with a status it doesn't publish"))
+        return found
+
+    def _on_filesystem(self, inst: dict) -> str:
+        return f"instance {inst.get('id')} on filesystem '{self.filesystem}'"
+
+    def _possibly(self, why: str) -> _Left:
+        return _Left(f"possibly an instance on filesystem '{self.filesystem}' ({why})", "unknown")
+
+
+def _state(answer) -> str:
+    from cloudgpu.local import liveness
+
+    if answer.kind is liveness.Kind.UNKNOWN:
+        return "unknown"
+    return "terminating" if (answer.instance or {}).get("status") == "terminating" else "up"
+
+
+def _minutes(seconds: float) -> str:
+    n = int(seconds // 60)
+    return "less than a minute" if n < 1 else "1 minute" if n == 1 else f"{n} minutes"
+
+
+def _wait_until_gone(leftovers: _Leftovers, td: Teardown, clock: Clock, say) -> bool:
+    """Keep looking while everything left is `terminating`, for up to TERMINATING_WAIT_SECONDS. Sets td.waited.
+    Returns True if a Ctrl-C ended the wait: run() ignores Ctrl-C so that `down` can't be cut short, and this
+    listens for it only while it waits. leftovers.left is then what the last whole look found."""
+    from cloudgpu.local import lambda_api
+
+    pace = lambda_api.pace()
+    started = clock.monotonic()
+    deadline = started + TERMINATING_WAIT_SECONDS / pace
+    next_line = started + TERMINATING_PROGRESS_SECONDS / pace
+
+    def ctrl_c(*_):
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # once is enough: a second can't cut the report short
+        raise KeyboardInterrupt
+
+    previous = signal.getsignal(signal.SIGINT)
+    try:
+        signal.signal(signal.SIGINT, ctrl_c)
+        say(f"Instance {leftovers.seen_terminating} is terminating: waiting for Lambda to show it gone, for up to "
+            f"{TERMINATING_WAIT_SECONDS // 60} minutes (Ctrl-C stops waiting)...")
+        while (now := clock.monotonic()) < deadline:
+            if now >= next_line:
+                unsure = " (Lambda's last answer couldn't tell)" if any(
+                    x.state == "unknown" for x in leftovers.left) else ""
+                say(f"Instance {leftovers.seen_terminating} is still terminating, "
+                    f"{_minutes(now - started)} so far{unsure}...")
+                next_line = now + TERMINATING_PROGRESS_SECONDS / pace
+            clock.sleep(min(TERMINATING_POLL_SECONDS / pace, deadline - now))
+            if not leftovers.look():
+                break
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # settled: a Ctrl-C from here on is too late to matter
+        return False
+    except KeyboardInterrupt:
+        return True
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        td.waited = clock.monotonic() - started
+
+
+def _judge(td: Teardown, code: int | None, leftovers: _Leftovers, waited: bool, interrupted: bool) -> None:
+    """Fill in td from what is left, saying only what Lambda showed."""
+    going = [x.label for x in leftovers.left if x.state == "terminating"]
+    td.not_going = [x.label for x in leftovers.left if x.state != "terminating"]
+    td.still_billing = [x.label + (", status 'terminating'" if x.state == "terminating" else "")
+                        for x in leftovers.left]
+    td.ok = not leftovers.left and code == 0
+    after = f" after {_minutes(td.waited)}" if waited else ""
+    if td.ok:
+        td.detail = "down exited 0; confirmed nothing is running" + (
+            f": instance {leftovers.seen_terminating} was terminating, and went{after}" if waited else "")
+        return
+    parts = [f"down exited {code}"]
+    if td.not_going:
+        parts.append(f"may still be billing: {'; '.join(td.not_going)}")
+        if waited:
+            unsure = next((x.why for x in leftovers.left if x.state == "unknown" and x.why), "")
+            parts.append(f"instance {leftovers.seen_terminating} had shown 'terminating', and this was the answer{after}"
+                         + (f": {unsure}" if unsure else ""))
+    if going:
+        parts.append(f"termination was requested and Lambda still shows {'; '.join(going)} as 'terminating'{after}")
+    if interrupted:
+        parts.append("Ctrl-C ended the wait for it to go")
+    td.detail = "; ".join(parts)
+
+
+def teardown(session: Session, out_dir: Path, redact, echo=click.echo, clock: Clock | None = None) -> Teardown:
+    """`down`, then confirm through liveness that nothing is left billing, waiting for an instance that is
+    `terminating` to go. Never raises."""
     from cloudgpu.local import configs, liveness
 
     td = Teardown()
@@ -560,29 +730,21 @@ def teardown(session: Session, out_dir: Path, redact) -> Teardown:
         except BaseException:
             _stop_group(proc, drain)
             raise
-        # Confirm, whatever `down` said.
-        if td.instance_id:
-            read = liveness.read_instance(td.instance_id)
-            if read.kind is not liveness.Kind.GONE:
-                td.still_billing.append(f"instance {td.instance_id}" + (
-                    f" ({td.instance_type}, ${td.price_cents_per_hour / 100:.2f}/h)" if td.price_cents_per_hour else ""))
-        mounting = liveness.find_mounting(filesystem)
-        if mounting.kind is liveness.Kind.ALIVE:
-            inst = mounting.instance or {}
-            label = f"instance {inst.get('id')} on filesystem '{filesystem}'"
-            if not any(str(inst.get("id")) in s for s in td.still_billing):
-                td.still_billing.append(label)
-        elif mounting.kind is liveness.Kind.UNKNOWN:
-            td.still_billing.append(f"possibly an instance on filesystem '{filesystem}' ({mounting.detail})")
         td.output, td.exit_code = output, code
-        td.ok = not td.still_billing and code == 0
-        td.detail = ("down exited 0; confirmed nothing is running" if td.ok else
-                     f"down exited {code}" + (f"; may still be billing: {'; '.join(td.still_billing)}"
-                                              if td.still_billing else ""))
+        # Confirm, whatever `down` said.
+        leftovers = _Leftovers(td.instance_id, f"instance {td.instance_id}" + (
+            f" ({td.instance_type}, ${td.price_cents_per_hour / 100:.2f}/h)" if td.price_cents_per_hour else ""),
+            filesystem)
+        # A `down` that failed or was stopped is reported straight away.
+        wait = leftovers.look() and code == 0
+        interrupted = wait and _wait_until_gone(leftovers, td, clock or Clock(),
+                                                lambda line: echo("    " + redact(line)))
+        _judge(td, code, leftovers, wait, interrupted)
     except Exception as e:  # noqa: BLE001 - teardown must report, never raise
         td.ok = False
         td.detail = f"teardown raised {type(e).__name__}: {e}"
-        td.still_billing.append(f"whatever config '{session.config}' launched (couldn't check)")
+        td.not_going.append(f"whatever config '{session.config}' launched (couldn't check)")
+        td.still_billing.append(td.not_going[-1])
     transcript.write(out_dir / "transcripts" / "teardown.txt", redact,
                      command=f"cloudgpu down -C {session.config} -y --skip-sync"
                              + (" --delete-filesystem" if session.delete_filesystem else ""),
@@ -697,7 +859,7 @@ def run(session: Session, out_dir: Path, echo=click.echo, clock: Clock | None = 
                     refresh_placeholders(placeholders, session, transport)
                 except Exception:  # noqa: BLE001 - never in the way of the teardown
                     pass
-            td = teardown(session, out_dir, redact)
+            td = teardown(session, out_dir, redact, echo, clock)
             td_want = check_teardown_want(session, td, placeholders)
         finally:
             signal.signal(signal.SIGINT, previous)
@@ -708,7 +870,8 @@ def run(session: Session, out_dir: Path, echo=click.echo, clock: Clock | None = 
         elif crashed and o.status == "not-run" and o.reason == "not reached":
             o.reason = f"runner raised: {crashed}"
     minutes = (clock.monotonic() - t0) / 60
-    cost = round(minutes / 60 * td.price_cents_per_hour / 100, 4) if td.price_cents_per_hour else None
+    # The wait for a `terminating` instance to go isn't GPU time.
+    cost = round((minutes - td.waited / 60) / 60 * td.price_cents_per_hour / 100, 4) if td.price_cents_per_hour else None
     verdict = {
         "session": session.name,
         "session_file": str(session.path),
@@ -732,10 +895,16 @@ def run(session: Session, out_dir: Path, echo=click.echo, clock: Clock | None = 
     }
     (out_dir / "verdict.json").write_text(redact(json.dumps(verdict, indent=2)) + "\n")
     _table(verdict, out_dir, echo)
+    if not td.ok and td.exit_code == 0 and td.still_billing and not td.not_going:
+        # Only `terminating` instances are left: not one left running, and whether Lambda bills for it isn't known.
+        click.echo(f"TEARDOWN NOT CONFIRMED: {td.detail}. Check 'cloudgpu lambda instances' until it has gone.", err=True)
+        return EXIT_TEARDOWN_FAILED
     if not td.ok:
+        # With only `terminating` instances left, the detail says so and nothing is named as billing.
+        billing = "" if td.still_billing and not td.not_going else (
+            f" May still be billing: {'; '.join(td.not_going) or 'unknown'}.")
         click.echo(
-            f"TEARDOWN FAILED: {td.detail}. May still be billing: "
-            f"{'; '.join(td.still_billing) or 'unknown'}. Run 'cloudgpu down -C {session.config}' "
+            f"TEARDOWN FAILED: {td.detail}.{billing} Run 'cloudgpu down -C {session.config}' "
             "and check 'cloudgpu lambda instances' now.", err=True)
         return EXIT_TEARDOWN_FAILED
     if interrupted:
