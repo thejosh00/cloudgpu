@@ -1,0 +1,96 @@
+# Phase 6 session v4, part c of d: a busy A100 outlives its idle window, then the hard ceiling terminates it (6.2 (a) and (c)),
+# after cloudgpu-app reads both locks (4.3).
+# The four sessions are two independent chains, in any order or side by side: a alone (GH200, filesystem p46arm4), and b, c, d
+# in that order (A100, filesystem p46x64). They replace phase46-v2a..e and phase46-v3b..e, none of which are to be run; v3a ran
+# on 2026-12-27 and is kept as the record of that run.
+#
+# THE GUARD TERMINATES THIS INSTANCE ON PURPOSE, 45 minutes after `up` arms it: don't run up, autoterminate or down while the
+# session runs. Nobody needs to be present.
+#
+# Before running (by hand, from ~/workspace/cloudgpu on main):
+#   - Part b has run: `cloudgpu lambda filesystems` MUST list p46x64, and `cloudgpu lambda instances` no instance on it.
+#   - `cloudgpu lock show` says `current` for x64 comfyui and x64 ai-toolkit (part b's pulled locks, still uncommitted).
+#   - cloudgpu check --dry-run sessions/phase46-v4c.toml   # spends nothing
+#
+# Run (from ~/workspace/cloudgpu):
+#   caffeinate -i cloudgpu check sessions/phase46-v4c.toml
+#
+# Time and cost: polls p46x64's region up to 24 h for an A100; that bills nothing, but this Mac must stay awake. From the
+# launch, about 1 h of A100 at $1.99/h, so about $2.
+# Teardown: `down -y --skip-sync` on an instance the guard already terminated: it confirms with Lambda that nothing is left
+# billing. p46x64 is KEPT for part d, and bills as storage until d deletes it.
+name = "phase46-v4c"
+config = "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-cfg/p46x64-ceiling.toml"
+profiles = ["/Users/joshuahill/.otto/runs/16/artifacts/v3-probe", "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk"]
+teardown = { delete_filesystem = false }
+
+# --- 1. A 45-minute ceiling and a 20-minute idle window --------------------------------------------------------------
+
+# 6.2 "with `idle_terminate_minutes` set (e.g. 20) and `auto_terminate_hours` set" - both set, and armed by `up`
+[[step]]
+id = "s1-up-arms-ceiling"
+# 1530 min: the config's 24 h of polling plus 90 min for the boot and `up`.
+local = ["up"]
+want = { exit = 0, output = ['Arming auto-terminate \(0\.75h, or after 20 minutes idle\)'], absent = ['Traceback'] }
+timeout = "1530m"
+stop_on_fail = true
+
+# 4.3 "a fresh install on a GH200 writes <fs>/cloudgpu/locks/arm64/<app>.txt and on an A100 an x64 one" - cloudgpu-app can read both lock locations
+[[step]]
+id = "s1-app-reads-locks"
+# The first is the one part b's s1-up recorded; the second is the pulled one, which this `up` brought from the repo.
+remote = "D={persistent_dir}; sudo -u cloudgpu-app head -2 $D/cloudgpu/locks/x64/comfyui.txt $D/cloudgpu/remote/locks/x64/comfyui.txt"
+want = { exit = 0, output = ['locks/x64/comfyui\.txt <==\n# cloudgpu-lock', 'remote/locks/x64/comfyui\.txt <==\n# cloudgpu-lock'], absent = ['Permission denied'] }
+timeout = "2m"
+
+# 6.2 "with `idle_terminate_minutes` set (e.g. 20) and `auto_terminate_hours` set" - (c) constant activity
+[[step]]
+id = "s1-flood"
+# 200 prompts at about a minute each on top of ComfyUI's start: far more than 45 minutes of work.
+remote = '''
+printf '%s' "$P46_PROMPT" > /tmp/p.json
+for i in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:8188/queue && break; sleep 5; done
+for s in $(seq 2 201); do sed "s/\"seed\": 1,/\"seed\": $s,/" /tmp/p.json | curl -s -o /dev/null -X POST -H 'Content-Type: application/json' --data @- http://127.0.0.1:8188/prompt; done
+curl -s http://127.0.0.1:8188/queue | python3 -c 'import json,sys; q=json.load(sys.stdin); print("queued", len(q["queue_running"]) + len(q["queue_pending"]))'
+'''
+want = { exit = 0, output = ['^queued (1[5-9]\d|[2-9]\d\d)$'] }
+timeout = "5m"
+stop_on_fail = true
+
+# --- 2. Past the idle window, still up -------------------------------------------------------------------------------
+
+# 6.2 "with `idle_terminate_minutes` set (e.g. 20) and `auto_terminate_hours` set" - (a) prompts running past the 20-minute idle window
+[[step]]
+id = "s2-past-idle-window"
+wait = "26m"
+
+# 6.2 "with `idle_terminate_minutes` set (e.g. 20) and `auto_terminate_hours` set" - (a) active readings, no termination
+[[step]]
+id = "s2-active-readings"
+# `up` armed the guard at least 28 min ago and the timer looks every 5, so the latest reading has 0.4 h or less to go.
+remote = "sudo journalctl -u cloudgpu-autoterminate --no-pager | grep '>>>' | tail -8"
+want = { exit = 0, output = ['>>> activity: active', 'deadline in 0\.[1-4]h; nothing to do'], absent = ['activity: idle', 'terminating'] }
+timeout = "3m"
+
+# --- 3. The ceiling fires during activity ----------------------------------------------------------------------------
+
+# 6.2 "with `idle_terminate_minutes` set (e.g. 20) and `auto_terminate_hours` set" - (c) the hard ceiling still terminates it, guard.log naming the ceiling
+[[step]]
+id = "s3-ceiling-fires"
+# Follows the guard's journal and guard.log until the termination drops the connection. About 15 min are left on the cap,
+# then up to 5 for the timer; 35 leaves room for a slow shutdown.
+remote = "sudo journalctl -u cloudgpu-autoterminate -f -n 0 & tail -n 0 -F {persistent_dir}/cloudgpu/guard.log"
+want = { exit = "nonzero", output = ['activity: active', 'terminating: hard ceiling reached; final sync first', 'final sync: no sync installed', 'guard terminating instance .*: hard ceiling reached; final sync no sync installed', 'termination requested'] }
+timeout = "35m"
+
+# 6.2 "with `idle_terminate_minutes` set (e.g. 20) and `auto_terminate_hours` set" - (c) the hard ceiling still terminates it (Lambda agrees)
+[[step]]
+id = "s3-gone"
+# Gone is absent from the listing or listed `terminated`; `terminating` still waits (phase3-v10 s7-gone). phase46-v2's
+# poll took terminating for gone, and Lambda refuses to delete a filesystem while its instance is terminating.
+poll = { local = ["lambda", "instances"], every = "2m", until = { absent = ['{instance_id}\W+(?!terminated\b)\w'] }, within = "90m" }
+timeout = "3m"
+
+[vars]
+# phase46-v2a's prompt (four 512px images, 300 steps: about a minute of GPU work per prompt).
+P46_PROMPT = '{"prompt": {"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "v1-5-pruned-emaonly-fp16.safetensors"}}, "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "a red bicycle leaning on a brick wall", "clip": ["1", 1]}}, "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["1", 1]}}, "4": {"class_type": "EmptyLatentImage", "inputs": {"width": 512, "height": 512, "batch_size": 4}}, "5": {"class_type": "KSampler", "inputs": {"seed": 1, "steps": 300, "cfg": 7.0, "sampler_name": "euler", "scheduler": "normal", "denoise": 1.0, "model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0], "latent_image": ["4", 0]}}, "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["1", 2]}}, "7": {"class_type": "SaveImage", "inputs": {"images": ["6", 0], "filename_prefix": "p46"}}}}'

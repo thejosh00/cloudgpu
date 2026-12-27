@@ -1,0 +1,140 @@
+# Phase 4/6 session v4, part a of d: a fresh install on a GH200, a second `up` that changes nothing, then a second GH200 on the
+# same filesystem that rebuilds nothing; all from a config `cloudgpu init` made, with its 8 h cap (4.1-4.4, 6.3).
+# The four sessions are two independent chains, in any order or side by side: a alone (GH200, filesystem p46arm4), and b, c, d
+# in that order (A100, filesystem p46x64). They replace phase46-v2a..e and phase46-v3b..e, none of which are to be run; v3a ran
+# on 2026-12-27 and is kept as the record of that run.
+#
+# Nobody needs to be present, and there is nothing to prepare. THE GUARD TERMINATES THE FIRST INSTANCE ON PURPOSE (s3): don't run
+# up, autoterminate or down while the session runs.
+#
+# Before running (from ~/workspace/cloudgpu on main):
+#   - `cloudgpu lambda filesystems`: there must be NO p46arm4 (s1-up creates it).
+#   - cloudgpu check --dry-run sessions/phase46-v4a.toml   # spends nothing
+#
+# The config is `cloudgpu init --config p46init4 --ssh-key mini --gpu gh200 --filesystem p46arm4`'s, made on 2026-12-27, with only
+# max_hours changed, 12 to 72 (configs/p46init4.toml beside it is what `init` wrote).
+#
+# Run (from ~/workspace/cloudgpu):
+#   caffeinate -i cloudgpu check sessions/phase46-v4a.toml
+#
+# Time and cost: polls every region up to 72 h for the first GH200, then p46arm4's region up to 72 h for the second. Waiting bills
+# nothing for a machine (p46arm4 bills as storage), but it can be days and this Mac must stay awake. The two GH200s together are
+# billed about 1.3-1.6 h at $2.59/h, so $3.40-4.20; the first `up` takes about 35 min of that after the boot (phase46-v2g).
+# Teardown: `down -y --skip-sync --delete-filesystem`: p46arm4 is DELETED, also when no second GH200 ever came.
+name = "phase46-v4a"
+config = "/Users/joshuahill/.otto/runs/16/artifacts/configs/p46init4-72h.toml"
+profiles = ["/Users/joshuahill/.otto/runs/16/artifacts/v3-probe", "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk"]
+teardown = { delete_filesystem = true }
+
+# --- 1. A fresh install on a GH200, from `init`'s config -------------------------------------------------------------
+
+# 4.1 "on the existing filesystem with flat venvs, `up` on a GH200 migrates venvs/comfyui and venvs/ai-toolkit to venvs/arm64/<app>" - on a GH200 with a filesystem of its own, `up` builds venvs/arm64/<app>
+# 4.3 "a fresh install on a GH200 writes <fs>/cloudgpu/locks/arm64/<app>.txt and on an A100 an x64 one" - both arm64 locks recorded
+# 6.3 "a config freshly made by `cloudgpu init --config <name> --ssh-key <key>` has `auto_terminate_hours = 8`" - its `up` arms the guard with the 8h cap
+[[step]]
+id = "s1-up"
+# 4410 min: the config's 72 h of polling plus 90 min for the boot and install.
+local = ["up"]
+want = { exit = 0, output = ["Creating filesystem 'p46arm4' in \\S+", 'Arming auto-terminate \(8h\)', '(?s)Creating venv.*Creating venv', 'Recorded package lock \S*/cloudgpu/locks/arm64/comfyui\.txt', 'Recorded package lock \S*/cloudgpu/locks/arm64/ai-toolkit\.txt'], absent = ['Traceback'] }
+timeout = "4410m"
+stop_on_fail = true
+
+# 6.3 "a config freshly made by `cloudgpu init --config <name> --ssh-key <key>` has `auto_terminate_hours = 8`" - the armed guard's own config: 8 hours, no idle window
+# 4.1 "on the existing filesystem with flat venvs, `up` on a GH200 migrates venvs/comfyui and venvs/ai-toolkit to venvs/arm64/<app>" - this is a GH200 (aarch64)
+[[step]]
+id = "s1-guard-state"
+remote = '''
+sudo python3 -c "import json; c=json.load(open('/etc/cloudgpu/autoterminate.json')); print('hours', c['hours'], 'idle', c['idle_terminate_minutes'])"
+uname -m
+'''
+want = { output = ['^hours 8(\.0)? idle 0(\.0)?$', '^aarch64$'] }
+timeout = "2m"
+
+# 4.4 "`sudo -u cloudgpu-app touch <venv>/lib/python3*/site-packages/x.pth` refused on both venvs" - ComfyUI's arm64 venv
+[[step]]
+id = "s1-touch-refused-comfyui"
+# The directory is expanded first: x.pth doesn't exist, so a path with it and a * matches nothing (phase46-v3a).
+remote = 'SP=$(ls -d {persistent_dir}/venvs/arm64/comfyui/lib/python3*/site-packages) || exit 2; sudo -u cloudgpu-app touch "$SP/x.pth"'
+want = { exit = "nonzero", output = ['/venvs/arm64/comfyui/lib/python3[^*\s/]*/site-packages/x\.pth\S?: Permission denied'], absent = ['No such file'] }
+timeout = "2m"
+
+# 4.4 "`sudo -u cloudgpu-app touch <venv>/lib/python3*/site-packages/x.pth` refused on both venvs" - ai-toolkit's arm64 venv
+[[step]]
+id = "s1-touch-refused-ai-toolkit"
+remote = 'SP=$(ls -d {persistent_dir}/venvs/arm64/ai-toolkit/lib/python3*/site-packages) || exit 2; sudo -u cloudgpu-app touch "$SP/x.pth"'
+want = { exit = "nonzero", output = ['/venvs/arm64/ai-toolkit/lib/python3[^*\s/]*/site-packages/x\.pth\S?: Permission denied'], absent = ['No such file'] }
+timeout = "2m"
+
+# --- 2. `up` again on the same instance ------------------------------------------------------------------------------
+
+# 4.2 "on the existing filesystem, `up` moves ComfyUI, ComfyUI-Manager and ai-toolkit to the commits `cloudgpu pin show` lists" - a second `up` changes no commit, and rebuilds nothing
+[[step]]
+id = "s2-up-again"
+# A healthy repeat `up` recovers the apps; only an install prints "Venv already exists" (phase3-v10 s8-up-again is a real one).
+local = ["up"]
+want = { exit = 0, output = ['Found 2 app\(s\) to recover', 'comfyui recovered successfully', 'ai-toolkit recovered successfully'], absent = ['Creating venv', 'Venv missing', 'rebuilding venv', "isn't sealed", 'Moved ', 'from its package lock', 'Recorded package lock', 'last install failed', 'Traceback'] }
+timeout = "60m"
+
+# 4.2 "on the existing filesystem, `up` moves ComfyUI, ComfyUI-Manager and ai-toolkit to the commits `cloudgpu pin show` lists" - a second `up` changes no commit: every pin still matches
+[[step]]
+id = "s2-status-pins"
+local = ["status"]
+want = { exit = 0, output = ['Pinned commits', '\bmatch\b'], absent = ['mismatch', 'differs', 'Traceback'] }
+timeout = "3m"
+
+# --- 3. The first GH200 goes, its filesystem stays -------------------------------------------------------------------
+
+# 4.1 "on the existing filesystem with flat venvs, `up` on a GH200 migrates venvs/comfyui and venvs/ai-toolkit to venvs/arm64/<app>" - makes way for a second GH200 on the same filesystem
+[[step]]
+id = "s3-autoterminate"
+# The guard terminates the instance in about 6 minutes, plus up to 5 for its timer. `down` in a session is the runner's only.
+local = ["autoterminate", "0.1"]
+want = { exit = 0 }
+timeout = "3m"
+
+# 4.1 "on the existing filesystem with flat venvs, `up` on a GH200 migrates venvs/comfyui and venvs/ai-toolkit to venvs/arm64/<app>" - the first GH200 is gone, so the next `up` launches a second
+[[step]]
+id = "s3-gone"
+# Gone is absent from the listing or listed `terminated`; `terminating` still waits (phase3-v10 s7-gone). phase46-v2's
+# poll took terminating for gone, and Lambda refuses to delete a filesystem while its instance is terminating.
+poll = { local = ["lambda", "instances"], every = "2m", until = { absent = ['{instance_id}\W+(?!terminated\b)\w'] }, within = "90m" }
+timeout = "3m"
+
+# --- 4. A second GH200 on the same filesystem ------------------------------------------------------------------------
+
+# 4.1 "on the existing filesystem with flat venvs, `up` on a GH200 migrates venvs/comfyui and venvs/ai-toolkit to venvs/arm64/<app>" - a second GH200 on the same filesystem: `up` rebuilds nothing
+# 6.3 "a config freshly made by `cloudgpu init --config <name> --ssh-key <key>` has `auto_terminate_hours = 8`" - `up` arms the 8h cap again
+[[step]]
+id = "s4-up-second-gh200"
+# 4410 min again: it polls p46arm4's region from scratch, up to 72 h, plus 90 min for the boot and `up`.
+local = ["up"]
+want = { exit = 0, output = ['Found 2 app\(s\) to recover', 'comfyui recovered successfully', 'ai-toolkit recovered successfully', 'Launched gpu_1x_gh200 in \S+', 'Arming auto-terminate \(8h\)'], absent = ['Creating venv', 'Venv missing', 'rebuilding venv', "isn't sealed", 'Moved ', 'from its package lock', 'Recorded package lock', 'last install failed', 'Traceback'] }
+timeout = "4410m"
+stop_on_fail = true
+
+# 4.2 "on the existing filesystem, `up` moves ComfyUI, ComfyUI-Manager and ai-toolkit to the commits `cloudgpu pin show` lists" - on a second instance too, every pin still matches
+[[step]]
+id = "s4-status-pins"
+local = ["status"]
+want = { exit = 0, output = ['Pinned commits', '\bmatch\b'], absent = ['mismatch', 'differs', 'Traceback'] }
+timeout = "3m"
+
+# 4.1 "on the existing filesystem with flat venvs, `up` on a GH200 migrates venvs/comfyui and venvs/ai-toolkit to venvs/arm64/<app>" - both apps start on the second GH200
+# 4.4 "`sudo -u cloudgpu-app touch <venv>/lib/python3*/site-packages/x.pth` refused on both venvs" - PYTHONNOUSERSITE=1, under the instance's Python 3.10
+[[step]]
+id = "s4-services-python"
+remote = "systemctl is-active comfyui ai-toolkit; systemctl show comfyui -p Environment; python3 --version"
+want = { exit = 0, output = ['\A\s*active\s+active\s*$', 'PYTHONNOUSERSITE=1', '^Python 3\.10\.'], absent = ['inactive', 'failed'] }
+timeout = "2m"
+
+# 4.1 "on the existing filesystem with flat venvs, `up` on a GH200 migrates venvs/comfyui and venvs/ai-toolkit to venvs/arm64/<app>" - both apps start on the second GH200 (ComfyUI answers)
+[[step]]
+id = "s4-probe-comfyui"
+probe = { port = 8188, path = "/", status = 200 }
+timeout = "3m"
+
+# 4.1 "on the existing filesystem with flat venvs, `up` on a GH200 migrates venvs/comfyui and venvs/ai-toolkit to venvs/arm64/<app>" - both apps start on the second GH200 (ai-toolkit answers)
+[[step]]
+id = "s4-probe-ai-toolkit"
+probe = { port = 8675, path = "/", status = 200 }
+timeout = "3m"

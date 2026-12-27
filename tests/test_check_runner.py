@@ -3725,9 +3725,9 @@ def test_phase46_v3_gone_poll_ends_on_absent_or_terminated_within_90_minutes(par
     assert st.within == 90 * 60
 
 
-def _v3_named_lines(part) -> dict[str, list[tuple[str, str]]]:
+def _named_lines(path) -> dict[str, list[tuple[str, str]]]:
     """Each step's line comments, directly above its [[step]]: id -> [(line, quoted words)]."""
-    lines = _v3_path(part).read_text().splitlines()
+    lines = path.read_text().splitlines()
     named = {}
     for n, line in enumerate(lines):
         if line.strip() == "[[step]]":
@@ -3748,7 +3748,7 @@ def _v3_checklist_has(label: str, words: str, text: str) -> bool:
 def test_phase46_v3_every_step_names_the_line_it_proves_and_every_line_is_named():
     seen = set()
     for part in PHASE46V3:
-        named = _v3_named_lines(part)
+        named = _named_lines(_v3_path(part))
         assert list(named) == [st.id for st in session_mod.load(_v3_path(part)).steps]
         assert not [sid for sid, above in named.items() if not above], part
         for sid, above in named.items():
@@ -3909,3 +3909,309 @@ def test_phase46_v3_runs_against_the_fake(tmp_path, monkeypatch, part):
     assert verdict["teardown"]["ok"] is True, verdict["teardown"]
     assert not alive  # nothing left billing
     assert bool(filesystems) is (part not in PHASE46V3_DELETES)  # b and e delete their chain's filesystem
+
+
+# --- phase46-v4 (a-d): a new GH200 session, and v3c..e with the touch steps corrected (item 46-session-v4) ----------
+#
+# phase46-v3a's real run showed its touch steps could never pass, and v3b wanted a line a healthy repeat `up` never
+# prints. v4 is held to v3's fault checks too, and each v3 step that was wrong is shown to fail the check that v4 passes.
+
+PHASE46V4 = {
+    "a": dict(config="configs/p46init4-72h.toml", filesystem="p46arm4", gpu=["gh200"], max_hours=72, cap=8, idle=None),
+    "b": PHASE46V3["c"], "c": PHASE46V3["d"], "d": PHASE46V3["e"],
+}
+PHASE46V4_FROM = {"b": "c", "c": "d", "d": "e"}  # each part's phase46-v3 part
+PHASE46V4_LAUNCHES = {"a": ["s1-up", "s4-up-second-gh200"], "b": ["s1-up"], "c": ["s1-up-arms-ceiling"], "d": ["s1-up-arms-idle"]}
+PHASE46V4_DELETES = {"a", "d"}
+PHASE46V4_REPEAT_UPS = ["s2-up-again", "s4-up-second-gh200"]
+PHASE46V4_TOUCHES = [("a", "s1", "arm64", "comfyui"), ("a", "s1", "arm64", "ai-toolkit"), ("b", "s2", "x64", "comfyui"),
+                     ("b", "s2", "x64", "ai-toolkit")]
+# Proved by part b's teardown, which isn't a step: its top comment names it.
+PHASE46V4_TEARDOWN_LINE = ("46-runner-fix", "a real session with `delete_filesystem = false` ends with teardown ok")
+# As PHASE46V3_FAKE_PASSES. Part a's instance is terminated by the test in the guard's place, so its s3 steps pass.
+PHASE46V4_FAKE_PASSES = {
+    "a": {"s3-autoterminate", "s3-gone", "s4-probe-comfyui", "s4-probe-ai-toolkit"},
+    **{new: PHASE46V3_FAKE_PASSES[old] for new, old in PHASE46V4_FROM.items()},
+}
+
+# What a healthy repeat `up` prints about the apps: check-runs/phase3-v10-20261207T021129Z, transcripts/36-s8-up-again.txt,
+# L86-L104 (a new instance on a filesystem that already held both apps).
+REAL_REPEAT_UP = """\
+Step 4/8: make apps match
+Recovering existing apps from persistent storage...
+>>> Found 2 app(s) to recover: comfyui, ai-toolkit
+>>> Recovering comfyui...
+>>> Recovering ComfyUI...
+>>> Launch script created: /lambda/nfs/v2sync10/cloudgpu/bin/comfyui
+Created symlink /etc/systemd/system/multi-user.target.wants/comfyui.service → /etc/systemd/system/comfyui.service.
+>>> Service 'comfyui' enabled and started (systemd, restarts on boot/crash).
+>>> ComfyUI recovery complete!
+>>> comfyui recovered successfully
+>>> Recovering ai-toolkit...
+>>> Recovering AI Toolkit...
+>>> Launch script created: /lambda/nfs/v2sync10/cloudgpu/bin/ai-toolkit
+Created symlink /etc/systemd/system/multi-user.target.wants/ai-toolkit.service → /etc/systemd/system/ai-toolkit.service.
+>>> Service 'ai-toolkit' enabled and started (systemd, restarts on boot/crash).
+>>> AI Toolkit recovery complete!
+>>> ai-toolkit recovered successfully
+>>> Added cloudgpu/bin to PATH in .bashrc
+>>> Recovery complete!
+"""
+
+
+def _v4_path(part):
+    return SESSIONS_DIR / f"phase46-v4{part}.toml"
+
+
+def _v4_step(part, step_id):
+    return {st.id: st for st in session_mod.load(_v4_path(part)).steps}[step_id]
+
+
+@pytest.mark.parametrize("part", PHASE46V4)
+def test_phase46_v4_session_parses_and_dry_runs_clean(part):
+    from click.testing import CliRunner
+
+    from cloudgpu.cli import cli
+
+    cfg, own = PHASE46V4[part], PHASE46V4[part]["filesystem"]
+    result = CliRunner().invoke(cli, ["check", "--dry-run", str(_v4_path(part))])
+    assert result.exit_code == 0, result.output
+    assert "No problems found." in result.output
+    s = session_mod.load(_v4_path(part))
+    config = f"{V3_ARTIFACTS}/{cfg['config']}"
+    assert (s.name, s.config) == (f"phase46-v4{part}", config)
+    assert s.profiles == [f"{V3_ARTIFACTS}/v3-probe", f"{V3_ARTIFACTS}/v2-probe-aitk"]
+    assert s.delete_filesystem is (part in PHASE46V4_DELETES)
+    delete = " --delete-filesystem" if part in PHASE46V4_DELETES else ""
+    assert f"then teardown: cloudgpu down -C {config} -y --skip-sync{delete}\n" in result.output
+    text = _v4_path(part).read_text()
+    assert "SET-ME" not in text and "set `region`" not in text
+    top, body = text.split("\nname =")
+    body = body.replace('"filename_prefix": "p46"', "")  # the images' prefix, not a filesystem
+    assert set(re.findall(r"\bp46(?:arm\d*|x64|[a-z])?\b(?!-)", body)) <= {own}
+    assert not re.search(r"\bsmall\b(?! images)|\blora\b|v2p02|v2sync|v2-probe46", text)
+    for needed in (f"part {part} of d", f"caffeinate -i cloudgpu check sessions/phase46-v4{part}.toml", "a alone", "b, c, d",
+                   "phase46-v2a..e and phase46-v3b..e, none of which are to be run", "Before running", "Time and cost",
+                   "Teardown", "p46arm4", "p46x64", "$2.59/h" if part == "a" else "$1.99/h",
+                   "MUST BE PRESENT" if part == "b" else "Nobody needs to be present",
+                   f"there must be NO {own}" if part in "ab" else f"MUST list {own}"):
+        assert needed in top, needed
+    assert ("TERMINATES TH" in top) is (part != "b")  # the guard ends a's first instance, and c's and d's only one
+    if part == "a":
+        assert not [st.id for st in s.steps if st.kind == "manual"]
+
+
+@pytest.mark.parametrize("part", PHASE46V4)
+def test_phase46_v4_config_is_as_the_session_counts_on(part):
+    import tomllib
+
+    path = Path(f"{V3_ARTIFACTS}/{PHASE46V4[part]['config']}")
+    if not path.exists():
+        pytest.skip(f"no {path}")  # another machine
+    text, want = path.read_text(), PHASE46V4[part]
+    cfg = tomllib.loads(text)
+    assert "SET-ME" not in text and "region" not in cfg
+    assert (cfg["filesystem"], cfg["gpu"], cfg["max_hours"]) == (want["filesystem"], want["gpu"], want["max_hours"])
+    assert (cfg["auto_terminate_hours"], cfg.get("idle_terminate_minutes")) == (want["cap"], want["idle"])
+    if part == "a":  # 6.3 is about what `init` writes, so nothing but max_hours may have been changed
+        made = path.with_name("p46init4.toml").read_text()
+        changed = [(a, b) for a, b in zip(made.splitlines(), text.splitlines(), strict=True) if a != b]
+        assert len(changed) == 1 and changed[0][0].startswith("max_hours = 12 "), changed
+
+
+@pytest.mark.parametrize("part", PHASE46V4)
+def test_phase46_v4_has_none_of_the_audits_faults(part):
+    s = session_mod.load(_v4_path(part))
+    assert _venvs_removed_while_running(s) == []
+    assert _gone_polls_taking_terminating_for_gone(s) == []
+    for step_id in PHASE46V4_LAUNCHES[part]:
+        assert not _launch_timeout_too_short(s, step_id, PHASE46V4[part]["max_hours"]), step_id
+    for st in s.steps:
+        if st.poll and st.poll.local == ["lambda", "instances"]:
+            assert st.within == 90 * 60
+
+
+def test_phase46_v4_every_step_names_the_line_it_proves_and_every_line_is_named():
+    seen = set()
+    for part in PHASE46V4:
+        named = _named_lines(_v4_path(part))
+        assert list(named) == [st.id for st in session_mod.load(_v4_path(part)).steps]
+        assert not [sid for sid, above in named.items() if not above], part
+        for sid, above in named.items():
+            for label, words in above:
+                assert PHASE46V3_LINES[label] == words, (part, sid, label)
+                seen.add(label)
+    assert seen == set(PHASE46V3_LINES)
+    label, words = PHASE46V4_TEARDOWN_LINE
+    top = _v4_path("b").read_text().split("\nname =")[0]
+    assert f'{label} "{words}"' in top and not session_mod.load(_v4_path("b")).delete_filesystem
+    if INSTANCE_CHECKS.exists():  # the driver's machine
+        text = INSTANCE_CHECKS.read_text()
+        for label, words in [*PHASE46V3_LINES.items(), PHASE46V4_TEARDOWN_LINE]:
+            assert _v3_checklist_has(label, words, text), f"{INSTANCE_CHECKS.name}: no line is {label}'s opening with {words!r}"
+
+
+@pytest.mark.parametrize("mark", [None, "", "[x] (2026-12-28, check-runs/made-up: \"it holds\", 1) both) ", "[!] (b failed) "])
+def test_phase46_v4_line_check_holds_however_the_checklist_is_marked_or_without_one(tmp_path, monkeypatch, mark):
+    path = tmp_path / "instance-checks.md"
+    monkeypatch.setitem(globals(), "INSTANCE_CHECKS", path)
+
+    def checklist(lines):
+        path.write_text("# Checks\n" + "".join(
+            f"\n## Phase {phase}\nA note.\n" + "".join(
+                f"- {mark}{label}{'' if '-' in label else ' (aaaaaaa, bbbbbbb)'}: {words} and more\n"
+                for label, words in lines.items() if label[0] == phase) for phase in "46"))
+
+    lines = {**PHASE46V3_LINES, PHASE46V4_TEARDOWN_LINE[0]: PHASE46V4_TEARDOWN_LINE[1]}
+    if mark is not None:
+        checklist(lines)
+    test_phase46_v4_every_step_names_the_line_it_proves_and_every_line_is_named()
+    if mark is not None:
+        checklist({**lines, "46-runner-fix": "something else"})
+        with pytest.raises(AssertionError, match="46-runner-fix"):
+            test_phase46_v4_every_step_names_the_line_it_proves_and_every_line_is_named()
+
+
+def _touch_holds(tmp_path, step, arch, app, case) -> tuple[bool, str]:
+    """Run a touch step on a made-up venv tree, `sudo` running the command as this user; whether its want holds."""
+    from cloudgpu.check.runner import check_want
+
+    fs = tmp_path / "fs"
+    site = fs / "venvs" / arch / app / "lib" / "python3.10" / "site-packages"
+    if case != "missing":
+        site.mkdir(parents=True)
+        site.chmod(0o555 if case == "refused" else 0o755)
+    try:
+        sudo = '[ "$1 $2 $3" = "-u cloudgpu-app touch" ] || exit 9\nshift 2\nexec "$@"'
+        code, out = _v3_bash(tmp_path, step.remote.replace("{persistent_dir}", str(fs)), sudo=sudo)
+        assert (site / "x.pth").exists() is (case == "writable" and code == 0), out
+    finally:
+        if case != "missing":
+            site.chmod(0o755)
+    return check_want(step, code, out)[0], out
+
+
+@pytest.mark.parametrize("case", ["refused", "writable", "missing"])
+@pytest.mark.parametrize("part,section,arch,app", PHASE46V4_TOUCHES)
+def test_phase46_v4_touch_step_passes_only_when_the_venv_refuses_the_write(tmp_path, part, section, arch, app, case):
+    import os
+
+    if case == "refused" and os.geteuid() == 0:
+        pytest.skip("root can write a read-only directory")
+    holds, out = _touch_holds(tmp_path, _v4_step(part, f"{section}-touch-refused-{app}"), arch, app, case)
+    assert holds is (case == "refused"), out
+
+
+def test_phase46_v4_touch_want_takes_linuxs_own_words_but_not_an_unexpanded_path():
+    from cloudgpu.check.runner import check_want
+
+    for part, section, arch, app in PHASE46V4_TOUCHES:
+        step = _v4_step(part, f"{section}-touch-refused-{app}")
+
+        def said(python, why, arch=arch, app=app):
+            return f"touch: cannot touch '/lambda/nfs/p46/venvs/{arch}/{app}/lib/{python}/site-packages/x.pth': {why}\n"
+
+        assert check_want(step, 1, said("python3.10", "Permission denied"))[0]
+        assert not check_want(step, 1, said("python3*", "Permission denied"))[0]
+        assert not check_want(step, 1, said("python3*", "No such file or directory"))[0]  # phase46-v3a's real output
+        assert not check_want(step, 1, "touch: cannot touch '/x.pth': Permission denied\n")[0]
+
+
+@pytest.mark.parametrize("part,step_id,arch,app", [("a", "s3-touch-refused-comfyui", "arm64", "comfyui"),
+                                                   ("c", "s2-touch-refused-comfyui", "x64", "comfyui"),
+                                                   ("c", "s2-touch-refused-ai-toolkit", "x64", "ai-toolkit")])
+def test_phase46_v3_touch_steps_fail_even_on_a_venv_that_refuses_the_write(tmp_path, part, step_id, arch, app):
+    holds, out = _touch_holds(tmp_path, _v3_step(part, step_id), arch, app, "refused")
+    assert not holds and "python3*/site-packages/x.pth" in out and "No such file" in out, out
+
+
+def _repeat_up_said(step_id):
+    """REAL_REPEAT_UP with the lines about the instance around it that the step also wants."""
+    if step_id == "s2-up-again":
+        return REAL_REPEAT_UP
+    return ("Launched gpu_1x_gh200 in us-east-3 at 192.222.58.76 ($2.59/hr).\n" + REAL_REPEAT_UP
+            + "Arming auto-terminate (8h)...\n")
+
+
+@pytest.mark.parametrize("step_id", PHASE46V4_REPEAT_UPS)
+def test_phase46_v4a_nothing_rebuilt_holds_on_a_real_repeat_up_and_fails_on_a_rebuild(step_id):
+    from cloudgpu.check.runner import check_want
+
+    step, said = _v4_step("a", step_id), _repeat_up_said(step_id)
+    assert check_want(step, 0, said)[0], check_want(step, 0, said)
+    for rebuilt in (">>> [22:31:05Z +3m12s] Creating venv (for PyTorch)...", ">>> Venv missing, recreating...",
+                    ">>> PyTorch CUDA broken, rebuilding venv...", ">>> comfyui's last install failed; installing it again...",
+                    ">>> /lambda/nfs/p46arm4/venvs/arm64/comfyui isn't sealed against cloudgpu-app (an earlier version shared it); ",
+                    ">>> Moved /lambda/nfs/p46arm4/venvs/comfyui to /lambda/nfs/p46arm4/venvs/arm64/comfyui (built on arm64)",
+                    ">>> Installing comfyui from its package lock /lambda/nfs/p46arm4/cloudgpu/locks/arm64/comfyui.txt",
+                    ">>> Recorded package lock /lambda/nfs/p46arm4/cloudgpu/locks/arm64/comfyui.txt",
+                    "Traceback (most recent call last):"):
+        assert not check_want(step, 0, said + rebuilt + "\n")[0], rebuilt
+    for app in ("comfyui", "ai-toolkit"):
+        assert not check_want(step, 0, said.replace(f"{app} recovered successfully", ""))[0], app
+    # The second one must be a new GH200, not the first still running.
+    if step_id == "s4-up-second-gh200":
+        assert not check_want(step, 0, REAL_REPEAT_UP + "Arming auto-terminate (8h)...\n")[0]
+
+
+def test_phase46_v3b_s1_up_would_have_failed_on_a_real_repeat_up():
+    from cloudgpu.check.runner import check_want
+
+    ok, why = check_want(_v3_step("b", "s1-up"), 0, _repeat_up_said("s4-up-second-gh200"))
+    assert not ok and "Venv already exists" in why, why
+
+
+def test_phase46_v4a_goes_through_both_instances_in_order():
+    s = session_mod.load(_v4_path("a"))
+    assert [st.id for st in s.steps] == [
+        "s1-up", "s1-guard-state", "s1-touch-refused-comfyui", "s1-touch-refused-ai-toolkit", "s2-up-again", "s2-status-pins",
+        "s3-autoterminate", "s3-gone", "s4-up-second-gh200", "s4-status-pins", "s4-services-python", "s4-probe-comfyui",
+        "s4-probe-ai-toolkit"]
+    assert _v4_step("a", "s3-autoterminate").local == ["autoterminate", "0.1"]
+
+
+@pytest.mark.parametrize("part", PHASE46V4_FROM)
+def test_phase46_v4_b_to_d_are_v3_c_to_e_but_for_the_touch_steps_and_cross_references(part):
+    old = PHASE46V4_FROM[part]
+    # In one pass: c becomes b and d becomes c, so one after the other would turn a d into b.
+    was = _v3_path(old).read_text().split("\nname =")[1]
+    was = re.sub(r"\bpart ([c-e])\b", lambda m: "part " + {v: k for k, v in PHASE46V4_FROM.items()}[m.group(1)], was)
+    was = was.replace(f"phase46-v3{old}", f"phase46-v4{part}").splitlines()
+    now = _v4_path(part).read_text().split("\nname =")[1].splitlines()
+    assert len(was) == len(now)
+    step_id, changed = None, []
+    for a, b in zip(was, now, strict=True):
+        if b.startswith("id = "):
+            step_id = b.split('"')[1]
+        if a != b:
+            changed.append((step_id, b.split(" = ")[0]))
+    touches = ["s2-touch-refused-comfyui", "s2-touch-refused-ai-toolkit"] if part == "b" else []
+    assert changed == [(t, key) for t in touches for key in ("remote", "want")]
+
+
+@pytest.mark.parametrize("part", PHASE46V4)
+def test_phase46_v4_runs_against_the_fake(tmp_path, monkeypatch, part):
+    import dataclasses
+
+    def guard_fires(st):
+        """The fake has no guard, so part a's first instance is terminated here where `autoterminate` would have it go."""
+        return dataclasses.replace(st, local=["lambda", "terminate", "-y", "{instance_id}"]) if st.id == "s3-autoterminate" else st
+
+    s, rc, verdict, alive, filesystems = _phase46_run(tmp_path, monkeypatch, part, session_path=_v4_path(part), edit=guard_fires)
+    by_status: dict[str, set[str]] = {}
+    for st in verdict["steps"]:
+        by_status.setdefault(st["status"], set()).add(st["id"])
+    assert by_status.get("manual", set()) == {st.id for st in s.steps if st.kind == "manual"}
+    assert by_status.get("pass", set()) == PHASE46V4_FAKE_PASSES[part], by_status
+    assert "not-run" not in by_status, by_status  # _phase46_run clears stop_on_fail
+    reasons = [st.get("reason", "") for st in verdict["steps"] if st["status"] == "fail"]
+    assert not any("raised" in r or "placeholder" in r.lower() or "no instance to run on" in r for r in reasons), reasons
+    if part == "a":  # both `up`s launched, the second after the first instance had gone
+        said = {p.name.split("-", 1)[1]: p.read_text() for p in (tmp_path / "out" / "transcripts").glob("*-up*.txt")}
+        launched = {name: re.findall(r"^Launched (\S+); waiting", text, re.M) for name, text in said.items()}
+        first, again, second = (launched[f"{i}.txt"] for i in ("s1-up", "s2-up-again", "s4-up-second-gh200"))
+        assert len(first) == len(second) == 1 and first != second and again == [], launched
+    assert rc == 1
+    assert verdict["teardown"]["ok"] is True, verdict["teardown"]
+    assert not alive  # nothing left billing
+    assert bool(filesystems) is (part not in PHASE46V4_DELETES)

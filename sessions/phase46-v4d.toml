@@ -1,0 +1,60 @@
+# Phase 6 session v4, part d of d: an A100 with nothing running terminates itself after its idle window (6.2 (b)); then p46x64
+# is deleted.
+# The four sessions are two independent chains, in any order or side by side: a alone (GH200, filesystem p46arm4), and b, c, d
+# in that order (A100, filesystem p46x64). They replace phase46-v2a..e and phase46-v3b..e, none of which are to be run; v3a ran
+# on 2026-12-27 and is kept as the record of that run.
+#
+# THE GUARD TERMINATES THIS INSTANCE ON PURPOSE, after 20 idle minutes: use nothing on it (no forward, no browser), and don't
+# run up, autoterminate or down while the session runs. Nobody needs to be present; s4-pin-upgrade is done by hand at any time.
+#
+# Before running (by hand, from ~/workspace/cloudgpu on main):
+#   - Part c has run: `cloudgpu lambda filesystems` MUST list p46x64, and `cloudgpu lambda instances` no instance on it.
+#   - cloudgpu check --dry-run sessions/phase46-v4d.toml   # spends nothing
+#
+# Run (from ~/workspace/cloudgpu):
+#   caffeinate -i cloudgpu check sessions/phase46-v4d.toml
+#
+# Time and cost: polls p46x64's region up to 24 h for an A100; that bills nothing, but this Mac must stay awake. From the
+# launch, about 35-50 min of A100 at $1.99/h, so $1.15-1.65.
+# Teardown: `down -y --skip-sync --delete-filesystem`: p46x64 is DELETED with every model on it, which ends the b, c, d chain.
+name = "phase46-v4d"
+config = "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-cfg/p46x64-idle.toml"
+profiles = ["/Users/joshuahill/.otto/runs/16/artifacts/v3-probe", "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk"]
+teardown = { delete_filesystem = true }
+
+# --- 1. A 20-minute idle window --------------------------------------------------------------------------------------
+
+# 6.2 "with `idle_terminate_minutes` set (e.g. 20) and `auto_terminate_hours` set" - both set, and armed by `up`
+# 4.2 "on the existing filesystem, `up` moves ComfyUI, ComfyUI-Manager and ai-toolkit to the commits `cloudgpu pin show` lists" - a profile's node with no rev= stays where it is and logs the rev= to pin
+[[step]]
+id = "s1-up-arms-idle"
+# 1530 min: the config's 24 h of polling plus 90 min for the boot and `up`.
+local = ["up"]
+want = { exit = 0, output = ['Arming auto-terminate \(3h, or after 20 minutes idle\)', 'unpinned: left at [0-9a-f]{7,}, not updated'], absent = ['Traceback'] }
+timeout = "1530m"
+stop_on_fail = true
+
+# --- 2. Idle termination ---------------------------------------------------------------------------------------------
+
+# 6.2 "with `idle_terminate_minutes` set (e.g. 20) and `auto_terminate_hours` set" - (b) nothing running: terminated after the window, guard.log naming the idle rule, final sync done once
+[[step]]
+id = "s2-idle-fires"
+# Follows the guard's journal and guard.log until the termination drops the connection.
+remote = "sudo journalctl -u cloudgpu-autoterminate -f & tail -n 0 -F {persistent_dir}/cloudgpu/guard.log"
+want = { exit = "nonzero", output = ['activity: idle \(', 'last active \d+ minutes? ago \(idle window 20 minutes\)', 'terminating: idle for 2\d minutes \(window 20\); final sync first', 'final sync: no sync installed', ': idle for 2\d minutes \(window 20\); final sync no sync installed', 'termination requested'], absent = ['(?s)final sync first.*final sync first', 'hard ceiling reached; final sync first'] }
+timeout = "40m"
+
+# 6.2 "with `idle_terminate_minutes` set (e.g. 20) and `auto_terminate_hours` set" - (b) the instance terminates (Lambda agrees)
+[[step]]
+id = "s3-gone"
+# Gone is absent from the listing or listed `terminated`; `terminating` still waits (phase3-v10 s7-gone). phase46-v2's
+# poll took terminating for gone, and Lambda refuses to delete a filesystem while its instance is terminating.
+poll = { local = ["lambda", "instances"], every = "2m", until = { absent = ['{instance_id}\W+(?!terminated\b)\w'] }, within = "90m" }
+timeout = "3m"
+
+# --- 3. Pin upgrade (on the Mac, no instance) ------------------------------------------------------------------------
+
+# 4.2 "on the existing filesystem, `up` moves ComfyUI, ComfyUI-Manager and ai-toolkit to the commits `cloudgpu pin show` lists" - `cloudgpu pin upgrade comfyui` resolves GitHub's head and rewrites only that pin
+[[step]]
+id = "s4-pin-upgrade"
+manual = "In ~/workspace/cloudgpu: `cloudgpu pin upgrade comfyui; git diff --stat; git diff src/cloudgpu/remote/pins.json` - want GitHub's current head for comfyui and a diff changing only comfyui's `commit` line. Then `git checkout src/cloudgpu/remote/pins.json` (undo it)."
