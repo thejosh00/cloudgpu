@@ -1,0 +1,62 @@
+# Phase 4/6 session v3, part b of e: a second GH200 on part a's filesystem, from a config `cloudgpu init` just made; `up`
+# rebuilds nothing and arms the 8 h cap (4.1, 4.2, 6.3).
+# The five sessions are two independent chains, in any order or side by side: a then b (GH200, filesystem p46arm), and c, d, e
+# in that order (A100, filesystem p46x64). They replace phase46-v2a..e, which are not to be run: those needed a GH200 and an
+# A100 in one region (~/.otto/runs/16/artifacts/phase46-v2ae-readiness.md).
+#
+# Nobody needs to be present.
+#
+# Before running (by hand):
+#   - Part a has run: `cloudgpu lambda filesystems` MUST list p46arm, and `cloudgpu lambda instances` no instance on it.
+#   - The config, which `init` makes and a session can't (6.3; s1-init-config asks for what this prints):
+#       cd ~/.otto/runs/16/artifacts && cloudgpu init --config p46init --ssh-key mini --gpu gh200 --filesystem p46arm
+#       sed 's/^max_hours = 12 /max_hours = 72 /' configs/p46init.toml > configs/p46init-72h.toml
+#       diff configs/p46init.toml configs/p46init-72h.toml     # want: only the max_hours line, 12 -> 72
+#       grep -n auto_terminate_hours configs/p46init.toml configs/p46init-72h.toml
+#   - From ~/workspace/cloudgpu on main: cloudgpu check --dry-run sessions/phase46-v3b.toml   # spends nothing
+#
+# Run (from ~/workspace/cloudgpu):
+#   caffeinate -i cloudgpu check sessions/phase46-v3b.toml
+#
+# Time and cost: polls p46arm's region up to 72 h for a GH200; that bills nothing, but this Mac must stay awake. From the
+# launch, about 20-30 min of GH200 at $2.59/h, so $0.85-1.30. s1-up's timeout is those 72 h plus 90 min.
+# Teardown: `down -y --skip-sync --delete-filesystem`: p46arm is DELETED, which ends the a, b chain. /tmp/cg-old can go too.
+name = "phase46-v3b"
+config = "/Users/joshuahill/.otto/runs/16/artifacts/configs/p46init-72h.toml"
+profiles = ["/Users/joshuahill/.otto/runs/16/artifacts/v3-probe", "/Users/joshuahill/.otto/runs/16/artifacts/v2-probe-aitk"]
+teardown = { delete_filesystem = true }
+
+# --- 1. A config fresh from `init`, and an `up` that rebuilds nothing ------------------------------------------------
+
+# 6.3 "a config freshly made by `cloudgpu init --config <name> --ssh-key <key>` has `auto_terminate_hours = 8`" - what `init` said and wrote
+[[step]]
+id = "s1-init-config"
+manual = "From the preparation in the top comment, send: (1) the line `init` printed that starts \"Billing cap\"; it says instances self-terminate 8h after each up. (2) The output of `grep -n auto_terminate_hours configs/p46init.toml configs/p46init-72h.toml` in ~/.otto/runs/16/artifacts; both files say `auto_terminate_hours = 8`, uncommented."
+
+# 4.1 "on the existing filesystem with flat venvs, `up` on a GH200 migrates venvs/comfyui and venvs/ai-toolkit to venvs/arm64/<app>" - a second GH200 on the same filesystem: `up` rebuilds nothing
+# 6.3 "a config freshly made by `cloudgpu init --config <name> --ssh-key <key>` has `auto_terminate_hours = 8`" - its `up` arms the guard with the 8h cap
+[[step]]
+id = "s1-up"
+# 4410 min: the config's 72 h of polling plus 90 min for the boot and `up` (as phase46-v2g's s1-up).
+local = ["up"]
+want = { exit = 0, output = ['Arming auto-terminate \(8h\)', '(?s)Venv already exists.*Venv already exists'], absent = ['Creating venv', 'sealed', 'Moved ', 'from its package lock', 'Traceback'] }
+timeout = "4410m"
+stop_on_fail = true
+
+# 4.2 "on the existing filesystem, `up` moves ComfyUI, ComfyUI-Manager and ai-toolkit to the commits `cloudgpu pin show` lists" - a second `up` changes no commit: every pin still matches
+[[step]]
+id = "s1-status-pins"
+local = ["status"]
+want = { exit = 0, output = ['Pinned commits', '\bmatch\b'], absent = ['mismatch', 'differs', 'Traceback'] }
+timeout = "3m"
+
+# 6.3 "a config freshly made by `cloudgpu init --config <name> --ssh-key <key>` has `auto_terminate_hours = 8`" - the armed guard's own config: 8 hours, no idle window
+# 4.1 "on the existing filesystem with flat venvs, `up` on a GH200 migrates venvs/comfyui and venvs/ai-toolkit to venvs/arm64/<app>" - this is a GH200 (aarch64)
+[[step]]
+id = "s1-guard-state"
+remote = '''
+sudo python3 -c "import json; c=json.load(open('/etc/cloudgpu/autoterminate.json')); print('hours', c['hours'], 'idle', c['idle_terminate_minutes'])"
+uname -m
+'''
+want = { output = ['^hours 8(\.0)? idle 0(\.0)?$', '^aarch64$'] }
+timeout = "2m"

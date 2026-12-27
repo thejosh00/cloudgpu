@@ -3290,3 +3290,393 @@ def test_phase46_v2g_runs_against_the_fake(tmp_path, monkeypatch, leftover):
     assert rc == 1
     assert verdict["teardown"]["ok"] is True, verdict["teardown"]
     assert not alive and not filesystems  # `down` terminated the instance and deleted p46g
+
+
+# --- phase46-v3 (a-e): Phase 4 and 6 again, one architecture at a time (item 46-session-v3) -------------------------
+#
+# phase46-v2a..e were never run for real; an audit found steps that would fail or leave a filesystem billing. The checks
+# below that name a fault are also run on the phase46-v2 file that has it, so each is shown to catch it.
+
+V3_ARTIFACTS = "/Users/joshuahill/.otto/runs/16/artifacts"
+# Each part's config and what the session counts on it saying (compared with the file itself where it exists).
+PHASE46V3 = {
+    "a": dict(config="v2-probe-cfg/p46arm-gh200.toml", filesystem="p46arm", gpu=["gh200"], max_hours=72, cap=4, idle=None),
+    "b": dict(config="configs/p46init-72h.toml", filesystem="p46arm", gpu=["gh200"], max_hours=72, cap=8, idle=None),
+    "c": dict(config="v2-probe-cfg/p46x64-a100.toml", filesystem="p46x64", gpu=["a100"], max_hours=24, cap=4, idle=None),
+    "d": dict(config="v2-probe-cfg/p46x64-ceiling.toml", filesystem="p46x64", gpu=["a100"], max_hours=24, cap=0.75, idle=20),
+    "e": dict(config="v2-probe-cfg/p46x64-idle.toml", filesystem="p46x64", gpu=["a100"], max_hours=24, cap=3, idle=20),
+}
+# The `up` that launches (part a's session starts on an instance that is already up), and the parts that delete.
+PHASE46V3_LAUNCHES = {"b": "s1-up", "c": "s1-up", "d": "s1-up-arms-ceiling", "e": "s1-up-arms-idle"}
+PHASE46V3_DELETES = {"b", "e"}
+BOOT_AND_INSTALL = 90 * 60
+
+# Each checklist line's opening words, as in instance-checks.md under "## Phase 4" and "## Phase 6" on 2026-12-27.
+PHASE46V3_LINES = {
+    "4.1": "on the existing filesystem with flat venvs, `up` on a GH200 migrates venvs/comfyui and venvs/ai-toolkit to "
+           "venvs/arm64/<app>",
+    "4.2": "on the existing filesystem, `up` moves ComfyUI, ComfyUI-Manager and ai-toolkit to the commits "
+           "`cloudgpu pin show` lists",
+    "4.3": "a fresh install on a GH200 writes <fs>/cloudgpu/locks/arm64/<app>.txt and on an A100 an x64 one",
+    "4.4": "`sudo -u cloudgpu-app touch <venv>/lib/python3*/site-packages/x.pth` refused on both venvs",
+    "4.4-vcs lock": "a recorded ai-toolkit package lock (4.3) that holds the git diffusers line installs on a rebuilt "
+                    "ai-toolkit venv",
+    "6.1": "with a ComfyUI prompt running, then an ai-toolkit job running, then nothing",
+    "6.2": "with `idle_terminate_minutes` set (e.g. 20) and `auto_terminate_hours` set",
+    "6.3": "a config freshly made by `cloudgpu init --config <name> --ssh-key <key>` has `auto_terminate_hours = 8`",
+}
+_V3_LINE = re.compile(r'^# (\d\.\d+(?:-vcs lock)?) "([^"]+)" - \S')
+
+# Steps the fake runs to a pass. The rest, `manual` aside, fail there on what only a real instance shows: the fake's `up`
+# installs, arms and records nothing it prints; sudo, systemctl, journalctl, curl and git are print-only stubs (so no
+# refusal, no guard reading, no ComfyUI answer, no generated image and no dropped connection); there is no venv or lock.
+PHASE46V3_FAKE_PASSES = {
+    "a": {"s3-probe-comfyui", "s3-probe-ai-toolkit"},
+    "b": set(),
+    "c": {"s3-probe-comfyui", "s3-probe-ai-toolkit", "s5-mark-start"},
+    "d": {"s2-past-idle-window"},
+    "e": set(),
+}
+
+
+def _v3_path(part):
+    return SESSIONS_DIR / f"phase46-v3{part}.toml"
+
+
+def _v3_step(part, step_id):
+    return {st.id: st for st in session_mod.load(_v3_path(part)).steps}[step_id]
+
+
+def _v3_scripts(session):
+    return [(st.id, st.remote or (st.poll.remote if st.poll else None) or "") for st in session.steps]
+
+
+def _venvs_removed_while_running(session) -> list[str]:
+    """Steps that remove an app's venv without stopping its service earlier in the same step."""
+    bad = []
+    for sid, script in _v3_scripts(session):
+        for m in re.finditer(r"rm -rf ([^\n;&|]*)", script):
+            for app in re.findall(r"/venvs/(?:\S+/)?(comfyui|ai-toolkit)\b", m.group(1)):
+                if not re.search(rf"systemctl stop [^\n;&|]*(?<![\w-]){app}(?![\w-])", script[:m.start()]):
+                    bad.append(f"{sid}: {app}")
+    return bad
+
+
+def _gone_polls_taking_terminating_for_gone(session) -> list[str]:
+    """Polls on `lambda instances` that end while Lambda still lists the instance as terminating."""
+    iid = "0123456789abcdef0123456789abcdef"
+    bad = []
+    for st in session.steps:
+        if st.poll and st.poll.local == ["lambda", "instances"]:
+            pats = [p.replace("{instance_id}", re.escape(iid)) for p in st.poll.want.absent]
+            assert any(re.search(p, f"{iid}  active", re.M) for p in pats), st.id
+            if not any(re.search(p, f"{iid}  terminating  gpu_1x_a100", re.M) for p in pats):
+                bad.append(st.id)
+    return bad
+
+
+def _launch_timeout_too_short(session, step_id: str, max_hours: float) -> bool:
+    """Whether the launching `up` would be stopped by the runner while it may still poll, boot or install."""
+    st = {s.id: s for s in session.steps}[step_id]
+    assert st.local == ["up"] and st.stop_on_fail
+    return st.timeout < max_hours * 3600 + BOOT_AND_INSTALL
+
+
+@pytest.mark.parametrize("part", PHASE46V3)
+def test_phase46_v3_session_parses_and_dry_runs_clean(part):
+    from click.testing import CliRunner
+
+    from cloudgpu.cli import cli
+
+    cfg = PHASE46V3[part]
+    result = CliRunner().invoke(cli, ["check", "--dry-run", str(_v3_path(part))])
+    assert result.exit_code == 0, result.output
+    assert "No problems found." in result.output
+    s = session_mod.load(_v3_path(part))
+    config = f"{V3_ARTIFACTS}/{cfg['config']}"
+    assert (s.name, s.config) == (f"phase46-v3{part}", config)
+    assert s.profiles == [f"{V3_ARTIFACTS}/v3-probe", f"{V3_ARTIFACTS}/v2-probe-aitk"]
+    assert s.delete_filesystem is (part in PHASE46V3_DELETES)
+    delete = " --delete-filesystem" if part in PHASE46V3_DELETES else ""
+    assert f"then teardown: cloudgpu down -C {config} -y --skip-sync{delete}\n" in result.output
+    text = _v3_path(part).read_text()
+    assert "SET-ME" not in text and "set `region`" not in text
+    # Only its own chain's filesystem is named: nothing of phase46-v2's, no other session's, not the person's.
+    own = cfg["filesystem"]
+    body = text.split("\nname =")[1].replace('"filename_prefix": "p46"', "")  # the images' prefix, not a filesystem
+    assert set(re.findall(r"\bp46(?:arm|x64|[a-z])?\b(?!-)", body)) <= {own}
+    assert not re.search(r"\bsmall\b(?! images)|\blora\b|v2p02|v2sync|v2-probe46", text)
+    top = text.split("\nname =")[0]
+    for needed in ("caffeinate -i", "a then b", "c, d, e", "Before running", "Time and cost", "Teardown", "p46arm", "p46x64",
+                   "$2.59/h" if cfg["gpu"] == ["gh200"] else "$1.99/h",
+                   "MUST BE PRESENT" if part == "c" else "Nobody needs to be present",
+                   f"there must be NO {own}" if part in "ac" else f"MUST list {own}"):
+        assert needed in top, needed
+    if part in "de":
+        assert "TERMINATES THIS INSTANCE ON PURPOSE" in top
+
+
+@pytest.mark.parametrize("part", PHASE46V3)
+def test_phase46_v3_config_is_as_the_session_counts_on(part):
+    import tomllib
+
+    path = Path(f"{V3_ARTIFACTS}/{PHASE46V3[part]['config']}")
+    if not path.exists():  # another machine; or part b's, which `init` makes just before the run
+        pytest.skip(f"no {path}")
+    text, want = path.read_text(), PHASE46V3[part]
+    cfg = tomllib.loads(text)
+    assert "SET-ME" not in text and "region" not in cfg
+    assert (cfg["filesystem"], cfg["gpu"], cfg["max_hours"]) == (want["filesystem"], want["gpu"], want["max_hours"])
+    assert (cfg["auto_terminate_hours"], cfg.get("idle_terminate_minutes")) == (want["cap"], want["idle"])
+
+
+def test_phase46_v3_config_check_catches_a_region_left_to_fill_in(tmp_path, monkeypatch):
+    monkeypatch.setitem(globals(), "V3_ARTIFACTS", str(tmp_path))
+    path = tmp_path / PHASE46V3["d"]["config"]
+    path.parent.mkdir()
+    good = ('gpu = ["a100"]\nfilesystem = "p46x64"\nmax_hours = 24\nauto_terminate_hours = 0.75\n'
+            'idle_terminate_minutes = 20\n')
+    path.write_text(good)
+    test_phase46_v3_config_is_as_the_session_counts_on("d")
+    path.write_text(good + 'region = "SET-ME"\n')
+    with pytest.raises(AssertionError):
+        test_phase46_v3_config_is_as_the_session_counts_on("d")
+
+
+def test_phase46_v3_line_check_holds_where_there_is_no_checklist(tmp_path, monkeypatch):
+    monkeypatch.setitem(globals(), "INSTANCE_CHECKS", tmp_path / "instance-checks.md")
+    test_phase46_v3_every_step_names_the_line_it_proves_and_every_line_is_named()
+
+
+def test_phase46_v3b_top_comments_sed_makes_the_config_from_what_init_writes():
+    import subprocess
+    import tomllib
+
+    from cloudgpu.local import configs
+
+    made = configs._toml_template("p46init", filesystem="p46arm", gpu=["gh200"], ssh_key="mini")
+    script = re.search(r"sed '([^']+)' configs/p46init\.toml > configs/p46init-72h\.toml", _v3_path("b").read_text()).group(1)
+    out = subprocess.run(["sed", script], input=made, capture_output=True, text=True, check=True).stdout
+    changed = [(a, b) for a, b in zip(made.splitlines(), out.splitlines(), strict=True) if a != b]
+    assert len(changed) == 1 and changed[0][0].startswith("max_hours"), changed
+    cfg, want = tomllib.loads(out), PHASE46V3["b"]
+    assert (cfg["filesystem"], cfg["gpu"], cfg["max_hours"], cfg["auto_terminate_hours"]) == (
+        want["filesystem"], want["gpu"], want["max_hours"], want["cap"])
+    assert "idle_terminate_minutes" not in cfg and "region" not in cfg
+
+
+@pytest.mark.parametrize("part", PHASE46V3)
+def test_phase46_v3_has_none_of_the_audits_faults(part):
+    s = session_mod.load(_v3_path(part))
+    assert _venvs_removed_while_running(s) == []
+    assert _gone_polls_taking_terminating_for_gone(s) == []
+    if part in PHASE46V3_LAUNCHES:
+        assert not _launch_timeout_too_short(s, PHASE46V3_LAUNCHES[part], PHASE46V3[part]["max_hours"])
+    else:
+        assert _v3_step(part, "s2-up").timeout == BOOT_AND_INSTALL  # part a's instance is already up
+
+
+def test_phase46_v3_fault_checks_catch_the_phase46_v2_files_that_have_them():
+    v2 = {p: session_mod.load(SESSIONS_DIR / f"phase46-v2{p}.toml") for p in PHASE46}
+    assert _venvs_removed_while_running(v2["b"]) == ["s6-freeze-then-delete: comfyui"]
+    assert _gone_polls_taking_terminating_for_gone(v2["c"]) == ["s10-gone"]
+    assert _gone_polls_taking_terminating_for_gone(v2["e"]) == ["s14-gone"]
+    assert _launch_timeout_too_short(v2["d"], "s11-up", 12)  # `init`'s own max_hours
+
+
+@pytest.mark.parametrize("part", ["d", "e"])
+def test_phase46_v3_gone_poll_ends_on_absent_or_terminated_within_90_minutes(part):
+    st = _v3_step(part, "s3-gone")
+    iid = "0123456789abcdef0123456789abcdef"
+    (pattern,) = [p.replace("{instance_id}", iid) for p in st.poll.want.absent]
+    for status in ("booting", "active", "unhealthy", "terminating", "preempted"):
+        assert re.search(pattern, f"{iid}  {status}  1.2.3.4", re.M), status
+    assert not re.search(pattern, f"{iid}  terminated  1.2.3.4", re.M)
+    assert not re.search(pattern, "No running instances", re.M)
+    assert st.within == 90 * 60
+
+
+def _v3_named_lines(part) -> dict[str, list[tuple[str, str]]]:
+    """Each step's line comments, directly above its [[step]]: id -> [(line, quoted words)]."""
+    lines = _v3_path(part).read_text().splitlines()
+    named = {}
+    for n, line in enumerate(lines):
+        if line.strip() == "[[step]]":
+            above = []
+            while m := _V3_LINE.match(lines[n - 1 - len(above)]):
+                above.append((m.group(1), m.group(2)))
+            named[lines[n + 1].split('"')[1]] = above
+    return named
+
+
+def _v3_checklist_has(label: str, words: str, text: str) -> bool:
+    """Whether the label's own section has its line, however it is marked, opening with the words."""
+    section = text.split(f"\n## Phase {label[0]}\n", 1)[1].split("\n## ", 1)[0]
+    # 4.4-vcs lock's line has no parenthesis after its label, unlike the others.
+    return bool(re.search(rf"^- {_CHECKLIST_MARKS}{re.escape(label)}(?: \([^)]*\)[^:]*)?: {re.escape(words)}", section, re.M))
+
+
+def test_phase46_v3_every_step_names_the_line_it_proves_and_every_line_is_named():
+    seen = set()
+    for part in PHASE46V3:
+        named = _v3_named_lines(part)
+        assert list(named) == [st.id for st in session_mod.load(_v3_path(part)).steps]
+        assert not [sid for sid, above in named.items() if not above], part
+        for sid, above in named.items():
+            for label, words in above:
+                assert PHASE46V3_LINES[label] == words, (part, sid, label)
+                seen.add(label)
+    assert seen == set(PHASE46V3_LINES)
+    if INSTANCE_CHECKS.exists():  # the driver's machine
+        text = INSTANCE_CHECKS.read_text()
+        for label, words in PHASE46V3_LINES.items():
+            assert _v3_checklist_has(label, words, text), f"{INSTANCE_CHECKS.name}: no line is {label}'s opening with {words!r}"
+
+
+@pytest.mark.parametrize("mark", ["", "[x] (2026-12-28, check-runs/made-up: \"it holds\", 1) both) ", "[!] (s1-up failed) ",
+                                  "(half holds (GH200), the rest waits) "])
+def test_phase46_v3_checklist_check_holds_however_the_lines_are_marked(tmp_path, monkeypatch, mark):
+    def checklist(lines):
+        text = "# Checks\n"
+        for phase in "46":
+            text += f"\n## Phase {phase}\nA note.\n" + "".join(
+                f"- {mark}{label}{'' if 'lock' in label else ' (aaaaaaa, bbbbbbb)'}: {words} and more\n"
+                for label, words in lines.items() if label[0] == phase)
+        path = tmp_path / "instance-checks.md"
+        path.write_text(text)
+        monkeypatch.setitem(globals(), "INSTANCE_CHECKS", path)
+
+    checklist(PHASE46V3_LINES)
+    test_phase46_v3_every_step_names_the_line_it_proves_and_every_line_is_named()
+    checklist({**PHASE46V3_LINES, "4.4-vcs lock": "something else"})
+    with pytest.raises(AssertionError, match="4.4-vcs lock"):
+        test_phase46_v3_every_step_names_the_line_it_proves_and_every_line_is_named()
+
+
+def test_phase46_v3c_order_rebuild_then_hands_on_then_profiles():
+    s = session_mod.load(_v3_path("c"))
+    ids = [st.id for st in s.steps]
+    steps = {st.id: st for st in s.steps}
+    order = ["s1-up", "s2-install-refused-comfyui", "s3-diffusers-in-lock", "s3-freeze-then-delete", "s3-up-from-locks",
+             "s3-freeze-identical", "s4-queue", "s4-comfyui-active", "s4-images", "s5-mark-start", "s5-HANDS-manager-install",
+             "s5-HANDS-aitk-job-running", "s5-aitk-database", "s5-HANDS-job-stopped-idle", "s6-up-profiles", "s6-nodes-load"]
+    assert [i for i in ids if i in order] == order
+    # No fixed windows: every hands-on part is its instructions, then a poll of 30 min at most that names itself.
+    assert not [st.id for st in s.steps if st.kind == "wait"]
+    manual = [n for n, st in enumerate(s.steps) if st.kind == "manual"]
+    hands = [n for n, sid in enumerate(ids) if "HANDS" in sid]
+    assert len(manual) == 3 and hands == [n + 1 for n in manual]
+    for n in hands:
+        assert s.steps[n].kind == "poll" and s.steps[n].within == 30 * 60
+        assert ids[n] in s.steps[n - 1].manual  # the instructions name the step that waits for them
+    # The locks are pulled before the job is stopped: once it is idle the session moves on.
+    last = s.steps[manual[-1]].manual
+    assert last.index("lock pull") < last.index("lock show") < last.index("stop the ai-toolkit job")
+    # The rebuild needs no pulled lock: `up` is wanted to name the recorded ones, not the repo's copy.
+    from cloudgpu.remote import locks as locks_mod
+
+    for app in locks_mod.LOCK_APPS:
+        want = [p for p in steps["s3-up-from-locks"].want.output if p.startswith(f"Installing {app} ")]
+        said = f">>> Installing {app} from its package lock "
+        assert re.search(want[0], said + locks_mod.recorded_lock_path("/lambda/nfs/p46x64/cloudgpu", "x64", app))
+        assert not re.search(want[0], said + f"/lambda/nfs/p46x64/cloudgpu/remote/locks/x64/{app}.txt")
+    assert steps["s6-up-profiles"].local[2].endswith(",qwen-image,krea2") and steps["s6-up-profiles"].timeout == 120 * 60
+
+
+def _v3_bash(tmp_path, script: str, **stubs: str):
+    """Run a step's remote script in bash, as the runner does, with these commands stubbed."""
+    import os
+    import subprocess
+
+    from cloudgpu.check.runner import REMOTE_PRELUDE
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    for name, body in stubs.items():
+        (bin_dir / name).write_text(f"#!/bin/bash\n{body}\n")
+        (bin_dir / name).chmod(0o755)
+    r = subprocess.run(["bash", "-c", REMOTE_PRELUDE + script], capture_output=True, text=True, timeout=60,
+                       env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"})
+    return r.returncode, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("wrong", [None, "comfyui", "comfyui-manager", "ai-toolkit", "no-git"])
+def test_phase46_v3a_s3_heads_compares_each_repo_with_the_instances_pins(tmp_path, wrong):
+    from cloudgpu.check.runner import check_want
+
+    step = _v3_step("a", "s3-heads")
+    pins = json.loads((SESSIONS_DIR.parent / "src/cloudgpu/remote/pins.json").read_text())
+    remote = tmp_path / "fs" / "cloudgpu" / "remote"
+    remote.mkdir(parents=True)
+    (remote / "pins.json").write_text(json.dumps(pins))
+    heads = {name: "0" * 40 if name == wrong else pin["commit"] for name, pin in pins.items()}
+    # Stands in for `sudo -u cloudgpu-app -H git -C <repo> rev-parse HEAD`; anything else (no -H) is refused.
+    sudo = ('[ "$*" = "-u cloudgpu-app -H git -C $6 rev-parse HEAD" ] || exit 9\ncase "$6" in\n'
+            f'*/ComfyUI-Manager) echo {heads["comfyui-manager"]};;\n*/apps/comfyui) echo {heads["comfyui"]};;\n'
+            f'*/apps/ai-toolkit) echo {heads["ai-toolkit"]};;\nesac')
+    code, out = _v3_bash(tmp_path, step.remote.replace("{persistent_dir}", str(tmp_path / "fs")),
+                         sudo="echo 'fatal: detected dubious ownership' >&2; exit 128" if wrong == "no-git" else sudo)
+    assert check_want(step, code, out)[0] is (wrong is None), out
+
+
+def test_phase46_v3c_s6_nodes_load_judges_only_the_last_start(tmp_path):
+    from cloudgpu.check.runner import check_want
+
+    step = _v3_step("c", "s6-nodes-load").poll
+    nodes = "/lambda/nfs/p46x64/apps/comfyui/custom_nodes"
+    good = [f"   0.1 seconds: {nodes}/comfyui-krea2edit", f"   0.2 seconds: {nodes}/ComfyUI_QwenVL_PromptCaption"]
+    bad = f"   0.0 seconds (IMPORT FAILED): {nodes}/"
+
+    def holds(*starts):
+        log = "".join("run_comfyui[1]: Import times for custom nodes:\n" + "\n".join(s) + "\nStarting server\n" for s in starts)
+        (tmp_path / "journal").write_text(log)
+        code, out = _v3_bash(tmp_path, step.remote, sudo=f"cat '{tmp_path}/journal'")
+        return check_want(step, code, out)[0]
+
+    assert holds(good)
+    assert holds([bad + "ComfyUI-KJNodes"], good)  # the start before s3's nodes had their requirements back
+    assert holds([*good, bad + "ComfyUI-Impact-Pack"])  # the node whose install s5 wanted refused
+    assert not holds(good, [*good, bad + "ComfyUI-KJNodes"])
+    assert not holds(good, [good[0], bad + "ComfyUI_QwenVL_PromptCaption"])
+    assert not holds(good, good[:1])
+    assert not holds()
+
+
+def test_phase46_v3d_and_e_wants_match_what_up_and_the_guard_print():
+    for part, step_id in (("d", "s1-up-arms-ceiling"), ("e", "s1-up-arms-idle")):
+        cfg = PHASE46V3[part]
+        (want,) = [p for p in _v3_step(part, step_id).want.output if p.startswith("Arming")]
+        assert re.search(want, f"Arming auto-terminate ({cfg['cap']:g}h, or after {cfg['idle']:g} minutes idle)...")
+    # The wait is past the idle window and leaves the cap time to spare; the reading wanted after it is a late one.
+    cfg = PHASE46V3["d"]
+    wait = _v3_step("d", "s2-past-idle-window").wait / 60
+    assert cfg["idle"] < wait == 26 < cfg["cap"] * 60 - 15
+    (want,) = [p for p in _v3_step("d", "s2-active-readings").want.output if "deadline" in p]
+
+    def said(minutes_after_arming):
+        return f">>> deadline in {(cfg['cap'] * 60 - minutes_after_arming) / 60:.1f}h; nothing to do"
+
+    assert all(re.search(want, said(m)) for m in range(21, 41))
+    assert not any(re.search(want, said(m)) for m in range(0, 18))
+    # Following the ceiling outlasts what is left of the cap plus the guard's 5-minute timer.
+    assert _v3_step("d", "s3-ceiling-fires").timeout / 60 >= cfg["cap"] * 60 - wait + 5 + 10
+    # Enough prompts for the whole cap even at a third of the minute each one takes.
+    prompts = int(re.search(r"seq 2 (\d+)", _v3_step("d", "s1-flood").remote).group(1)) - 1
+    assert prompts / 3 > cfg["cap"] * 60
+
+
+@pytest.mark.parametrize("part", PHASE46V3)
+def test_phase46_v3_runs_against_the_fake(tmp_path, monkeypatch, part):
+    s, rc, verdict, alive, filesystems = _phase46_run(tmp_path, monkeypatch, part, session_path=_v3_path(part))
+    by_status: dict[str, set[str]] = {}
+    for st in verdict["steps"]:
+        by_status.setdefault(st["status"], set()).add(st["id"])
+    assert by_status.get("manual", set()) == {st.id for st in s.steps if st.kind == "manual"}
+    assert by_status.get("pass", set()) == PHASE46V3_FAKE_PASSES[part], by_status
+    assert "not-run" not in by_status, by_status  # _phase46_run clears stop_on_fail
+    reasons = [st.get("reason", "") for st in verdict["steps"] if st["status"] == "fail"]
+    assert not any("raised" in r or "placeholder" in r.lower() or "no instance to run on" in r for r in reasons), reasons
+    assert rc == 1
+    assert verdict["teardown"]["ok"] is True, verdict["teardown"]
+    assert not alive  # nothing left billing
+    assert bool(filesystems) is (part not in PHASE46V3_DELETES)  # b and e delete their chain's filesystem
