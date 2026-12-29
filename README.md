@@ -65,6 +65,15 @@ auto-starts on boot, and restarts on crash — no need to launch it by hand. `cl
 -C <config>` opens a tunnel to each provisioned app's port; `cloudgpu status -C <config>` shows
 whether services are active. Access a terminal with `cloudgpu ssh -C <config>`.
 
+**`up` leaves a running app alone unless it has to restart it**, so running `up` again doesn't
+stop a training job or an image being generated. It restarts an app when it isn't staying up, or
+when something it was started from changed: its systemd unit, its launch script, the app's commit,
+a package in its venv, or (ComfyUI) a custom node. It first says which app and why, e.g.
+`Restarting comfyui: custom node X changed`. One app's profile never restarts another app. Updating
+a custom node from ComfyUI-Manager counts as a change, so the next `up` restarts ComfyUI once.
+`up` can't see other files a profile writes, such as a config file or a model: use `cloudgpu
+provision`, which always restarts its profiles' apps.
+
 App services (and so every ComfyUI custom node) run as the unprivileged `cloudgpu-app`
 user — no login shell, no sudo — in a systemd sandbox: the OS is read-only, `/home` is
 hidden, and only the app's own dirs on the persistent filesystem (plus its private HOME
@@ -354,7 +363,8 @@ provision_timeout = 3600      # seconds; cap on the provision script
 `up` does all of this for you; these act on the config's running instance on their own:
 
 ```bash
-# Provision profile(s) onto the running instance (add one, or re-run provisioning)
+# Provision profile(s) onto the running instance (add one, or re-run provisioning), then restart
+# their apps, always (so it stops what they are running)
 cloudgpu provision -C my-box -P my-comfy
 
 # Install one app (interactive selection if no --app; also sets up + starts its service)
@@ -384,7 +394,7 @@ takes a host instead.
 | `cloudgpu init --config <name> --ssh-key <key> [--gpu gh200,a100] [--filesystem <fs>]` | Scaffold a hardware config (`configs/<name>.toml`) |
 | `cloudgpu init <name> [--apps comfyui]` | Scaffold a provisioning profile (`profiles/<name>/`); each app in `--apps` also vendors its files (comfyui → comfylib.py + provision.py) |
 | `cloudgpu up -C <config> [-P a,b]` | Launch/recover the config's machine, then provision the profile(s). `-P` is optional and comma-separated (none = bare instance). Idempotent — re-run to recover after a termination |
-| `cloudgpu provision -C <config> -P a,b` | Provision profile(s) onto the config's already-running instance (add a profile, or re-run provisioning) |
+| `cloudgpu provision -C <config> -P a,b` | Provision profile(s) onto the config's already-running instance (add a profile, or re-run provisioning), then always restart their apps |
 | `cloudgpu down -C <config> [--delete-filesystem] [-y] [--skip-sync]` | Terminate the config's instance (data kept); `--delete-filesystem` also deletes the filesystem and its data. With `[sync]`, a final upload to the bucket runs first; if it fails `down` asks, and with `-y` it goes on only with `--skip-sync` |
 | `cloudgpu forget -C <config> [-y]` | Clear the config's saved instance when Lambda's instance list no longer has it but reading it by id still says it is alive (so `up` and `down` stop). Shows both reads; refuses while the list has it (use `down`) or can't be read; asks Lambda for nothing, so an instance that is in fact alive keeps billing |
 | `cloudgpu autoterminate [HOURS] [--off] -C <config>` | Reset the billing cap without a full `up` (e.g. extend mid-training) |
@@ -449,8 +459,10 @@ records nothing, so a missing sample is never mistaken for "no capacity".
 5. `<persistent dir>/cloudgpu/state.json` on the filesystem tracks what's installed, so a fresh
    instance on the same filesystem recovers instead of reinstalling
 6. Recovery verifies files, checks PyTorch/CUDA compat and regenerates the launch scripts in
-   `<persistent dir>/cloudgpu/bin/`
-7. Each profile's provisioning runs from `<persistent dir>/cloudgpu/provision/<profile>/`
+   `<persistent dir>/cloudgpu/bin/`, then starts each app, or restarts it if something it was
+   started from changed
+7. Each profile's provisioning runs from `<persistent dir>/cloudgpu/provision/<profile>/`,
+   and an app it changed is restarted
 
 ## Persistent Storage Layout
 

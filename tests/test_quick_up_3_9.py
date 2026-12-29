@@ -96,7 +96,8 @@ def test_recovering_an_already_shared_app_walks_neither_tree(box, tmp_path, spec
     _seal(installer.venv_dir)  # 4.4: a venv is sealed, not shared, and a sealed one is kept
     _recover(installer, spec)
     assert _walks_over(box, installer.app_dir, installer.venv_dir) == [], "\n".join(box.calls())
-    # Recovery itself still happened: the service was (re)installed and restarted.
+    # Recovery itself still happened: with no record of what the running service was started from
+    # (2.4), it was (re)installed and restarted.
     assert box.index("sudo systemctl restart", installer.name) >= 0
 
 

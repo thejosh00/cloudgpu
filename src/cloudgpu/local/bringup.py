@@ -7,7 +7,7 @@ import click
 from rich.console import Console
 from rich.markup import escape
 from cloudgpu.local import apps, config, configs, display, sync
-from cloudgpu.local.provisioning import _clear_reprovision, _config_profiles, _each_once, _parse_profiles, _provision_profiles, _recorded_profiles, _recover_recorded, _reprovision
+from cloudgpu.local.provisioning import _app_union, _clear_reprovision, _config_profiles, _each_once, _parse_profiles, _provision_profiles, _recorded_profiles, _recover_recorded, _reprovision
 from cloudgpu.local.targets import _load_state
 from cloudgpu.local.up_flow import _step_done, _up_locked, _up_stopped
 
@@ -64,7 +64,7 @@ def run_provision(config_name: str, profile_csv: str) -> None:
     # As `up` does: also provision the recorded profiles that use an app a venv rebuild marked,
     # and clear the marks only once all of them were provisioned again.
     _recorded_profiles(state, warn=True)
-    known = _recover_recorded(host, persistent_dir)
+    known = _recover_recorded(host, persistent_dir, _app_union(profile_list))
     redo, marked = _reprovision(config_name, state, known, profile_list)
     app_list = _provision_profiles(config_name, state, host, persistent_dir, profile_list + redo, known)
     _clear_reprovision(host, persistent_dir, marked)

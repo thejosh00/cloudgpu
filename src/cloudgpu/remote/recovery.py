@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Collection
 from typing import TYPE_CHECKING
 
 from . import instance
@@ -42,12 +43,14 @@ def setup_path(state: State) -> None:
     log("Added cloudgpu/bin to PATH in .bashrc")
 
 
-def recover_all(state: State, app_installers: dict[str, type[AppInstaller]]) -> dict[str, str]:
+def recover_all(state: State, app_installers: dict[str, type[AppInstaller]],
+                restart_later: Collection[str] = ()) -> dict[str, str]:
     """Recover all installed apps on a new instance.
 
     Keeps going after an app fails, still sets up PATH, and returns the failures
     as {app name: error}. Empty means every recorded app came back. A recorded app with no
     installer is a failure; one whose last install failed is installed again, not recovered.
+    ``restart_later``: apps the caller restarts itself after this (AppInstaller.restart_later).
     """
     instance.require_instance()  # before anything, setup_path included
     installed = state.list_apps()
@@ -66,6 +69,8 @@ def recover_all(state: State, app_installers: dict[str, type[AppInstaller]]) -> 
             continue
 
         installer = app_installers[app_name](state)
+        if app_name in restart_later:
+            installer.restart_later = True
         try:
             if isinstance(app_state, dict) and app_state.get("status") == INSTALL_FAILED:
                 log(f"{app_name}'s last install failed; installing it again...", "warn")

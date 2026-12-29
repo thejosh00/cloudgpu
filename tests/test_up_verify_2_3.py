@@ -179,7 +179,7 @@ def _event(call):
     c = call["command"]
     if call["tool"] != "ssh":
         return None
-    if "systemctl restart" in c:
+    if " restart-services " in c:
         return "restart"
     if " verify " in c:
         return "verify"
@@ -292,17 +292,21 @@ def test_up_that_provisioned_nothing_fails_over_a_dead_recorded_service(tmp_path
     assert result.state["provisioned_profiles"] == ["gen"]
 
 
-def test_verify_waits_the_settle_only_after_ups_own_restart(tmp_path):
-    """Catches: the settle doubled right after recovery's confirm, or dropped after `up`'s restart."""
+def test_verify_waits_the_settle_only_when_the_remote_did_not(tmp_path):
+    """Catches: the settle doubled right after the remote's own (in recovery, or since 2.4 in the
+    restart step), or dropped when that step failed and so confirmed nothing."""
     _profile(tmp_path, "gen", ["comfyui"])
     with FakeLambda() as fake:
         bare = _up(fake, tmp_path, "fresh", shim_env=RECORDED_ENV)
         restarted = _up(fake, tmp_path, "as the state file says", config_extra=GEN, shim_env=RECORDED_ENV)
+        failed = _up(fake, tmp_path, "as the state file says", config_extra=GEN,
+                     shim_env={**RECORDED_ENV, "FAKE_SHIM_FAIL_ON": "restart-services"})
     assert bare.returncode == 0 and restarted.returncode == 0, bare.output + restarted.output
     assert "restart" not in _events(bare) and "restart" in _events(restarted)
-    [after_recovery], [after_restart] = _verify_calls(bare), _verify_calls(restarted)
+    [after_recovery], [after_restart], [after_failure] = map(_verify_calls, (bare, restarted, failed))
     assert after_recovery.endswith(" --settle 0"), after_recovery
-    assert "--settle" not in after_restart, after_restart  # the remote's own SETTLE_SECONDS
+    assert after_restart.endswith(" --settle 0"), after_restart
+    assert "--settle" not in after_failure, after_failure  # the remote's own SETTLE_SECONDS
 
 
 # (5)
@@ -336,7 +340,7 @@ def test_a_failed_restart_with_services_down_fails_up(tmp_path, report):
     dead = report({"comfyui": DEAD["inactive"]})
     with FakeLambda() as fake:
         result = _up(fake, tmp_path, "fresh", config_extra=GEN,
-                     shim_env={**RECORDED_ENV, "FAKE_SHIM_FAIL_ON": "systemctl restart", "FAKE_SHIM_VERIFY": dead})
+                     shim_env={**RECORDED_ENV, "FAKE_SHIM_FAIL_ON": "restart-services", "FAKE_SHIM_VERIFY": dead})
     assert "Could not restart services" in result.output, result.output
     _assert_failed_and_still_billing(result, "comfyui")
 
@@ -347,7 +351,7 @@ def test_a_failed_restart_with_services_found_running_is_a_warning_and_exit_0(tm
     _profile(tmp_path, "gen", ["comfyui"])
     with FakeLambda() as fake:
         result = _up(fake, tmp_path, "fresh", config_extra=GEN,
-                     shim_env={**RECORDED_ENV, "FAKE_SHIM_FAIL_ON": "systemctl restart"})
+                     shim_env={**RECORDED_ENV, "FAKE_SHIM_FAIL_ON": "restart-services"})
     assert result.returncode == 0, result.output
     assert "Could not restart services" in result.output, result.output
     [verify] = _verify_calls(result)

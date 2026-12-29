@@ -138,18 +138,20 @@ def _runtime_from_instance(inst: dict, filesystem: str) -> dict:
     }
 
 
-def _recover_recorded(host: str, persistent_dir: str) -> dict:
+def _recover_recorded(host: str, persistent_dir: str, restart_later: list[str] | None = None) -> dict:
     """Recover every app the filesystem's state.json records; return what it records.
 
     Recover restores the recorded apps (no re-download). Nothing recorded: no recover.
     A failed recover fails the command. What's returned is read after the recover, so it carries
-    the re-provision marks a venv rebuild left (see _reprovision).
+    the re-provision marks a venv rebuild left (see _reprovision). ``restart_later``: apps the
+    caller restarts itself afterwards, so recover doesn't restart them as well.
     """
     output = _remote_run(host, persistent_dir, "status")
     known = json.loads(output).get("apps", {})
     if known:
         display.info("Recovering existing apps from persistent storage...")
-        result = ssh.ssh_run(host, _remote_cmd(persistent_dir, "recover"), capture=False, timeout=3600)
+        later = [f"--restart-later {a}" for a in restart_later or [] if a in known]
+        result = ssh.ssh_run(host, _remote_cmd(persistent_dir, "recover", later), capture=False, timeout=3600)
         if not result.ok:
             display.error(f"Recovery failed (exit code {result.returncode})")
             sys.exit(1)
@@ -366,16 +368,24 @@ def _configure_auto_terminate(cfg: dict, host: str, instance_id: str | None, per
         sys.exit(1)
 
 
-def _restart_services(host: str, app_list: list[str]) -> None:
-    """Restart the profile's service apps (so provision changes take effect)."""
+def _restart_services(host: str, persistent_dir: str, app_list: list[str], *,
+                      always: bool = False) -> bool:
+    """After provisioning: restart the service apps that need it, or with ``always`` all of them.
+
+    The remote compares, says what it restarts and why, and waits for each to stay up. True if
+    every one did; a failure is a warning here, and the caller decides what it means.
+    """
     services = apps.service_apps(app_list)
     if not services:
-        return
-    display.info(f"Restarting service(s): {', '.join(services)} ...")
-    cmd = " && ".join(f"sudo systemctl restart {s}" for s in services)
-    result = ssh.ssh_run(host, cmd, capture=False, timeout=120)
+        return True
+    display.info(f"Restarting {', '.join(services)}..." if always
+                 else f"Checking whether to restart {', '.join(services)}...")
+    args = [f"--app {s}" for s in services] + (["--always"] if always else [])
+    result = ssh.ssh_run(host, _remote_cmd(persistent_dir, "restart-services", args),
+                         capture=False, timeout=900)
     if not result.ok:
         display.warn(f"Could not restart services (exit {result.returncode}); they may still be starting.")
+    return result.ok
 
 
 def _parse_profiles(profile_csv: str | None) -> list[dict]:
@@ -438,7 +448,8 @@ def _provision_profiles(config_name: str, state: dict, host: str, persistent_dir
     _ensure_apps(host, persistent_dir, app_union, known)
     for prof in profile_list:
         _run_provision(prof, host, persistent_dir)
-    _restart_services(host, app_union)
+    # Always, for a change the comparison `up` makes can't see (2.4).
+    restarted = _restart_services(host, persistent_dir, app_union, always=True)
 
     provisioned = list(state.get("provisioned_profiles") or [])
     for prof in profile_list:
@@ -446,4 +457,8 @@ def _provision_profiles(config_name: str, state: dict, host: str, persistent_dir
             provisioned.append(profiles.record_of(prof))
     state["provisioned_profiles"] = provisioned
     configs.save_state(config_name, state)
+    if restarted is False:
+        display.error(f"Provisioned, but not every service of {', '.join(app_union)} is confirmed running; "
+                      "see above for why.")
+        sys.exit(1)
     return app_union

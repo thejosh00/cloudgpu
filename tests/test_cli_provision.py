@@ -157,12 +157,12 @@ def test_provision_command_records_profiles(tmp_path, tmp_config_dir, monkeypatc
     ensured, provisioned = [], []
     monkeypatch.setattr(cloudgpu.local.sync, "sync_remote", lambda *a, **k: None)
     for _mod in (cloudgpu.local.bringup, cloudgpu.local.provisioning, cloudgpu.local.up_flow):
-        monkeypatch.setattr(_mod, "_recover_recorded", lambda host, pd: {})  # nothing recorded, no marks
+        monkeypatch.setattr(_mod, "_recover_recorded", lambda host, pd, later=None: {})  # nothing recorded, no marks
     monkeypatch.setattr(cloudgpu.local.provisioning, "_ensure_apps", lambda host, pd, app_list, known=None: ensured.append(app_list))
     for _mod in (cloudgpu.local.provisioning, cloudgpu.local.up_flow):
         monkeypatch.setattr(_mod, "_run_provision", lambda prof, host, pd: provisioned.append(prof["name"]) or True)
     for _mod in (cloudgpu.local.provisioning, cloudgpu.local.up_flow):
-        monkeypatch.setattr(_mod, "_restart_services", lambda host, app_list: None)
+        monkeypatch.setattr(_mod, "_restart_services", lambda host, pd, app_list, always=False: True)
 
     r = CliRunner().invoke(cli.provision, ["-C", "c", "-P", "generate,lora"])
     assert r.exit_code == 0, r.output
@@ -215,4 +215,4 @@ def test_up_provisions_before_restarting_services(monkeypatch):
     import inspect
     src = inspect.getsource(cloudgpu.local.provisioning)
     body = src[src.index("        _run_provision(prof, host, persistent_dir)"):]
-    assert body.index("_run_provision(") < body.index("_restart_services(host, app_union)")
+    assert body.index("_run_provision(") < body.index("_restart_services(host, persistent_dir, app_union, always=True)")

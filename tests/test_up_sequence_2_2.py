@@ -60,8 +60,8 @@ def _event(call):
         return "install " + c.split("--app ")[1]
     if "provision.py" in c:
         return "provision " + c.split("/cloudgpu/provision/")[1].split(" ")[0]
-    if "systemctl restart" in c:
-        return "restart " + ",".join(part.split("restart ")[1] for part in c.split(" && "))
+    if " restart-services " in c:  # 2.4: the remote restarts only those that need it
+        return "restart if needed " + ",".join(part.split()[0] for part in c.split("--app ")[1:])
     if " clear-reprovision " in c:
         return "clear mark " + c.split("--app ")[1]
     return None
@@ -102,7 +102,7 @@ def test_up_runs_the_plans_steps_in_order(tmp_path, way, with_profiles):
     assert launches == (1 if way == "fresh" else 0)
     assert _steps(result) == PLAN_ORDER, result.output
     events = _events(result)
-    middle = (["install ai-toolkit", "provision gen", "restart comfyui,ai-toolkit"] if with_profiles else [])
+    middle = (["install ai-toolkit", "provision gen", "restart if needed comfyui,ai-toolkit"] if with_profiles else [])
     assert events == ["detect", "arm cap", "read recorded apps", "recover", "read recorded apps",
                       *middle, "read recorded apps"], result.output
 
@@ -115,7 +115,7 @@ def test_each_step_is_announced_before_its_work(tmp_path):
     out = result.output
     marks = ["Step 1/8", "Launched", "Step 2/8", "Remote tool synced", "Step 3/8", "Step 4/8",
              "Recovering existing apps", "Installing ai-toolkit", "Step 5/8", "Provisioning 'gen'",
-             "Step 6/8", "Restarting service(s)", "Step 7/8", "Step 8/8", "is up"]
+             "Step 6/8", "Checking whether to restart", "Step 7/8", "Step 8/8", "is up"]
     at = [out.find(m) for m in marks]
     assert -1 not in at and at == sorted(at), (list(zip(marks, at)), out)
 
@@ -125,7 +125,7 @@ def test_each_step_is_announced_before_its_work(tmp_path):
 
 @pytest.mark.parametrize("way", WAYS)
 def test_up_with_nothing_to_provision_recovers_and_does_not_restart_twice(tmp_path, way):
-    """Catches: a bare `up` skipping recovery (whose remote restarts services), or restarting again."""
+    """Catches: a bare `up` skipping recovery (whose remote confirms the services), or going over them twice."""
     with FakeLambda() as fake:
         result = _up(fake, tmp_path, way, shim_env=RECORDED_ENV)
     assert result.returncode == 0, result.output
@@ -134,16 +134,16 @@ def test_up_with_nothing_to_provision_recovers_and_does_not_restart_twice(tmp_pa
     assert not [e for e in events if e.startswith("restart")], result.output
     assert "Nothing to provision." in result.output
     assert ("Nothing was provisioned, so not restarting comfyui again: "
-            "recovery already restarted and confirmed them.") in result.output, result.output
+            "recovery just confirmed them.") in result.output, result.output
 
 
 def test_restart_after_provisioning_covers_recorded_apps_too(tmp_path):
-    """Catches: restarting only this `up`'s profile apps, leaving a recorded service on old files."""
+    """Catches: checking only this `up`'s profile apps, leaving a recorded service on old files."""
     _profile(tmp_path, "tools", ["ai-toolkit"])
     with FakeLambda() as fake:
         result = _up(fake, tmp_path, "fresh", config_extra='profiles = ["tools"]\n', shim_env=RECORDED_ENV)
     assert result.returncode == 0, result.output
-    assert [e for e in _events(result) if e.startswith("restart")] == ["restart comfyui,ai-toolkit"]
+    assert [e for e in _events(result) if e.startswith("restart")] == ["restart if needed comfyui,ai-toolkit"]
 
 
 def test_all_missing_apps_are_installed_before_any_profile_is_provisioned(tmp_path):
@@ -166,8 +166,8 @@ STOP_AT = {
     "make apps match (recover)": {"FAKE_SHIM_FAIL_ON": " recover"},
     "make apps match (install)": {"FAKE_SHIM_FAIL_ON": " install --app "},
     "provision": {"FAKE_SHIM_FAIL_ON": "provision.py"},
-    "restart services": {"FAKE_SHIM_FAIL_ON": "systemctl restart"},
-    "report": {"FAKE_SHIM_FAIL_ON": " status", "FAKE_SHIM_FAIL_AFTER": "systemctl restart"},
+    "restart services": {"FAKE_SHIM_FAIL_ON": "restart-services"},
+    "report": {"FAKE_SHIM_FAIL_ON": " status", "FAKE_SHIM_FAIL_AFTER": "restart-services"},
 }
 
 
@@ -237,11 +237,11 @@ def test_a_mark_is_cleared_after_its_profile_was_provisioned_and_services_restar
     assert result.returncode == 0, result.output
     assert _steps(result) == PLAN_ORDER, result.output
     assert _events(result) == ["detect", "arm cap", "read recorded apps", "recover", "read recorded apps",
-                               "provision gen", "restart comfyui", "clear mark comfyui",
+                               "provision gen", "restart if needed comfyui", "clear mark comfyui",
                                "read recorded apps"], result.output
 
 
-@pytest.mark.parametrize("stop", ["provision.py", "systemctl restart"])
+@pytest.mark.parametrize("stop", ["provision.py", "restart-services"])
 def test_a_mark_stays_when_up_stops_before_the_restart_finished(tmp_path, stop):
     """Catches: a mark cleared though its profile wasn't put back, so no later `up` ever does it."""
     _profile(tmp_path, "gen", ["comfyui"])

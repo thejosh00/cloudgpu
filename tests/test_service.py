@@ -55,11 +55,14 @@ class TestInstallService:
 
 
 class TestRestartAndActive:
-    def test_restart(self, monkeypatch):
-        calls = []
-        monkeypatch.setattr(service, "run", lambda cmd, **k: calls.append(cmd))
-        service.restart_service("comfyui")
-        assert ["sudo", "systemctl", "restart", "comfyui"] in calls
+    def test_restart_services_goes_on_after_one_fails(self, monkeypatch):
+        """2.4: catches one app's failed restart leaving the next app on old files, unreported."""
+        monkeypatch.setattr(service, "run", _healthy_run(calls := []))
+        monkeypatch.setattr(service, "confirm_running",
+                            lambda name: (_ for _ in ()).throw(RuntimeError("died")) if name == "a" else None)
+        failures = service.restart_services([{**SPEC, "name": "a"}, {**SPEC, "name": "b"}])
+        assert failures == {"a": "died"}
+        assert ["sudo", "systemctl", "restart", "b"] in calls
 
     def test_active_parses_output(self, monkeypatch):
         class R:

@@ -150,8 +150,8 @@ def _up_locked(config_name: str, cfg: dict, profile_list: list[dict]) -> None:
     else:
         _remove_sync(config_name, state, persistent_dir)
 
-    # Recover what the filesystem records (once per `up`; the remote restarts and confirms each
-    # recorded service), then install what this `up`'s profiles need and it lacks. This `up`'s
+    # Recover what the filesystem records (once per `up`; the remote confirms each recorded
+    # service, restarting only one that needs it), then install what this `up`'s profiles need and it lacks. This `up`'s
     # profiles are the requested ones plus the recorded ones a venv rebuild emptied.
     _step("make apps match")
     known = _recover_recorded(host, persistent_dir)
@@ -172,26 +172,28 @@ def _up_locked(config_name: str, cfg: dict, profile_list: list[dict]) -> None:
             state["provisioned_profiles"] = [*(state.get("provisioned_profiles") or []), record]
         configs.save_state(config_name, state)
 
-    # Everything on the machine (the recorded apps and this `up`'s), but only when something was
-    # provisioned: recovery restarted and confirmed the recorded services a moment ago, and a
-    # second restart would be unchecked. A re-provision mark goes only after all of this.
+    # Everything on the machine (the recorded apps and this `up`'s) is compared with what it was
+    # started from, and only what changed is restarted (2.4). Only when something was provisioned:
+    # otherwise recovery did just that a moment ago. A re-provision mark goes only after this.
     _step("restart services")
     services = apps.service_apps(list(dict.fromkeys([*known, *app_union])))
+    settled = not to_provision
     if not services:
         display.info("No service apps on this machine, so nothing to restart.")
     elif to_provision:
-        _restart_services(host, services)
+        settled = _restart_services(host, persistent_dir, services)
     else:
         display.info(
             f"Nothing was provisioned, so not restarting {', '.join(services)} again: "
-            "recovery already restarted and confirmed them."
+            "recovery just confirmed them."
         )
     _clear_reprovision(host, persistent_dir, marked)
 
-    # Success is what systemd says now, not what the restart's exit code said. Only an `up`
-    # that restarted nothing skips the settle wait: recovery's own confirm just waited it.
+    # Success is what systemd says now, not what the restart's exit code said. The settle wait is
+    # skipped only when the remote just waited it for every service, restarted or left running:
+    # in recovery if nothing was provisioned, else in the step above. If that failed, wait it here.
     _step("verify")
-    _verify_services(config_name, state, persistent_dir, services, settled=not to_provision)
+    _verify_services(config_name, state, persistent_dir, services, settled=settled)
 
     _step("report")
     _report_up(config_name, state, persistent_dir, _apps_for_config(config_name))

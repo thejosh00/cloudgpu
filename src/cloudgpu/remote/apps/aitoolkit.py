@@ -118,6 +118,7 @@ class AIToolkitInstaller(AppInstaller):
     def install(self) -> None:
         """Install AI Toolkit from scratch."""
         phase("Installing AI Toolkit...")
+        self._forget_start("it was installed again")
         self._migrate_flat_venv()
         if discard_unsealed_venv(self.venv_dir, unit=self.name, wipe=wipe_venv):  # shared by an earlier version: rebuilt
             self.state.mark_reprovision(self.name)
@@ -198,6 +199,7 @@ class AIToolkitInstaller(AppInstaller):
     def recover(self) -> None:
         """Recover AI Toolkit on a new instance."""
         log("Recovering AI Toolkit...")
+        self._forget_start_if_changed()
         self._migrate_flat_venv()
         if discard_unsealed_venv(self.venv_dir, unit=self.name, wipe=wipe_venv):  # shared by an earlier version: rebuilt
             self.state.mark_reprovision(self.name)
@@ -295,6 +297,8 @@ class AIToolkitInstaller(AppInstaller):
             # plus the HF cache that its jobs and profile provisioning, as this user, both fill.
             # Not the venv: it is sealed, read-only to cloudgpu-app (4.4).
             "rw_paths": [self.app_dir, self.hf_home],
+            "app_dir": self.app_dir,
+            "venv_dir": self.venv_dir,
         }
 
     def _setup_service(self) -> None:
@@ -302,7 +306,10 @@ class AIToolkitInstaller(AppInstaller):
         # systemd won't start a unit whose ReadWritePaths doesn't exist.
         os.makedirs(self.hf_home, exist_ok=True)
         try:
-            install_service(self.service_spec())
+            if self.restart_later:
+                install_service(self.service_spec(), restart_later=True)
+            else:
+                install_service(self.service_spec())
         except Exception as e:
             raise RuntimeError(f"Could not set up systemd service '{self.name}': "
                                f"{str(e) or type(e).__name__}") from e
@@ -314,6 +321,7 @@ class AIToolkitInstaller(AppInstaller):
         outlive a recover or `up` that dies part way through (as ComfyUI's _rebuild_venv).
         """
         self.state.mark_reprovision(self.name)
+        self._forget_start("its venv was rebuilt")
         prepare_app_dir(self.app_dir)
         if wipe:
             wipe_venv(self.venv_dir, unit=self.name)  # stops the service first (0.7-fix2)
@@ -458,6 +466,7 @@ class AIToolkitInstaller(AppInstaller):
         """
         if self._node_works():
             return
+        self._forget_start("its Node.js was reinstalled")
         arch = self._arch()
         url = (f"https://nodejs.org/dist/v{NODE_VERSION}/"
                f"node-v{NODE_VERSION}-linux-{arch}.tar.xz")
@@ -481,6 +490,7 @@ class AIToolkitInstaller(AppInstaller):
         a process that's already running, so ubuntu isn't in the group yet on a new instance.
         """
         node_modules = os.path.join(self.ui_dir, "node_modules")
+        self._forget_start("its web UI was rebuilt")
         app_step(["rm", "-rf", node_modules], timeout=1800)
         if os.path.lexists(node_modules):
             raise RuntimeError(f"Couldn't remove {node_modules}")
@@ -489,6 +499,7 @@ class AIToolkitInstaller(AppInstaller):
         """npm install + prisma db setup + next build (build once here; the
         service only runs 'start', never rebuilds). Every step runs as cloudgpu-app, because
         package.json and node_modules are theirs to write. prepare_app_dir must have run."""
+        self._forget_start("its web UI was rebuilt")
         npm = os.path.join(self.node_bin, "npm")
         env = {
             "PATH": self.node_bin + os.pathsep + os.environ.get("PATH", ""),

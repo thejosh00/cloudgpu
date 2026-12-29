@@ -49,6 +49,7 @@ class ComfyUIInstaller(AppInstaller):
     def install(self) -> None:
         """Install ComfyUI from scratch."""
         phase("Installing ComfyUI...")
+        self._forget_start("it was installed again")
         self._migrate_flat_venv()
         self._discard_unsealed_venv()
 
@@ -143,6 +144,7 @@ class ComfyUIInstaller(AppInstaller):
     def recover(self) -> None:
         """Recover ComfyUI on a new instance."""
         log("Recovering ComfyUI...")
+        self._forget_start_if_changed()
         self._migrate_flat_venv()
         self._discard_unsealed_venv()
 
@@ -230,6 +232,9 @@ class ComfyUIInstaller(AppInstaller):
             # Only its own dirs are writable (models, outputs, custom nodes live under app_dir).
             # Not the venv: it is sealed, read-only to cloudgpu-app (4.4).
             "rw_paths": [self.app_dir],
+            "app_dir": self.app_dir,
+            "venv_dir": self.venv_dir,
+            "custom_nodes": os.path.join(self.app_dir, "custom_nodes"),
         }
 
     def _discard_unsealed_venv(self) -> None:
@@ -254,6 +259,7 @@ class ComfyUIInstaller(AppInstaller):
         is gone, and the mark has to outlive a recover or `up` that dies part way through.
         """
         self.state.mark_reprovision(self.name)
+        self._forget_start("its venv was rebuilt")
         prepare_app_dir(self.app_dir)
         if wipe:
             wipe_venv(self.venv_dir, unit=self.name)  # stops the service first (0.7-fix2)
@@ -298,7 +304,10 @@ class ComfyUIInstaller(AppInstaller):
     def _setup_service(self) -> None:
         """Install/enable the systemd service; raises if it can't (so install/recover fail)."""
         try:
-            install_service(self.service_spec())
+            if self.restart_later:
+                install_service(self.service_spec(), restart_later=True)
+            else:
+                install_service(self.service_spec())
         except Exception as e:
             raise RuntimeError(f"Could not set up systemd service '{self.name}': "
                                f"{str(e) or type(e).__name__}") from e

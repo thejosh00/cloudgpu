@@ -151,8 +151,8 @@ def _verify_services(config_name: str, runtime: dict, persistent_dir: str, servi
 
     The remote `verify` reads systemd (it never goes by the restart's exit code) with the test
     install and recover use: active, running, and not restarted across a settle. ``settled``:
-    recovery confirmed these same services a moment ago and `up` hasn't restarted them since, so
-    one look is enough; after `up`'s own restart (even a failed one) they get the full settle.
+    the remote confirmed these same services a moment ago (in recovery, or after provisioning) and
+    nothing restarted them since, so one look is enough; otherwise they get the full settle.
     A check that can't be made is a failure. Changes nothing: not the state file, not the instance.
     """
     if not services:

@@ -42,7 +42,17 @@ def cmd_install(state: State, args: argparse.Namespace) -> None:
 def cmd_recover(state: State, args: argparse.Namespace) -> None:
     """Recover all installed apps."""
     from .recovery import recover_all
-    if recover_all(state, APP_INSTALLERS):
+    if recover_all(state, APP_INSTALLERS, args.restart_later):
+        sys.exit(1)
+
+
+def cmd_restart_services(state: State, args: argparse.Namespace) -> None:
+    """After provisioning: restart the apps' services that need it (all with --always). Exits 1
+    if one didn't stay up."""
+    from . import instance, service
+    instance.require_instance()
+    specs = [spec for app in args.app if (spec := APP_INSTALLERS[app](state).service_spec())]
+    if service.restart_services(specs, always=args.always):
         sys.exit(1)
 
 
@@ -128,8 +138,16 @@ def main() -> None:
     install_parser = subparsers.add_parser("install", help="Install an app")
     install_parser.add_argument("--app", required=True, choices=list(APP_INSTALLERS.keys()))
 
-    subparsers.add_parser("recover", help="Recover all installed apps")
+    recover_parser = subparsers.add_parser("recover", help="Recover all installed apps")
+    recover_parser.add_argument("--restart-later", action="append", default=[], metavar="APP",
+                                help="Don't restart this app's running service: restart-services follows")
     subparsers.add_parser("status", help="Show status")
+
+    restart_parser = subparsers.add_parser("restart-services",
+                                           help="Restart the apps' services that need it")
+    restart_parser.add_argument("--app", action="append", required=True, choices=list(APP_INSTALLERS.keys()))
+    restart_parser.add_argument("--always", action="store_true",
+                                help="Restart them even if nothing they use changed")
 
     clear_parser = subparsers.add_parser("clear-reprovision",
                                          help="Drop an app's re-provision mark (after provisioning)")
@@ -169,6 +187,7 @@ def main() -> None:
         "install": cmd_install,
         "recover": cmd_recover,
         "status": cmd_status,
+        "restart-services": cmd_restart_services,
         "clear-reprovision": cmd_clear_reprovision,
         "verify": cmd_verify,
         "autoterminate": cmd_autoterminate,

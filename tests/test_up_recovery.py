@@ -128,7 +128,8 @@ def test_provision_still_recovers_before_installing(tmp_path, tmp_config_dir, mo
 
     r = CliRunner().invoke(cli.provision, ["-C", "c", "-P", "gen"])
     assert r.exit_code == 0, r.output
-    recovers = [i for i, c in enumerate(commands) if c.endswith(" recover")]
+    # 2.4: it names the app `provision` restarts itself afterwards, so recovery doesn't as well.
+    recovers = [i for i, c in enumerate(commands) if c.endswith(" recover --restart-later comfyui")]
     installs = [i for i, c in enumerate(commands) if " install --app " in c]
     assert len(recovers) == 1
     assert [commands[i].split("--app ")[1] for i in installs] == ["ai-toolkit"]

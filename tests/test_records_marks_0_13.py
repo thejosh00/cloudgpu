@@ -215,7 +215,7 @@ def box(tmp_path, tmp_config_dir, monkeypatch):
     def ssh_run(host, command, **kwargs):
         b.commands.append(command)
         if command.endswith(" status"):
-            apps = b.after if any(c.endswith(" recover") for c in b.commands) else UNMARKED
+            apps = b.after if any(" recover" in c for c in b.commands) else UNMARKED
             return cloudgpu.local.ssh.SSHResult(0, json.dumps({"apps": apps}), "")
         return cloudgpu.local.ssh.SSHResult(0, "", "")
 

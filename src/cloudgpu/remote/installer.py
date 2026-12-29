@@ -7,7 +7,7 @@ import functools
 import os
 import shutil
 
-from . import instance
+from . import instance, service, started_from
 from .arch import migrate_flat_venv
 from .service import SHARED_MARKER
 from .state import State
@@ -51,8 +51,23 @@ class AppInstaller(abc.ABC):
             if name in cls.__dict__:
                 setattr(cls, name, _guarded(cls.__dict__[name]))
 
+    # Set for an app `cloudgpu provision` restarts itself once it has provisioned, so that its
+    # recovery doesn't restart it as well.
+    restart_later = False
+
     def __init__(self, state: State):
         self.state = state
+
+    def _forget_start(self, why: str) -> None:
+        """Before a change to the app that comparing can't see: its service must restart, even if
+        this process dies first (started_from.forget)."""
+        started_from.forget(self.name, why, run=service.run)
+
+    def _forget_start_if_changed(self) -> None:
+        """First in recover: notice what an earlier, interrupted `up` changed."""
+        spec = self.service_spec()
+        if spec:
+            started_from.forget_if_changed(spec, service.unit_text(spec), run=service.run)
 
     @property
     @abc.abstractmethod
@@ -90,7 +105,8 @@ class AppInstaller(abc.ABC):
         """Return a systemd service spec for a long-running server app, or None.
 
         Apps that should run as a managed service override this to return
-        {"name", "exec_start", "workdir", "port"}. Default: not a service.
+        {"name", "exec_start", "workdir", "port"}, plus what a restart is decided on:
+        "app_dir", "venv_dir" and "custom_nodes" (started_from.py). Default: not a service.
         """
         return None
 

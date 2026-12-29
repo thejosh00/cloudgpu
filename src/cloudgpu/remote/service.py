@@ -1,7 +1,8 @@
 """systemd service management for app servers. Stdlib-only; runs on the instance.
 
 A *service spec* is a dict: {"name", "exec_start", "workdir", "port"} plus an optional
-"rw_paths" list (the only directories the app may write; defaults to [workdir]). Apps that are
+"rw_paths" list (the only directories the app may write; defaults to [workdir]) and optional "app_dir",
+"venv_dir" and "custom_nodes" (what a restart is decided on, see started_from.py). Apps that are
 long-running servers (e.g. ComfyUI) return one from ``AppInstaller.service_spec()``; we
 install it as a system unit so it auto-starts on boot and restarts on crash.
 
@@ -33,6 +34,7 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Any, Callable
 
+from . import started_from
 from .frozen import resolve_as_app, write_frozen
 from .run_as_app import app_step
 from .utils import (APP_USER, LEGACY_SHARED_MARKER, PIP_GUARD_MODULE, PIP_GUARD_PTH,
@@ -303,6 +305,7 @@ def wipe_venv(venv_dir: str, *, unit: str) -> None:
     reach a process that's already running).
     rm runs nothing from the venv, and doesn't follow symlinks in it.
     """
+    started_from.forget(unit, "its venv was rebuilt", run=run)
     stop_service(unit)
     result = run(["sudo", "rm", "-rf", venv_dir], timeout=1800, check=False, capture=True)
     if result.returncode != 0 or os.path.lexists(venv_dir):
@@ -336,23 +339,64 @@ def _wipe_failure(venv_dir: str, unit: str, stderr: str, shown: int = 10) -> str
             f"stays behind as .nfs*).")
 
 
-def install_service(spec: dict[str, Any]) -> None:
-    """Write + enable + start the systemd unit for ``spec`` (idempotent)."""
+def install_service(spec: dict[str, Any], *, always: bool = False,
+                    restart_later: bool = False) -> None:
+    """Write + enable the systemd unit for ``spec`` and make sure it runs what is there now.
+
+    A running service is restarted only when it needs it (2.4), because that stops everything it
+    started: it is left alone when nothing it was started from changed (started_from.py) and it
+    stays up across a settle. An old, unsandboxed process has another unit, so it is replaced.
+
+    ``always``: restart it whatever the comparison says (`cloudgpu provision`). ``restart_later``:
+    the caller restarts it itself after provisioning, so a running one isn't restarted here too.
+    Raises if the service doesn't stay up; only one that does gets a record.
+    """
     name = spec["name"]
     ensure_app_user()
     migrate_ownership(rw_paths(spec))
-    tmp = f"/tmp/cloudgpu-{name}.service"
-    with open(tmp, "w") as f:
-        f.write(unit_text(spec))
-    run(["sudo", "install", "-m", "644", tmp, f"/etc/systemd/system/{name}.service"])
-    os.remove(tmp)
+    unit = unit_text(spec)
+    fd, tmp = tempfile.mkstemp(prefix=f"cloudgpu-{name}.", suffix=".service")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(unit)
+        run(["sudo", "install", "-m", "644", tmp, f"/etc/systemd/system/{name}.service"])
+    finally:
+        os.unlink(tmp)
     run(["sudo", "systemctl", "daemon-reload"])
+
+    # A state that can't be read counts as running: restart covers both.
+    stopped = service_active(name) in ("inactive", "failed")
+    if restart_later and not stopped:
+        run(["sudo", "systemctl", "enable", name])
+        log(f"Not restarting {name} yet: it is restarted after provisioning.")
+        return
+    # Read before the start, so a change made while it starts shows up next time.
+    now = started_from.current(spec, unit)
+    if not stopped:
+        reasons = (["`cloudgpu provision` always restarts its apps"] if always
+                   else started_from.why_restart(name, now) or _why_unhealthy(name))
+        if not reasons:
+            run(["sudo", "systemctl", "enable", name])
+            log(f"Left {name} running: nothing it uses changed.")
+            return
+        log(f"Restarting {name}: {started_from.in_words(reasons)}")
+    else:
+        log(f"Starting {name}: it wasn't running.")
+    started_from.forget(name, "its last start wasn't confirmed", run=run)
     run(["sudo", "systemctl", "enable", "--now", name])
-    # enable --now leaves an already-running process alone; restart so an instance
-    # upgraded in place stops running the old (ubuntu, unsandboxed) process right away.
-    run(["sudo", "systemctl", "restart", name])
+    if not stopped:  # enable --now leaves an already-running process alone
+        run(["sudo", "systemctl", "restart", name])
     confirm_running(name)
+    started_from.save(name, now, run=run)
     log(f"Service '{name}' enabled and started (systemd, restarts on boot/crash).")
+
+
+def _why_unhealthy(name: str) -> list[str]:
+    """Why a service that reads as running isn't, by confirm_running's test; [] if it stays up."""
+    before = service_props(name)
+    time.sleep(SETTLE_SECONDS)
+    up, active, sub, restarts = _running(before, service_props(name), SETTLE_SECONDS)
+    return [] if up else [f"it isn't staying up ({active}/{sub}, restarts: {restarts})"]
 
 
 # How long a started service must stay up before install believes it. systemd accepts a
@@ -435,10 +479,20 @@ def verify_services(names: list[str], *, settle: float = SETTLE_SECONDS) -> list
     return report
 
 
-def restart_service(name: str) -> None:
-    """Restart a service (e.g. after provisioning adds custom nodes)."""
-    run(["sudo", "systemctl", "restart", name])
-    log(f"Service '{name}' restarted.")
+def restart_services(specs: list[dict[str, Any]], *, always: bool = False) -> dict[str, str]:
+    """After provisioning: restart each service that needs it (all of them with ``always``).
+
+    Goes on after one fails, and returns the failures as {name: error}. When it returns none,
+    every service has been through a settle since it was last started or left running.
+    """
+    failures: dict[str, str] = {}
+    for spec in specs:
+        try:
+            install_service(spec, always=always)
+        except Exception as e:
+            failures[spec["name"]] = str(e) or type(e).__name__
+            log(f"Couldn't make sure {spec['name']} is running: {failures[spec['name']]}", "error")
+    return failures
 
 
 def app_status(status: str, service: str) -> str:

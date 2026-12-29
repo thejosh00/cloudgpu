@@ -439,7 +439,7 @@ class TestProvisioningPath:
         for _mod in (cloudgpu.local.provisioning, cloudgpu.local.up_flow):
             monkeypatch.setattr(_mod, "_run_provision", lambda *a: order.append("provision"))
         for _mod in (cloudgpu.local.provisioning, cloudgpu.local.up_flow):
-            monkeypatch.setattr(_mod, "_restart_services", lambda *a: None)
+            monkeypatch.setattr(_mod, "_restart_services", lambda *a, **k: True)
         monkeypatch.setattr(cloudgpu.local.configs, "save_state", lambda *a: None)
         # As load_profile gives it: the state records each profile by its folder ("dir").
         lora = {"name": "lora", "apps": ["ai-toolkit"], "dir": profiles.profile_dir("lora")}
